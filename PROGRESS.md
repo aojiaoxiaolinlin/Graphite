@@ -237,3 +237,17 @@ JSONL
 - 同一原生进程连续执行 6 轮三层短剑场景。每轮建图，模拟路径工具拖动护手，拒绝旧版本请求，按 ID 调整剑尖和护手颜色，撤销、重做、保存并重开。每轮导出 5 张 PNG，逐字节比对手调与撤销、组合编辑与重做、组合编辑与重开后的画面，并核对路径数据。
 - 本机已有构建产物时，含进程启动的首轮约 1.23 秒，后 5 轮中位数约 0.52 秒。对同一选区连续查询 100 次，含 JSON 往返平均约 0.68 毫秒。构建和全量单元测试另计。
 - 原生驱动打开此前 Web 版保存的 21 层短剑并导出 PNG。另验证错误输入、无效选择、保存失败后重试以及打开无效文件后继续操作。编辑器库测试 1,270 项通过，2 项按设置跳过。
+
+## 2026-12-30 · 第五步，按 ID 分组并命名
+
+`feature/selection-editing` 的本地提交 `edb5e1bb6` 包含前四步和原生驱动。图层组织工作从该提交切出 `feature/layer-grouping`，可以单独审阅两个分支之间的改动。
+
+共享 Rust 接口 `Editor::group_selection` 和原生驱动命令 `groupSelection` 接收 `documentId`、`revision`、`layerIds` 和 `name`。目标为选区内同一父级下的一个或多个普通图层或组。新组占据最上方目标的位置，成员沿用图层面板顺序。选择不相邻的成员时，夹在其中的其他图层会排到新组下方。创建组和命名合为一次撤销。[分组实现与测试](editor/src/selection/group.rs) · [原生驱动](editor/examples/native-driver/main.rs)
+
+成功后选区只包含新组。快照的 `childIds` 按面板顺序列出直接子层，可交给 `selectLayers` 继续修改组内路径。画板、跨父级、重复 ID、锁定、空名称和过期版本会在写入前被拒绝。此阶段的命令入口为共享 Rust 内核和原生驱动。
+
+### 原生验证结果
+
+- 在仓库根目录按上一节命令构建驱动，然后运行 `python3 editor/examples/native-driver/sword.py --output target/grouped-sword`。三层短剑按逆序提交 ID，分组前后的 PNG 逐字节一致。一次撤销和重做后整组平移，再调整剑尖。重开 `grouped.graphite` 后核对组名、成员顺序和路径数据。[可重放场景](editor/examples/native-driver/sword.py)
+- 另用 21 层短剑将护手、剑身和剑柄分别成组，再嵌入“短剑”组。整组旋转 25°、缩放至 88% 后，撤销恢复原图，重做与保存重开的 PNG 逐字节一致。运行时 ICU4X 提示缺少中日文分词模型，中文组名可保存和读取。
+- `cargo test --locked -p graphite-editor --lib` 通过 1,272 项，按设置跳过 2 项。选区相关 23 项均通过。

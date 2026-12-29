@@ -12,7 +12,7 @@ use graphite_editor::messages::input_mapper::utility_types::keyboard::ModifierKe
 use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPointerState, MouseKeys};
 use graphite_editor::messages::prelude::*;
 use graphite_editor::node_graph_executor::NodeRuntime;
-use graphite_editor::selection::{CreateShapes, LayerEdits, ReadSelectionPaths, SelectionEdit, SelectionError, SetSelectionFill};
+use graphite_editor::selection::{CreateShapes, GroupSelection, LayerEdits, ReadSelectionPaths, SelectionEdit, SelectionError, SetSelectionFill};
 use graphite_editor::task::{Spawn, Task};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +38,7 @@ enum Command {
 	ReadSelection {},
 	ReadSelectionPaths(ReadSelectionPaths),
 	CreateShapes(CreateShapes),
+	GroupSelection(GroupSelection),
 	SetSelectionFill(SetSelectionFill),
 	EditSelection(SelectionEdit),
 	EditSelectedLayers(LayerEdits),
@@ -214,6 +215,7 @@ impl Driver {
 				self.editor.handle_message(drag(document, tool, from, to))
 			}
 			Command::CreateShapes(request) => self.editor.create_shapes(&request)?,
+			Command::GroupSelection(request) => self.editor.group_selection(&request)?,
 			Command::SetSelectionFill(request) => self.editor.set_selection_fill(&request)?,
 			Command::EditSelection(request) => self.editor.edit_selection(&request)?,
 			Command::EditSelectedLayers(request) => self.editor.edit_selected_layers(&request)?,

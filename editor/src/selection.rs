@@ -16,9 +16,11 @@ use graphene_std::{Color, NodeParameter};
 use serde::{Deserialize, Serialize};
 
 mod create;
+mod group;
 mod path;
 mod transform;
 pub use create::{CreateShapes, PathSegment, Shape, ShapeGeometry};
+pub use group::GroupSelection;
 pub use path::{LayerEdit, LayerEdits, LayerPath, PathAnchor, PathSegmentEdit, ReadSelectionPaths, SelectedSegment};
 pub use transform::SelectionTransform;
 
@@ -38,6 +40,8 @@ pub struct SelectionSnapshot {
 pub struct SelectedLayer {
 	pub id: String,
 	pub parent_id: Option<String>,
+	/// Direct children in layer-panel order, including children outside the selection.
+	pub child_ids: Vec<String>,
 	pub name: String,
 	pub locked: bool,
 	pub visible: bool,
@@ -109,6 +113,10 @@ pub enum SelectionError {
 	StaleDocument,
 	#[error("Expected a nonempty list of unique layer IDs")]
 	InvalidTargets,
+	#[error("Give the group a nonempty name")]
+	InvalidGroupName,
+	#[error("Select layers with the same parent to form one group, excluding artboards")]
+	InvalidGroupLayers,
 	#[error("Expected #rrggbb or #rrggbbaa")]
 	InvalidColor,
 	#[error("Layer {0} is not selected")]
@@ -343,6 +351,7 @@ impl Editor {
 				SelectedLayer {
 					id: layer_id(layer),
 					parent_id: layer.parent(metadata).filter(|&parent| parent != LayerNodeIdentifier::ROOT_PARENT).map(layer_id),
+					child_ids: layer.children(metadata).map(layer_id).collect(),
 					name: network.display_name(&layer.to_node(), &[]),
 					locked,
 					visible: selected.layer_visible(layer, network),

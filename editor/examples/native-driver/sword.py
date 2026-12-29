@@ -109,6 +109,41 @@ def sword(process, output):
     restored_image = render("reopened")
     assert restored_image == after
 
+    # The caller can list the targets in reverse order without changing how the layers paint.
+    grouped = send("groupSelection", **version(reopened), name="Sword", layerIds=[grip, blade, guard])
+    (group,) = grouped["layers"]
+    assert group["name"] == "Sword" and group["childIds"] == [guard, blade, grip]
+    grouped_image = render("grouped")
+    assert grouped_image == after
+    ungrouped = send("undo")
+    assert ungrouped["revision"] == reopened["revision"]
+    redone = send("redo")
+    assert redone["revision"] == grouped["revision"]
+
+    send("selectLayers", layerIds=[group["id"]])
+    send("editSelection", **version(redone), layerIds=[group["id"]], transform={"translate": [20, 15]})
+    members = send("selectLayers", layerIds=group["childIds"])
+    assert [layer["id"] for layer in members["layers"]] == group["childIds"]
+    assert all(layer["parentId"] == group["id"] for layer in members["layers"])
+    moved_paths = send("readSelectionPaths", **version(members), layerIds=ids)
+    for original, translated in zip(paths, moved_paths):
+        assert translated["anchors"] == [
+            {"id": point["id"], "position": [point["position"][0] + 20, point["position"][1] + 15]}
+            for point in original["anchors"]
+        ]
+
+    moved_tip = {"id": tip["id"], "position": [20, -185]}
+    adjusted = send("editSelectedLayers", **version(members), edits=[{"layerId": blade, "anchors": [moved_tip]}])
+    assert adjusted["layers"][1]["documentBounds"][0][1] == -185
+    grouped_document = str(output / "grouped.graphite")
+    send("saveDocument", path=grouped_document)
+    send("openDocument", path=grouped_document)
+    restored = send("selectAll")
+    assert restored["layers"][0]["name"] == "Sword"
+    assert restored["layers"][0]["childIds"] == group["childIds"]
+    restored_paths = send("readSelectionPaths", **version(restored), layerIds=ids)
+    assert restored_paths[0] == moved_paths[0] and moved_tip in restored_paths[1]["anchors"]
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
