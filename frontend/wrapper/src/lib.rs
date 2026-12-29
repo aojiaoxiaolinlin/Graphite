@@ -12,6 +12,8 @@ pub mod helpers;
 #[cfg(not(feature = "native"))]
 mod intercept_frontend_message;
 pub mod native_communication;
+#[cfg(all(target_family = "wasm", not(feature = "native")))]
+mod selection;
 mod wasm_value;
 
 #[cfg(any(feature = "native", not(target_family = "wasm")))]

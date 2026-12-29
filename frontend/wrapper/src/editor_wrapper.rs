@@ -139,7 +139,11 @@ impl EditorWrapper {
 			editor.handle_message(message)
 		});
 
-		// Send each `FrontendMessage` to the JavaScript frontend
+		self.deliver_frontend_messages(frontend_messages);
+	}
+
+	#[cfg(not(feature = "native"))]
+	pub(crate) fn deliver_frontend_messages(&self, frontend_messages: Vec<FrontendMessage>) {
 		for message in frontend_messages.into_iter().filter_map(intercept_frontend_message) {
 			self.send_frontend_message_to_js(message);
 		}

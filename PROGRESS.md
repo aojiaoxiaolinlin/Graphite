@@ -38,3 +38,35 @@
 cargo run --locked help
 cargo test --locked -p control-protocol -p web-editor-driver
 ```
+
+## 2026-12-29 · 第一步，读取选区并批量改色
+
+在 `feature/selection-editing` 分支实现了共享 Rust 编辑接口和 Web 端 Wasm 入口。调用方可以从当前选区挑出一个或多个图层，设置同一种纯色。写入复用编辑器的填色操作和文档事务，一次撤销可恢复整批图层。[Rust 接口与测试](editor/src/selection.rs) · [Web 入口](frontend/wrapper/src/selection.rs)
+
+- `readSelection()` 按图层面板顺序返回文档 ID、内容版本、图层与父级 ID、名称、可见性、继承锁定状态、填色类型及可编辑性。ID 和版本使用字符串。`documentBounds` 和 `viewportBounds` 是最近一次求值的几何范围，尚无结果时为 `null`。
+- `setSelectionFill()` 接收 `#rrggbb` 或 `#rrggbbaa`，成功后返回更新的选区快照。写入前校验活动文档、版本和全部目标。目标离开选区、继承了锁定、使用外部连线控制填色或与其他图层共用填色节点时，整批请求会被拒绝。画师正在编辑或预览历史时，调用方应等操作结束再读选区。
+- 局部预览由调用方在画布渲染完成后截取。将 `viewportBounds` 两个角点加上 `[data-viewport]` 的页面原点，裁剪至视口可见范围。描边和特效可能需要额外留边。
+
+### 在 Web 开发版试用
+
+运行 `cargo run`，在画布中画一个矩形并选中，待画面稳定后在浏览器开发者控制台执行以下代码。可用编辑器的撤销和重做快捷键核对结果。
+
+```js
+const { readSelection, setSelectionFill } = await import("/wrapper/pkg/graphite_wasm_wrapper.js");
+const { documentId, revision, layers } = readSelection();
+console.table(layers);
+if (layers.length === 1 && layers[0].canSetFill) {
+    setSelectionFill({ documentId, revision, layerIds: [layers[0].id], color: "#d4a639" });
+}
+```
+
+### 验证结果
+
+- 4 项选区测试与 15 项现有填色工具测试通过。覆盖同名图层、多选撤销与重做、共享填色、父级锁定、版本冲突、切换文档、失效选区、重复 ID、无效颜色和事务占用。
+- 编译 WebAssembly 后，在 Chromium 153 中通过鼠标创建矩形并调用上述接口。选区截图中心像素从 `#ffffff` 变为 `#d4a639`。旧版本请求被拒绝。快捷键撤销和重做后，局部截图分别与改色前后逐字节一致。
+
+```sh
+cargo test --locked -p graphite-editor --lib -- selection::tests fill_tool::
+```
+
+下一步是让同一套接口支持描边与精确移动，验证变换过的父级下如何将文档坐标映射到图层。桌面端调用、MCP 和自然语言助手仍待接入。

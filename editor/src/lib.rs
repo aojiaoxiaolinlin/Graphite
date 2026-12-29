@@ -16,6 +16,7 @@ pub mod consts;
 pub mod dispatcher;
 pub mod messages;
 pub mod node_graph_executor;
+pub mod selection;
 pub mod task;
 #[cfg(test)]
 pub mod test_utils;
