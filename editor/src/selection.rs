@@ -309,9 +309,7 @@ fn plan_style(layer: LayerNodeIdentifier, color: Option<SRGBA8>, stroke: Option<
 
 impl Editor {
 	fn selection_document(&self) -> Result<(DocumentId, &DocumentMessageHandler), SelectionError> {
-		let portfolio = &self.dispatcher.message_handlers.portfolio_message_handler;
-		let id = portfolio.active_document_id().ok_or(SelectionError::NoDocument)?;
-		let document = portfolio.active_document().ok_or(SelectionError::NoDocument)?;
+		let (id, document) = self.active_document().ok_or(SelectionError::NoDocument)?;
 		if !document.selection_network_path().is_empty() {
 			return Err(SelectionError::NestedNetwork);
 		}

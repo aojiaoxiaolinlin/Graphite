@@ -74,6 +74,9 @@ tsify = { workspace = true, optional = true }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+tokio = { workspace = true, features = ["sync", "time"] }
+
 [dev-dependencies]
 # Workspace dependencies
 env_logger = { workspace = true }

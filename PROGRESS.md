@@ -203,3 +203,37 @@ api.editSelectedLayers({
 - 一次撤销恢复手调后的画面，重做和重新打开 `.graphite` 文件后的局部截图均与操作后的画面逐字节一致。重开后核对了剑身和护手的图层 ID、锚点 ID、线段 ID 和控制点位置。
 
 下一步是按 ID 对选中的部件分组并命名，验证整组变换和撤销时各图层的相对位置，检查组内路径能否继续逐点编辑。桌面端调用、MCP 和模型接入仍待开发。
+
+## 2026-12-29 · 原生编辑器控制与回归测试
+
+日常绘图和动画内核迭代优先运行涉及的 Rust 测试，再用原生驱动重放操作。修改脚本中的场景、坐标、断言或输入文件后，直接运行脚本。修改编辑器或驱动 Rust 代码后重建原生程序。涉及 Wasm 接口、Svelte 交互或浏览器文件行为时再用 Web 驱动验收。桌面窗口、输入路由和界面合成由桌面端验收。[原生驱动](editor/examples/native-driver/main.rs) · [短剑场景](editor/examples/native-driver/sword.py)
+
+### 从仓库根目录运行
+
+首次构建需要 Rust 工具链，运行时需要 wgpu 可用的图形适配器，支持 Mesa lavapipe 软件 Vulkan。短剑场景只用 Python 3 标准库。默认使用临时目录，传入 `--output` 可保留工程和各步 PNG。
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=0 cargo build --locked -j 4 -p graphite-editor --example native-driver
+python3 editor/examples/native-driver/sword.py --output target/native-sword
+```
+
+原生程序可以保持一个会话，标准输入输出各用一行 JSON 传递一条命令和一条结果。脚本等待命令完成后再发下一条。以下例子用矩形工具绘图并导出 PNG。
+
+```sh
+target/debug/examples/native-driver <<'JSONL'
+{"type":"newDocument","name":"Rectangle"}
+{"type":"drag","tool":"rectangle","from":[-70,-60],"to":[20,40]}
+{"type":"exportPng","path":"target/native-rectangle.png"}
+JSONL
+```
+
+- `newDocument` 创建无限画布，`openDocument` 打开本地文件。`saveDocument` 和 `exportPng` 向 `path` 写入工程或当前画稿。驱动使用独立的内存文档存储和 512 × 512 视口，PNG 按画稿范围导出。
+- `drag` 根据文档坐标生成原生指针事件，支持 `select`、`path`、`rectangle`、`ellipse` 和 `freehand`。`selectAll` 沿用编辑器的全选规则，`selectLayers` 接受 `layerIds` 数组，`undo` 和 `redo` 操作该会话中的历史记录。
+- `readSelection`、`readSelectionPaths`、`createShapes`、`setSelectionFill`、`editSelection` 和 `editSelectedLayers` 直接调用共享 Rust 接口。把前面示例的请求字段和 `type` 放在同一对象内，使用上一次回包里的 `documentId`、`revision` 和对象 ID。
+- 成功时 `ok` 为 `true`，`result` 是求值完成后的选区快照或请求的路径数组。输入错误时 `ok` 为 `false`，读取 `error` 后可在当前进程继续。单条命令等待超时会结束会话。
+
+### 原生验证结果
+
+- 同一原生进程连续执行 6 轮三层短剑场景。每轮建图，模拟路径工具拖动护手，拒绝旧版本请求，按 ID 调整剑尖和护手颜色，撤销、重做、保存并重开。每轮导出 5 张 PNG，逐字节比对手调与撤销、组合编辑与重做、组合编辑与重开后的画面，并核对路径数据。
+- 本机已有构建产物时，含进程启动的首轮约 1.23 秒，后 5 轮中位数约 0.52 秒。对同一选区连续查询 100 次，含 JSON 往返平均约 0.68 毫秒。构建和全量单元测试另计。
+- 原生驱动打开此前 Web 版保存的 21 层短剑并导出 PNG。另验证错误输入、无效选择、保存失败后重试以及打开无效文件后继续操作。编辑器库测试 1,270 项通过，2 项按设置跳过。

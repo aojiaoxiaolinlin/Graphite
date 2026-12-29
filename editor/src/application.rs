@@ -7,6 +7,13 @@ pub struct Editor {
 }
 
 impl Editor {
+	/// Inspect the active document without dispatching an edit or changing the selection.
+	pub fn active_document(&self) -> Option<(DocumentId, &DocumentMessageHandler)> {
+		let portfolio = &self.dispatcher.message_handlers.portfolio_message_handler;
+		let id = portfolio.active_document_id()?;
+		Some((id, portfolio.document(id)?))
+	}
+
 	pub fn handle_message<T: Into<Message>>(&mut self, message: T) -> Vec<FrontendMessage> {
 		self.dispatcher.handle_message(message, true);
 
