@@ -105,3 +105,55 @@ if (selection.layers.length && selection.layers.every(layer => layer.canSetFill 
 - 在 Chromium 153 中实测上述组合编辑，核对几何中心位移、旋转后的包围盒、填色和描边。移开鼠标后，撤销和重做的局部截图与操作前后分别逐字节一致。另验证了绝对定位、过期请求和第一步的填色接口。
 
 下一步是从空白画布创建具名的矩形、椭圆与贝塞尔路径。当前可通过 Rust 内核和 Web 开发版接口操作选区。桌面端调用和模型接入仍待开发。
+
+## 2026-12-29 · 第三步，从空白画布创建可编辑图层
+
+Rust 的 `Editor::create_shapes` 和 Web 的 `createShapes()` 可以一次创建多个具名图层。返回的 Web 选区快照包含新图层的 ID，顺序与请求和图层面板从上到下一致。用这些 ID 可以接着调用 `editSelection()` 修改其中的部件。整批创建占一条撤销记录。[创建接口](editor/src/selection/create.rs) · [Web 入口](frontend/wrapper/src/selection.rs) · [测试](editor/src/selection/create/tests.rs)
+
+### 在 Web 开发版创建三层短剑
+
+新建默认的 1920 × 1080 画板，等 `readSelection().geometryPending` 为 `false` 后在开发者控制台执行。按 `A` 切换到路径工具，可以拖动剑尖和护手的控制柄。
+
+```js
+const api = await import("/wrapper/pkg/graphite_wasm_wrapper.js");
+const { documentId, revision } = api.readSelection();
+const stroke = { color: "#1c2846", width: 12 };
+const sword = api.createShapes({
+    documentId, revision,
+    shapes: [
+        {
+            name: "护手", fill: "#ffbe54", stroke,
+            geometry: { type: "path", start: [740, 560], closed: true, segments: [
+                { type: "cubic", control1: [850, 660], control2: [1070, 660], to: [1180, 560] },
+                { type: "line", to: [1140, 680] },
+                { type: "quadratic", control: [960, 750], to: [780, 680] },
+            ] },
+        },
+        {
+            name: "剑身", fill: "#b4edf2", stroke,
+            geometry: { type: "path", start: [960, 80], closed: true, segments: [
+                { type: "line", to: [1040, 230] }, { type: "line", to: [1020, 660] },
+                { type: "line", to: [900, 660] }, { type: "line", to: [880, 230] },
+            ] },
+        },
+        {
+            name: "剑柄", fill: "#463575", stroke,
+            geometry: { type: "rectangle", center: [960, 810], size: [90, 250] },
+        },
+    ],
+});
+console.table(sword.layers);
+```
+
+- **坐标与画板**。位置均为文档坐标。无限画布插入根层，单画板文档插入该画板，多画板文档需传入 `artboardId`。选中目标画板后可以从选区快照读取它的 `id`。切换选区时文档版本可能相同，显式指定 ID 可以固定插入位置。
+- **几何**。矩形使用 `center` 和 `size`，圆使用 `center` 和 `radius`，椭圆使用 `center` 和 `radii`。三者保留原生参数节点。路径从 `start` 开始，依次连接直线、二次或三次贝塞尔曲线。默认开放，`closed: true` 将末端连回起点。
+- **样式**。`fill` 和 `stroke` 可以分别指定。两者都省略时，开放路径默认使用宽度为 2 的黑色描边，其他图形默认填黑色。样式的颜色和宽度沿用第二步的写法。
+- **整批校验**。文档或版本已变、画板锁定或隐藏、名称为空、尺寸无效、坐标或样式有误时，创建请求会在开启事务前返回错误。重复提交已成功的请求会触发版本检查。创建后等待 `geometryPending` 变为 `false` 再读取几何范围。
+
+### 验证结果
+
+- 运行 `cargo test --locked -p graphite-editor --lib`，1,263 项通过，2 项按测试设置跳过。新增 5 项测试，覆盖多画板定位、非等比缩放和旋转、原生节点类型、整批撤销与重做、无效输入、`.gdd` 保存重开和单点移动。
+- 在 Chromium 153 中运行上面的三层示例并验证一次撤销。另用 21 层短剑验证圆、椭圆、开闭路径和同名图层，按 ID 单独修改护手颜色。整批创建撤销和重做的局部截图与对应画面逐字节一致。
+- 下载 `.graphite` 并重开后，21 个图层的 ID、名称、顺序和局部截图均一致。另开浏览器会话使用路径工具拖动剑尖，剑身上边界从 60 移至约 18.31，下边界保持 660。撤销后恢复原版本。
+
+下一步是让调用方按 ID 读取和修改路径锚点与控制柄，并将剑尖调整和护手改色放进同一次撤销。分组、桌面端调用和 MCP 接入仍待开发。

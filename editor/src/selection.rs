@@ -15,7 +15,9 @@ use graphene_std::vector::{fill, stroke, style::Stroke};
 use graphene_std::{Color, NodeParameter};
 use serde::{Deserialize, Serialize};
 
+mod create;
 mod transform;
+pub use create::{CreateShapes, PathSegment, Shape, ShapeGeometry};
 pub use transform::SelectionTransform;
 
 #[derive(Debug, Serialize)]
@@ -118,12 +120,18 @@ pub enum SelectionError {
 	InvalidStroke,
 	#[error("Layer {0} has no editable stroke input")]
 	UnsupportedStroke(String),
-	#[error("Wait for the current render before transforming the selection")]
+	#[error("Wait for the current render before positioning artwork")]
 	GeometryPending,
 	#[error("Layer {0} has no editable transform or usable geometry")]
 	UnsupportedTransform(String),
 	#[error("The transform must be finite and invertible. Supply at most one of translate and position")]
 	InvalidTransform,
+	#[error("Supply at least one shape and give each shape a name")]
+	InvalidShapes,
+	#[error("Shape {0} requires finite coordinates, positive dimensions and a nonempty path")]
+	InvalidGeometry(String),
+	#[error("Specify the ID of a visible artboard when creating artwork in a document with multiple artboards")]
+	InvalidArtboard,
 }
 
 fn layer_id(layer: LayerNodeIdentifier) -> String {
@@ -188,21 +196,32 @@ fn stroke_details(layer: LayerNodeIdentifier, network: &NodeNetworkInterface) ->
 }
 
 impl StrokeEdit {
-	fn plan(&self, layer: LayerNodeIdentifier, network: &NodeNetworkInterface, messages: &mut Vec<Message>) -> Result<(), SelectionError> {
-		let color = self.color.as_deref().map(parse_color).transpose()?;
-		if (color.is_none() && self.width.is_none()) || self.width.is_some_and(|width| !width.is_finite() || width < 0.) {
+	fn validate(&self) -> Result<Option<SRGBA8>, SelectionError> {
+		if (self.color.is_none() && self.width.is_none()) || self.width.is_some_and(|width| !width.is_finite() || width < 0.) {
 			return Err(SelectionError::InvalidStroke);
 		}
+		self.color.as_deref().map(parse_color).transpose()
+	}
+
+	fn new_stroke(&self, layer: LayerNodeIdentifier, color: Option<SRGBA8>) -> Option<GraphOperationMessage> {
+		let width = self.width.unwrap_or(DEFAULT_STROKE_WIDTH);
+		let color = Some(color.map(Color::from).unwrap_or(Color::BLACK));
+		(width > 0.).then(|| GraphOperationMessage::StrokeSet {
+			layer,
+			color,
+			stroke: Stroke::new(width),
+		})
+	}
+
+	fn plan(&self, layer: LayerNodeIdentifier, network: &NodeNetworkInterface, messages: &mut Vec<Message>) -> Result<(), SelectionError> {
+		let color = self.validate()?;
 		let (current, editable) = stroke_details(layer, network);
 		if !editable {
 			return Err(SelectionError::UnsupportedStroke(layer_id(layer)));
 		}
 		let Some((node_id, current)) = current else {
-			let width = self.width.unwrap_or(DEFAULT_STROKE_WIDTH);
-			if width > 0. {
-				let stroke = Stroke::new(width);
-				let color = Some(color.map(Color::from).unwrap_or(Color::BLACK));
-				messages.push(GraphOperationMessage::StrokeSet { layer, color, stroke }.into());
+			if let Some(stroke) = self.new_stroke(layer, color) {
+				messages.push(stroke.into());
 			}
 			return Ok(());
 		};
@@ -242,6 +261,17 @@ impl Editor {
 		let document = portfolio.active_document().ok_or(SelectionError::NoDocument)?;
 		if !document.selection_network_path().is_empty() {
 			return Err(SelectionError::NestedNetwork);
+		}
+		Ok((id, document))
+	}
+
+	fn editable_document(&self, document_id: &str, revision: &str) -> Result<(DocumentId, &DocumentMessageHandler), SelectionError> {
+		let (id, document) = self.selection_document()?;
+		if document.network_interface.transaction_status() != TransactionStatus::Finished || document.previewed_history_step().is_some() {
+			return Err(SelectionError::Busy);
+		}
+		if document_id != id.0.to_string() || revision != document.current_hash().to_string() {
+			return Err(SelectionError::StaleDocument);
 		}
 		Ok((id, document))
 	}
@@ -298,14 +328,8 @@ impl Editor {
 
 	/// Preflight all targets and properties before enqueuing a single undoable edit.
 	pub fn edit_selection(&mut self, request: &SelectionEdit) -> Result<Vec<FrontendMessage>, SelectionError> {
-		let (id, document) = self.selection_document()?;
+		let (id, document) = self.editable_document(&request.document_id, &request.revision)?;
 		let network = &document.network_interface;
-		if network.transaction_status() != TransactionStatus::Finished || document.previewed_history_step().is_some() {
-			return Err(SelectionError::Busy);
-		}
-		if request.document_id != id.0.to_string() || request.revision != document.current_hash().to_string() {
-			return Err(SelectionError::StaleDocument);
-		}
 		if request.fill.is_none() && request.stroke.is_none() && request.transform.is_none() {
 			return Err(SelectionError::EmptyEdit);
 		}

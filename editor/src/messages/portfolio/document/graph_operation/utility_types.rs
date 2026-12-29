@@ -3,7 +3,7 @@ use crate::messages::portfolio::document::node_graph::document_node_definitions:
 	ARTBOARD_DIMENSIONS_INPUT_INDEX, ARTBOARD_LOCATION_INPUT_INDEX, DefinitionIdentifier, resolve_document_node_type, resolve_network_node_type, resolve_proto_node_type,
 };
 use crate::messages::portfolio::document::utility_types::document_metadata::{LayerNodeIdentifier, PlacementCorrection};
-use crate::messages::portfolio::document::utility_types::network_interface::{self, FlowType, InputConnector, NodeNetworkInterface, OutputConnector};
+use crate::messages::portfolio::document::utility_types::network_interface::{self, FlowType, InputConnector, NodeNetworkInterface, NodeTemplate, OutputConnector};
 use crate::messages::prelude::*;
 use crate::messages::tool::common_functionality::graph_modification_utils::{
 	ReplaceablePaintChain, fill_node_curvatures, get_fill_input_node_id, get_upstream_gradient_value_node_id, gradient_chain_target_input, gradient_curvature_values, replaceable_paint_chain,
@@ -153,14 +153,18 @@ impl<'a> ModifyInputsContext<'a> {
 		path_id
 	}
 
-	pub fn insert_vector(&mut self, bezpath: BezPath, layer: LayerNodeIdentifier, include_transform: bool, include_fill: bool, include_stroke: bool, stroke_below_fill: bool) {
+	pub(crate) fn path_node_template(bezpath: &BezPath) -> NodeTemplate {
 		// Build a VectorModification that reproduces the geometry (same format the Pen tool uses)
-		let (vector, paths) = Vector::from_bezpath(&bezpath);
+		let (vector, paths) = Vector::from_bezpath(bezpath);
 		let modification = Box::new(VectorModification::create_from_vector(&vector, &paths));
 
-		let shape = resolve_proto_node_type(graphene_std::vector::path::IDENTIFIER)
+		resolve_proto_node_type(graphene_std::vector::path::IDENTIFIER)
 			.expect("Path node does not exist")
-			.node_template_input_override([None, Some(NodeInput::value(TaggedValue::VectorModification(modification), false))]);
+			.node_template_input_override([None, Some(NodeInput::value(TaggedValue::VectorModification(modification), false))])
+	}
+
+	pub fn insert_vector(&mut self, bezpath: BezPath, layer: LayerNodeIdentifier, include_transform: bool, include_fill: bool, include_stroke: bool, stroke_below_fill: bool) {
+		let shape = Self::path_node_template(&bezpath);
 		let shape_id = NodeId::new();
 		self.network_interface.insert_node(shape_id, shape, &[]);
 		self.network_interface.move_node_to_chain_start(&shape_id, layer, &[], self.import);

@@ -15,8 +15,16 @@ pub struct Rectangle;
 
 impl Rectangle {
 	pub fn create_node() -> NodeTemplate {
+		Self::with_size(DVec2::ONE)
+	}
+
+	pub(crate) fn with_size(size: DVec2) -> NodeTemplate {
 		let node_type = resolve_proto_node_type(graphene_std::vector::generator_nodes::rectangle::IDENTIFIER).expect("Rectangle node can't be found");
-		node_type.node_template_input_override([None, Some(NodeInput::value(TaggedValue::Number(1.), false)), Some(NodeInput::value(TaggedValue::Number(1.), false))])
+		node_type.node_template_input_override([
+			None,
+			Some(NodeInput::value(TaggedValue::Number(size.x), false)),
+			Some(NodeInput::value(TaggedValue::Number(size.y), false)),
+		])
 	}
 
 	pub fn update_shape(

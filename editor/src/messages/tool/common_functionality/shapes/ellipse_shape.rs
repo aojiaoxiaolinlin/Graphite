@@ -15,8 +15,16 @@ pub struct Ellipse;
 
 impl Ellipse {
 	pub fn create_node() -> NodeTemplate {
+		Self::with_radii(DVec2::splat(0.5))
+	}
+
+	pub(crate) fn with_radii(radii: DVec2) -> NodeTemplate {
 		let node_type = resolve_proto_node_type(graphene_std::vector::generator_nodes::ellipse::IDENTIFIER).expect("Ellipse node can't be found");
-		node_type.node_template_input_override([None, Some(NodeInput::value(TaggedValue::Number(0.5), false)), Some(NodeInput::value(TaggedValue::Number(0.5), false))])
+		node_type.node_template_input_override([
+			None,
+			Some(NodeInput::value(TaggedValue::Number(radii.x), false)),
+			Some(NodeInput::value(TaggedValue::Number(radii.y), false)),
+		])
 	}
 
 	pub fn update_shape(

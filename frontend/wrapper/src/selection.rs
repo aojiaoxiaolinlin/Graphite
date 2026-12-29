@@ -3,7 +3,7 @@
 use crate::{EDITOR, EDITOR_HAS_CRASHED, EDITOR_WRAPPER};
 use editor::application::Editor;
 use editor::messages::prelude::FrontendMessage;
-use editor::selection::{SelectionEdit, SelectionError, SetSelectionFill};
+use editor::selection::{CreateShapes, SelectionEdit, SelectionError, SetSelectionFill};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::*;
@@ -31,6 +31,20 @@ pub fn read_selection() -> Result<JsValue, JsError> {
 pub fn set_selection_fill(request: JsValue) -> Result<JsValue, JsError> {
 	let request: SetSelectionFill = serde_wasm_bindgen::from_value(request)?;
 	apply_edit(|editor| editor.set_selection_fill(&request))
+}
+
+/// Create native vector layers in panel order and return the new selection.
+#[wasm_bindgen(js_name = createShapes)]
+pub fn create_shapes(request: JsValue) -> Result<JsValue, JsError> {
+	// serde-wasm-bindgen looks up just the declared keys of a struct. Buffer the complete object
+	// through deserialize_any so deny_unknown_fields also catches a misspelled optional paint or artboard.
+	#[derive(serde::Deserialize)]
+	#[serde(untagged, expecting = "a createShapes request with documentId, revision, optional artboardId and named shapes, without unknown fields")]
+	enum Request {
+		Create(CreateShapes),
+	}
+	let Request::Create(request) = serde_wasm_bindgen::from_value(request)?;
+	apply_edit(|editor| editor.create_shapes(&request))
 }
 
 /// Apply fill, stroke and document-space transforms as one undoable selection edit.
