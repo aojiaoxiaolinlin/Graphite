@@ -157,3 +157,49 @@ console.table(sword.layers);
 - 下载 `.graphite` 并重开后，21 个图层的 ID、名称、顺序和局部截图均一致。另开浏览器会话使用路径工具拖动剑尖，剑身上边界从 60 移至约 18.31，下边界保持 660。撤销后恢复原版本。
 
 下一步是让调用方按 ID 读取和修改路径锚点与控制柄，并将剑尖调整和护手改色放进同一次撤销。分组、桌面端调用和 MCP 接入仍待开发。
+
+## 2026-12-29 · 第四步，按 ID 调整锚点和控制柄
+
+共享 Rust 编辑器新增 `Editor::read_selection_paths` 和 `Editor::edit_selected_layers`。调用方可以一次读取多条选中路径，按图层分别修改锚点、控制柄、填色和描边。整批操作使用同一条撤销记录。[路径接口](editor/src/selection/path.rs) · [Web 入口](frontend/wrapper/src/selection.rs) · [测试](editor/src/selection/path/tests.rs)
+
+### 拉长剑尖并给护手改色
+
+运行第三步的三层短剑示例。用路径工具拖动护手一侧的锚点，选中剑身和护手，等 `geometryPending` 变为 `false`。以下示例读取最新版本，把剑尖上移 37 个文档单位，把两侧刃线改为三次贝塞尔曲线，并把护手填色改为金色。按一次撤销可回到手调护手后的版本。
+
+```js
+const api = await import("/wrapper/pkg/graphite_wasm_wrapper.js");
+const { documentId, revision, layers } = api.readSelection();
+const blade = layers.find(layer => layer.name === "剑身");
+const guard = layers.find(layer => layer.name === "护手");
+const [path] = api.readSelectionPaths({ documentId, revision, layerIds: [blade.id] });
+const tip = path.anchors.reduce((a, b) => a.position[1] < b.position[1] ? a : b);
+const left = path.segments.find(segment => segment.endId === tip.id);
+const right = path.segments.find(segment => segment.startId === tip.id);
+const [x, y] = tip.position;
+api.editSelectedLayers({
+    documentId, revision,
+    edits: [
+        {
+            layerId: blade.id,
+            anchors: [{ id: tip.id, position: [x, y - 37] }],
+            segments: [
+                { id: left.id, controls: [[x - 78, y + 96], [x - 35, y + 20]] },
+                { id: right.id, controls: [[x + 35, y + 20], [x + 78, y + 96]] },
+            ],
+        },
+        { layerId: guard.id, fill: "#f9ad32" },
+    ],
+});
+```
+
+- **按需读取**。`readSelection()` 的 `canEditPath` 表示当前图层的路径是否可写。`readSelectionPaths()` 按 `layerIds` 请求顺序返回路径，锚点和线段 ID 在所属图层内使用。`startId` 和 `endId` 引用锚点，`beginsPath` 标记每条子路径的第一段。例子用名称查找这份示例中特定的图层，同名图层可直接用快照中的 ID 指定。
+- **坐标与控制柄**。`position` 和 `controls` 均使用文档绝对坐标。省略一条线段时，控制柄跟随锚点移动。指定线段时，`controls` 依绘制方向列出全部控制点，传入 0、1、2 个点分别生成直线、二次、三次曲线。单独改动平滑点一侧的控制柄会解除平滑联动，对侧保留原位置。
+- **编辑范围**。路径读写面向选区内的原生 Path 节点。共享或锁定的路径可读取，写入会被拒绝。参数化图形仍可通过图层接口改色和变换。画师改动文档后，调用方需要重新读取选区版本和目标路径。无效 ID、重复目标、非有限坐标和待求值的路径会使整批请求在写入前失败。
+
+### 验证结果
+
+- 运行 `cargo test --locked -p graphite-editor --lib`，1,270 项通过，2 项按测试设置跳过。新增 7 项路径测试，覆盖旋转、镜像和非等比缩放的父级，锚点与控制柄同时定位，平滑联动、重复 ID、锁定和共享节点、保存重开与整批撤销。
+- 在 Chromium 153 运行第三步和第四步的连续示例。再打开 21 层短剑，用路径工具把护手左端从 `[739, 558]` 拖到约 `[712.32, 527.98]`。旧版本请求被拒绝。重新读取后在一次操作中把剑尖从 `[960, 60]` 移到 `[960, 23]`、调整两侧曲率并将护手改成金色。逐项比对护手的锚点、线段和控制柄，与手调后的数据完全一致。
+- 一次撤销恢复手调后的画面，重做和重新打开 `.graphite` 文件后的局部截图均与操作后的画面逐字节一致。重开后核对了剑身和护手的图层 ID、锚点 ID、线段 ID 和控制点位置。
+
+下一步是按 ID 对选中的部件分组并命名，验证整组变换和撤销时各图层的相对位置，检查组内路径能否继续逐点编辑。桌面端调用、MCP 和模型接入仍待开发。

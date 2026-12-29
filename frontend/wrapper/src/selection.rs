@@ -3,7 +3,7 @@
 use crate::{EDITOR, EDITOR_HAS_CRASHED, EDITOR_WRAPPER};
 use editor::application::Editor;
 use editor::messages::prelude::FrontendMessage;
-use editor::selection::{CreateShapes, SelectionEdit, SelectionError, SetSelectionFill};
+use editor::selection::{CreateShapes, LayerEdits, ReadSelectionPaths, SelectionEdit, SelectionError, SetSelectionFill};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::*;
@@ -33,18 +33,34 @@ pub fn set_selection_fill(request: JsValue) -> Result<JsValue, JsError> {
 	apply_edit(|editor| editor.set_selection_fill(&request))
 }
 
+// serde-wasm-bindgen looks up just the declared keys of a struct. Buffer the complete object
+// through deserialize_any so deny_unknown_fields also catches misspelled optional properties.
+#[derive(serde::Deserialize)]
+#[serde(untagged, expecting = "a request matching the command schema without unknown fields")]
+enum Request<T> {
+	Valid(T),
+}
+
 /// Create native vector layers in panel order and return the new selection.
 #[wasm_bindgen(js_name = createShapes)]
 pub fn create_shapes(request: JsValue) -> Result<JsValue, JsError> {
-	// serde-wasm-bindgen looks up just the declared keys of a struct. Buffer the complete object
-	// through deserialize_any so deny_unknown_fields also catches a misspelled optional paint or artboard.
-	#[derive(serde::Deserialize)]
-	#[serde(untagged, expecting = "a createShapes request with documentId, revision, optional artboardId and named shapes, without unknown fields")]
-	enum Request {
-		Create(CreateShapes),
-	}
-	let Request::Create(request) = serde_wasm_bindgen::from_value(request)?;
+	let Request::Valid(request): Request<CreateShapes> = serde_wasm_bindgen::from_value(request)?;
 	apply_edit(|editor| editor.create_shapes(&request))
+}
+
+/// Return selected path anchors and segment controls in document coordinates.
+#[wasm_bindgen(js_name = readSelectionPaths)]
+pub fn read_selection_paths(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<ReadSelectionPaths> = serde_wasm_bindgen::from_value(request)?;
+	let paths = with_editor(|editor| editor.read_selection_paths(&request))?;
+	Ok(paths.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
+}
+
+/// Apply a different set of path and paint edits to each targeted layer in one undo step.
+#[wasm_bindgen(js_name = editSelectedLayers)]
+pub fn edit_selected_layers(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<LayerEdits> = serde_wasm_bindgen::from_value(request)?;
+	apply_edit(|editor| editor.edit_selected_layers(&request))
 }
 
 /// Apply fill, stroke and document-space transforms as one undoable selection edit.

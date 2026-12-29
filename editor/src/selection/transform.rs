@@ -29,7 +29,7 @@ pub(super) fn document_bounds(layer: LayerNodeIdentifier, metadata: &DocumentMet
 	metadata.bounding_box_with_transform(layer, metadata.transform_to_document_as_rendered(layer))
 }
 
-fn invertible(matrix: DAffine2) -> bool {
+pub(super) fn invertible(matrix: DAffine2) -> bool {
 	matrix.is_finite() && matrix.matrix2.determinant().is_normal()
 }
 

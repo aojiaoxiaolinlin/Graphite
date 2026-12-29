@@ -16,8 +16,10 @@ use graphene_std::{Color, NodeParameter};
 use serde::{Deserialize, Serialize};
 
 mod create;
+mod path;
 mod transform;
 pub use create::{CreateShapes, PathSegment, Shape, ShapeGeometry};
+pub use path::{LayerEdit, LayerEdits, LayerPath, PathAnchor, PathSegmentEdit, ReadSelectionPaths, SelectedSegment};
 pub use transform::SelectionTransform;
 
 #[derive(Debug, Serialize)]
@@ -47,6 +49,7 @@ pub struct SelectedLayer {
 	pub stroke: Option<LayerStroke>,
 	pub can_set_stroke: bool,
 	pub can_transform: bool,
+	pub can_edit_path: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -132,6 +135,12 @@ pub enum SelectionError {
 	InvalidGeometry(String),
 	#[error("Specify the ID of a visible artboard when creating artwork in a document with multiple artboards")]
 	InvalidArtboard,
+	#[error("Layer {0} has no usable native Path node")]
+	UnsupportedPath(String),
+	#[error("Layer {0} needs a fill, stroke, anchor or segment edit")]
+	EmptyLayerEdit(String),
+	#[error("Layer {0} requires unique, existing anchor and segment IDs, finite coordinates and at most two controls per segment")]
+	InvalidPathEdit(String),
 }
 
 fn layer_id(layer: LayerNodeIdentifier) -> String {
@@ -254,6 +263,50 @@ impl StrokeEdit {
 	}
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+	Read,
+	Edit,
+}
+
+fn selected_targets<'a>(network: &NodeNetworkInterface, ids: impl Iterator<Item = &'a String>, access: Access) -> Result<Vec<LayerNodeIdentifier>, SelectionError> {
+	let selected = network.selected_nodes();
+	let available: HashMap<_, _> = selected.selected_layers(network.document_metadata()).map(|layer| (layer_id(layer), layer)).collect();
+	let mut seen = HashSet::new();
+	let mut layers = Vec::new();
+	for id in ids {
+		let &layer = available.get(id).ok_or_else(|| SelectionError::NotSelected(id.clone()))?;
+		if !seen.insert(layer) {
+			return Err(SelectionError::InvalidTargets);
+		}
+		if access == Access::Edit && selected.layer_locked(layer, network) {
+			return Err(SelectionError::Locked(id.clone()));
+		}
+		layers.push(layer);
+	}
+	if layers.is_empty() {
+		return Err(SelectionError::InvalidTargets);
+	}
+	Ok(layers)
+}
+
+fn plan_style(layer: LayerNodeIdentifier, color: Option<SRGBA8>, stroke: Option<&StrokeEdit>, network: &NodeNetworkInterface, messages: &mut Vec<Message>) -> Result<(), SelectionError> {
+	if let Some(color) = color {
+		let (fill, editable) = fill_details(layer, network);
+		if !editable {
+			return Err(SelectionError::UnsupportedFill(layer_id(layer)));
+		}
+		if fill != LayerFill::Solid(color.to_css_hex()) {
+			let color = Some(Color::from(color));
+			messages.push(GraphOperationMessage::FillColorSet { layer, color }.into());
+		}
+	}
+	if let Some(stroke) = stroke {
+		stroke.plan(layer, network, messages)?;
+	}
+	Ok(())
+}
+
 impl Editor {
 	fn selection_document(&self) -> Result<(DocumentId, &DocumentMessageHandler), SelectionError> {
 		let portfolio = &self.dispatcher.message_handlers.portfolio_message_handler;
@@ -302,6 +355,7 @@ impl Editor {
 					stroke: stroke.map(|(_, stroke)| stroke),
 					can_set_stroke: !locked && can_stroke,
 					can_transform: !locked && !geometry_pending && transform::editable_transform(layer, network).is_some(),
+					can_edit_path: !locked && !geometry_pending && path::path_transform(layer, network, Access::Edit).is_some(),
 				}
 			})
 			.collect();
@@ -334,50 +388,29 @@ impl Editor {
 			return Err(SelectionError::EmptyEdit);
 		}
 		let color = request.fill.as_deref().map(parse_color).transpose()?;
-		let selected = network.selected_nodes();
-		let available: HashMap<_, _> = selected.selected_layers(document.metadata()).map(|layer| (layer_id(layer), layer)).collect();
-		let mut targets = HashSet::new();
-		if request.layer_ids.is_empty() {
-			return Err(SelectionError::InvalidTargets);
-		}
-
+		let targets = selected_targets(network, request.layer_ids.iter(), Access::Edit)?;
 		let mut messages = Vec::new();
-		for id in &request.layer_ids {
-			let &layer = available.get(id).ok_or_else(|| SelectionError::NotSelected(id.clone()))?;
-			if !targets.insert(layer) {
-				return Err(SelectionError::InvalidTargets);
-			}
-			if selected.layer_locked(layer, network) {
-				return Err(SelectionError::Locked(id.clone()));
-			}
-			if let Some(color) = color {
-				let (fill, editable) = fill_details(layer, network);
-				if !editable {
-					return Err(SelectionError::UnsupportedFill(id.clone()));
-				}
-				if fill != LayerFill::Solid(color.to_css_hex()) {
-					let color = Some(Color::from(color));
-					messages.push(GraphOperationMessage::FillColorSet { layer, color }.into());
-				}
-			}
-			if let Some(stroke) = &request.stroke {
-				stroke.plan(layer, network, &mut messages)?;
-			}
+		for &layer in &targets {
+			plan_style(layer, color, request.stroke.as_ref(), network, &mut messages)?;
 		}
 		if let Some(transform) = &request.transform {
 			if self.dispatcher.message_handlers.portfolio_message_handler.executor.geometry_pending(id) {
 				return Err(SelectionError::GeometryPending);
 			}
-			transform.plan(&targets, network, &mut messages)?;
+			transform.plan(&targets.into_iter().collect(), network, &mut messages)?;
 		}
+		Ok(self.apply_selection_edits(messages))
+	}
+
+	fn apply_selection_edits(&mut self, mut messages: Vec<Message>) -> Vec<FrontendMessage> {
 		if messages.is_empty() {
-			return Ok(Vec::new());
+			return Vec::new();
 		}
 		messages.insert(0, DocumentMessage::StartTransaction.into());
 		messages.push(DocumentMessage::EndTransaction.into());
-		Ok(self.handle_message(Message::Batched {
+		self.handle_message(Message::Batched {
 			messages: messages.into_boxed_slice(),
-		}))
+		})
 	}
 }
 
