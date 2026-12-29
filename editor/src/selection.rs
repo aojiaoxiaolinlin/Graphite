@@ -2,15 +2,21 @@
 //! IDs cross JSON boundaries as decimal strings so a JavaScript client can round-trip every bit.
 
 use crate::application::Editor;
+use crate::consts::DEFAULT_STROKE_WIDTH;
 use crate::messages::portfolio::document::graph_operation::utility_types::ModifyInputsContext;
 use crate::messages::portfolio::document::node_graph::document_node_definitions::DefinitionIdentifier;
 use crate::messages::portfolio::document::utility_types::document_metadata::LayerNodeIdentifier;
 use crate::messages::portfolio::document::utility_types::network_interface::{NodeNetworkInterface, SoleDependentStep, TransactionStatus};
 use crate::messages::prelude::*;
+use graph_craft::document::NodeId;
 use graph_craft::document::value::TaggedValue;
-use graphene_std::Color;
 use graphene_std::color::SRGBA8;
+use graphene_std::vector::{fill, stroke, style::Stroke};
+use graphene_std::{Color, NodeParameter};
 use serde::{Deserialize, Serialize};
+
+mod transform;
+pub use transform::SelectionTransform;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,6 +24,8 @@ pub struct SelectionSnapshot {
 	pub document_id: String,
 	/// Opaque document content token, independent of pan and zoom.
 	pub revision: String,
+	/// Wait for a fresh snapshot before using its bounds to position artwork.
+	pub geometry_pending: bool,
 	pub layers: Vec<SelectedLayer>,
 }
 
@@ -34,6 +42,16 @@ pub struct SelectedLayer {
 	pub viewport_bounds: Option<[[f64; 2]; 2]>,
 	pub fill: LayerFill,
 	pub can_set_fill: bool,
+	pub stroke: Option<LayerStroke>,
+	pub can_set_stroke: bool,
+	pub can_transform: bool,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct LayerStroke {
+	pub paint: LayerFill,
+	/// A connected or animated width has no static value.
+	pub width: Option<f64>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -53,6 +71,25 @@ pub struct SetSelectionFill {
 	pub layer_ids: Vec<String>,
 	/// CSS sRGB in #rrggbb or #rrggbbaa form.
 	pub color: String,
+}
+
+/// All provided properties apply to the same explicit set of selected layers in one undo step.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SelectionEdit {
+	pub document_id: String,
+	pub revision: String,
+	pub layer_ids: Vec<String>,
+	pub fill: Option<String>,
+	pub stroke: Option<StrokeEdit>,
+	pub transform: Option<SelectionTransform>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrokeEdit {
+	pub color: Option<String>,
+	pub width: Option<f64>,
 }
 
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -75,38 +112,127 @@ pub enum SelectionError {
 	Locked(String),
 	#[error("Layer {0} has no editable fill input")]
 	UnsupportedFill(String),
+	#[error("Specify a fill, stroke or transform")]
+	EmptyEdit,
+	#[error("Specify a stroke color or a finite, nonnegative width")]
+	InvalidStroke,
+	#[error("Layer {0} has no editable stroke input")]
+	UnsupportedStroke(String),
+	#[error("Wait for the current render before transforming the selection")]
+	GeometryPending,
+	#[error("Layer {0} has no editable transform or usable geometry")]
+	UnsupportedTransform(String),
+	#[error("The transform must be finite and invertible. Supply at most one of translate and position")]
+	InvalidTransform,
 }
 
 fn layer_id(layer: LayerNodeIdentifier) -> String {
 	layer.to_node().0.to_string()
 }
 
-/// Look up precisely the visible Fill node that FillColorSet would modify. A user can wire
-/// the same node into several layers, in which case a local recolor would also affect siblings.
-fn fill_details(layer: LayerNodeIdentifier, network: &NodeNetworkInterface) -> (LayerFill, bool) {
-	let target = layer.to_node();
-	let paintable = !network.is_artboard(&target, &[]) && network.layer_hosts_paint_nodes(&target, &[]);
-	let fill = DefinitionIdentifier::ProtoNode(graphene_std::vector::fill::IDENTIFIER);
-	let Some(id) = ModifyInputsContext::locate_node_in_layer_chain(&fill, layer, network) else {
-		return (LayerFill::None, paintable);
-	};
-	let paint = network.document_network().nodes.get(&id).and_then(|node| node.input(graphene_std::vector::fill::PaintInput));
-	let fill = match paint.and_then(|input| input.as_value()) {
+fn parse_color(color: &str) -> Result<SRGBA8, SelectionError> {
+	let hex = color.strip_prefix('#').filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit())).ok_or(SelectionError::InvalidColor)?;
+	SRGBA8::from_hex_str(hex).ok_or(SelectionError::InvalidColor)
+}
+
+fn paint_value(value: Option<&TaggedValue>) -> LayerFill {
+	match value {
 		Some(TaggedValue::Color(color)) => LayerFill::Solid(SRGBA8::from(*color).to_css_hex()),
 		Some(TaggedValue::GradientRamp(_)) => LayerFill::Gradient,
 		Some(value) if value.is_no_paint() => LayerFill::None,
-		_ => return (LayerFill::Connected, false),
+		_ => LayerFill::Connected,
+	}
+}
+
+/// A node feeding multiple layers cannot be changed locally without editing its siblings too.
+fn editable_node(id: NodeId, layer: LayerNodeIdentifier, network: &NodeNetworkInterface) -> bool {
+	!network.is_locked(&id, &[])
+		&& network.is_sole_dependent(id, &[], |downstream, _| {
+			if downstream == layer.to_node() {
+				SoleDependentStep::Terminate
+			} else if network.is_layer(&downstream, &[]) {
+				SoleDependentStep::Escape
+			} else {
+				SoleDependentStep::Continue
+			}
+		})
+}
+
+fn paintable(layer: LayerNodeIdentifier, network: &NodeNetworkInterface) -> bool {
+	!network.is_artboard(&layer.to_node(), &[]) && network.layer_hosts_paint_nodes(&layer.to_node(), &[])
+}
+
+fn fill_details(layer: LayerNodeIdentifier, network: &NodeNetworkInterface) -> (LayerFill, bool) {
+	let reference = DefinitionIdentifier::ProtoNode(fill::IDENTIFIER);
+	let Some(id) = ModifyInputsContext::locate_node_in_layer_chain(&reference, layer, network) else {
+		return (LayerFill::None, paintable(layer, network));
 	};
-	let local = network.is_sole_dependent(id, &[], |downstream, _| {
-		if downstream == target {
-			SoleDependentStep::Terminate
-		} else if network.is_layer(&downstream, &[]) {
-			SoleDependentStep::Escape
-		} else {
-			SoleDependentStep::Continue
+	let fill = paint_value(network.document_node(&id, &[]).and_then(|node| node.input_value(fill::PaintInput)));
+	let editable = fill != LayerFill::Connected && paintable(layer, network) && editable_node(id, layer, network);
+	(fill, editable)
+}
+
+fn stroke_details(layer: LayerNodeIdentifier, network: &NodeNetworkInterface) -> (Option<(NodeId, LayerStroke)>, bool) {
+	let reference = DefinitionIdentifier::ProtoNode(stroke::IDENTIFIER);
+	let Some(id) = ModifyInputsContext::locate_node_in_layer_chain(&reference, layer, network) else {
+		return (None, paintable(layer, network));
+	};
+	let Some(node) = network.document_node(&id, &[]) else { return (None, false) };
+	let paint = paint_value(node.input_value(stroke::PaintInput));
+	let width = match node.input_value(stroke::WeightInput) {
+		Some(TaggedValue::Number(width)) => Some(*width),
+		_ => None,
+	};
+	let editable = paint != LayerFill::Connected && width.is_some() && paintable(layer, network) && editable_node(id, layer, network);
+	(Some((id, LayerStroke { paint, width })), editable)
+}
+
+impl StrokeEdit {
+	fn plan(&self, layer: LayerNodeIdentifier, network: &NodeNetworkInterface, messages: &mut Vec<Message>) -> Result<(), SelectionError> {
+		let color = self.color.as_deref().map(parse_color).transpose()?;
+		if (color.is_none() && self.width.is_none()) || self.width.is_some_and(|width| !width.is_finite() || width < 0.) {
+			return Err(SelectionError::InvalidStroke);
 		}
-	});
-	(fill, paintable && local && !network.is_locked(&id, &[]))
+		let (current, editable) = stroke_details(layer, network);
+		if !editable {
+			return Err(SelectionError::UnsupportedStroke(layer_id(layer)));
+		}
+		let Some((node_id, current)) = current else {
+			let width = self.width.unwrap_or(DEFAULT_STROKE_WIDTH);
+			if width > 0. {
+				let stroke = Stroke::new(width);
+				let color = Some(color.map(Color::from).unwrap_or(Color::BLACK));
+				messages.push(GraphOperationMessage::StrokeSet { layer, color, stroke }.into());
+			}
+			return Ok(());
+		};
+		// Only touch the requested inputs. Cap, join, dashes and any wires to them belong to the artist.
+		if let Some(color) = color
+			&& current.paint != LayerFill::Solid(color.to_css_hex())
+		{
+			messages.push(
+				NodeGraphMessage::SetInputValue {
+					node_id,
+					input_index: stroke::PaintInput::INDEX,
+					value: TaggedValue::Color(color.into()).into(),
+				}
+				.into(),
+			);
+		}
+		if let Some(width) = self.width
+			&& current.width != Some(width)
+		{
+			messages.push(
+				NodeGraphMessage::SetInputValue {
+					node_id,
+					input_index: stroke::WeightInput::INDEX,
+					value: TaggedValue::Number(width).into(),
+				}
+				.into(),
+			);
+		}
+		Ok(())
+	}
 }
 
 impl Editor {
@@ -123,6 +249,7 @@ impl Editor {
 	/// Selected artwork in layer-panel order, including layers with inherited locks.
 	pub fn selection_snapshot(&self) -> Result<SelectionSnapshot, SelectionError> {
 		let (id, document) = self.selection_document()?;
+		let geometry_pending = self.dispatcher.message_handlers.portfolio_message_handler.executor.geometry_pending(id);
 		let metadata = document.metadata();
 		let network = &document.network_interface;
 		let selected = network.selected_nodes();
@@ -130,23 +257,28 @@ impl Editor {
 			.selected_layers(metadata)
 			.map(|layer| {
 				let locked = selected.layer_locked(layer, network);
-				let (fill, editable) = fill_details(layer, network);
+				let (fill, can_fill) = fill_details(layer, network);
+				let (stroke, can_stroke) = stroke_details(layer, network);
 				SelectedLayer {
 					id: layer_id(layer),
 					parent_id: layer.parent(metadata).filter(|&parent| parent != LayerNodeIdentifier::ROOT_PARENT).map(layer_id),
 					name: network.display_name(&layer.to_node(), &[]),
 					locked,
 					visible: selected.layer_visible(layer, network),
-					document_bounds: metadata.bounding_box_document(layer).map(|bounds| bounds.map(Into::into)),
+					document_bounds: transform::document_bounds(layer, metadata).map(|bounds| bounds.map(Into::into)),
 					viewport_bounds: metadata.bounding_box_viewport(layer).map(|bounds| bounds.map(Into::into)),
-					can_set_fill: !locked && editable,
+					can_set_fill: !locked && can_fill,
 					fill,
+					stroke: stroke.map(|(_, stroke)| stroke),
+					can_set_stroke: !locked && can_stroke,
+					can_transform: !locked && !geometry_pending && transform::editable_transform(layer, network).is_some(),
 				}
 			})
 			.collect();
 		Ok(SelectionSnapshot {
 			document_id: id.0.to_string(),
 			revision: document.current_hash().to_string(),
+			geometry_pending,
 			layers,
 		})
 	}
@@ -154,6 +286,18 @@ impl Editor {
 	/// Change an explicit subset of the current selection as one undo step. Deliver the returned
 	/// frontend messages just like the result of Editor::handle_message.
 	pub fn set_selection_fill(&mut self, request: &SetSelectionFill) -> Result<Vec<FrontendMessage>, SelectionError> {
+		self.edit_selection(&SelectionEdit {
+			document_id: request.document_id.clone(),
+			revision: request.revision.clone(),
+			layer_ids: request.layer_ids.clone(),
+			fill: Some(request.color.clone()),
+			stroke: None,
+			transform: None,
+		})
+	}
+
+	/// Preflight all targets and properties before enqueuing a single undoable edit.
+	pub fn edit_selection(&mut self, request: &SelectionEdit) -> Result<Vec<FrontendMessage>, SelectionError> {
 		let (id, document) = self.selection_document()?;
 		let network = &document.network_interface;
 		if network.transaction_status() != TransactionStatus::Finished || document.previewed_history_step().is_some() {
@@ -162,40 +306,45 @@ impl Editor {
 		if request.document_id != id.0.to_string() || request.revision != document.current_hash().to_string() {
 			return Err(SelectionError::StaleDocument);
 		}
-		let hex = request
-			.color
-			.strip_prefix('#')
-			.filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
-			.ok_or(SelectionError::InvalidColor)?;
-		let color = SRGBA8::from_hex_str(hex).ok_or(SelectionError::InvalidColor)?;
-		let desired = LayerFill::Solid(color.to_css_hex());
+		if request.fill.is_none() && request.stroke.is_none() && request.transform.is_none() {
+			return Err(SelectionError::EmptyEdit);
+		}
+		let color = request.fill.as_deref().map(parse_color).transpose()?;
 		let selected = network.selected_nodes();
 		let available: HashMap<_, _> = selected.selected_layers(document.metadata()).map(|layer| (layer_id(layer), layer)).collect();
-		let mut seen = HashSet::new();
-		if request.layer_ids.is_empty() || !request.layer_ids.iter().all(|id| seen.insert(id)) {
+		let mut targets = HashSet::new();
+		if request.layer_ids.is_empty() {
 			return Err(SelectionError::InvalidTargets);
 		}
 
-		// Validate the whole batch before starting a transaction.
 		let mut messages = Vec::new();
 		for id in &request.layer_ids {
 			let &layer = available.get(id).ok_or_else(|| SelectionError::NotSelected(id.clone()))?;
+			if !targets.insert(layer) {
+				return Err(SelectionError::InvalidTargets);
+			}
 			if selected.layer_locked(layer, network) {
 				return Err(SelectionError::Locked(id.clone()));
 			}
-			let (fill, editable) = fill_details(layer, network);
-			if !editable {
-				return Err(SelectionError::UnsupportedFill(id.clone()));
+			if let Some(color) = color {
+				let (fill, editable) = fill_details(layer, network);
+				if !editable {
+					return Err(SelectionError::UnsupportedFill(id.clone()));
+				}
+				if fill != LayerFill::Solid(color.to_css_hex()) {
+					let color = Some(Color::from(color));
+					messages.push(GraphOperationMessage::FillColorSet { layer, color }.into());
+				}
 			}
-			if fill != desired {
-				messages.push(
-					GraphOperationMessage::FillColorSet {
-						layer,
-						color: Some(Color::from(color)),
-					}
-					.into(),
-				);
+			if let Some(stroke) = &request.stroke {
+				stroke.plan(layer, network, &mut messages)?;
 			}
+		}
+		if let Some(transform) = &request.transform {
+			if self.dispatcher.message_handlers.portfolio_message_handler.executor.geometry_pending(id) {
+				return Err(SelectionError::GeometryPending);
+			}
+			transform.plan(&targets, network, &mut messages)?;
 		}
 		if messages.is_empty() {
 			return Ok(Vec::new());
@@ -211,11 +360,23 @@ impl Editor {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::messages::portfolio::document::graph_operation::utility_types::TransformIn;
 	use crate::messages::portfolio::document::utility_types::misc::GroupFolderType;
 	use crate::messages::portfolio::document::utility_types::network_interface::InputConnector;
-	use crate::messages::tool::common_functionality::graph_modification_utils::{get_fill_color, get_fill_id};
+	use crate::messages::tool::common_functionality::graph_modification_utils::{get_fill_color, get_fill_id, get_stroke_id, get_stroke_options};
 	use crate::test_utils::EditorTestUtils;
+	use glam::{DAffine2, DVec2};
 	use graph_craft::document::NodeInput;
+	use graphene_std::vector::style::StrokeCap;
+	use serde_json::json;
+
+	fn edit(editor: &EditorTestUtils, mut properties: serde_json::Value) -> SelectionEdit {
+		let snapshot = editor.editor.selection_snapshot().unwrap();
+		properties["documentId"] = json!(snapshot.document_id);
+		properties["revision"] = json!(snapshot.revision);
+		properties["layerIds"] = json!(snapshot.layers.iter().map(|layer| &layer.id).collect::<Vec<_>>());
+		serde_json::from_value(properties).unwrap()
+	}
 
 	fn recolor(snapshot: &SelectionSnapshot) -> SetSelectionFill {
 		SetSelectionFill {
@@ -232,6 +393,176 @@ mod tests {
 		let left = editor.get_selected_layer().await.unwrap();
 		editor.draw_rect(100., 20., 140., 60.).await;
 		[left, editor.get_selected_layer().await.unwrap()]
+	}
+
+	#[tokio::test]
+	async fn combined_edit_uses_document_axes_inside_a_rotated_scaled_parent() {
+		let mut editor = EditorTestUtils::create();
+		let [left, right] = rectangles(&mut editor).await;
+		editor
+			.handle_message(DocumentMessage::GroupSelectedLayers {
+				group_folder_type: GroupFolderType::Layer,
+			})
+			.await;
+		let group = right.parent(editor.active_document().metadata()).unwrap();
+		editor
+			.handle_message(GraphOperationMessage::TransformSet {
+				layer: group,
+				transform: DAffine2::from_scale_angle_translation(DVec2::new(2., 0.75), 0.42, DVec2::new(-65., 17.)),
+				transform_in: TransformIn::Local,
+				skip_rerender: false,
+			})
+			.await;
+		editor
+			.handle_message(NodeGraphMessage::SelectedNodesSet {
+				nodes: vec![left.to_node(), right.to_node()],
+			})
+			.await;
+		let before = editor.editor.selection_snapshot().unwrap();
+		assert!(before.layers.iter().all(|layer| layer.can_transform && layer.can_set_stroke));
+		let original = [left, right].map(|layer| editor.active_document().metadata().transform_to_document(layer));
+		let request = edit(
+			&editor,
+			json!({
+				"fill": "#ffdc00", "stroke": {"color": "#174aaa80", "width": 7.5},
+				"transform": { "scale": [1.5, 0.5], "rotationDegrees": 90, "pivot": [25, 20], "translate": [13, -22] }
+			}),
+		);
+		editor.editor.edit_selection(&request).unwrap();
+		editor.eval_graph_until_finished().await.unwrap();
+		let after = editor.editor.selection_snapshot().unwrap();
+		for layer in &after.layers {
+			assert_eq!(layer.fill, LayerFill::Solid("#ffdc00".into()));
+			let stroke = layer.stroke.as_ref().unwrap();
+			assert_eq!(stroke.width, Some(7.5));
+			assert_eq!(stroke.paint, LayerFill::Solid("#174aaa80".into()));
+		}
+		for (layer, old) in [left, right].into_iter().zip(original) {
+			let actual = editor.active_document().metadata().transform_to_document(layer);
+			for point in [DVec2::ZERO, DVec2::X, DVec2::Y] {
+				let relative = old.transform_point2(point) - DVec2::new(25., 20.);
+				let expected = DVec2::new(-relative.y * 0.5, relative.x * 1.5) + DVec2::new(38., -2.);
+				assert!(actual.transform_point2(point).abs_diff_eq(expected, 1e-6));
+			}
+		}
+		editor.handle_message(DocumentMessage::Undo).await;
+		assert_eq!(editor.editor.selection_snapshot().unwrap().revision, before.revision);
+		editor.handle_message(DocumentMessage::Redo).await;
+		assert_eq!(editor.editor.selection_snapshot().unwrap().revision, after.revision);
+	}
+
+	#[tokio::test]
+	async fn group_and_child_move_once_and_only_requested_layers_determine_the_pivot() {
+		let mut editor = EditorTestUtils::create();
+		let [left, right] = rectangles(&mut editor).await;
+		editor
+			.handle_message(DocumentMessage::GroupSelectedLayers {
+				group_folder_type: GroupFolderType::Layer,
+			})
+			.await;
+		let group = right.parent(editor.active_document().metadata()).unwrap();
+		let nodes = vec![left.to_node(), group.to_node(), right.to_node()];
+		editor.handle_message(NodeGraphMessage::SelectedNodesSet { nodes }).await;
+		let original_left = editor.active_document().metadata().bounding_box_document(left).unwrap();
+		let mut request = edit(&editor, json!({ "transform": { "position": [40., 50.], "scale": [2., 3.] } }));
+		assert_eq!(request.layer_ids.len(), 3);
+		request.layer_ids.retain(|id| *id != layer_id(left));
+		editor.editor.edit_selection(&request).unwrap();
+		editor.eval_graph_until_finished().await.unwrap();
+		let metadata = editor.active_document().metadata();
+		assert_eq!(metadata.bounding_box_document(left).unwrap(), original_left);
+		let [min, max] = metadata.bounding_box_document(right).unwrap();
+		assert!(((min + max) * 0.5).abs_diff_eq(DVec2::new(40., 50.), 1e-6), "{min} {max}");
+		assert!((max - min).abs_diff_eq(DVec2::new(80., 120.), 1e-6));
+	}
+
+	#[tokio::test]
+	async fn editing_stroke_width_preserves_other_settings_and_creates_a_missing_stroke() {
+		let mut editor = EditorTestUtils::create();
+		let [_, right] = rectangles(&mut editor).await;
+		let mut stroke = Stroke::new(3.);
+		stroke.cap = StrokeCap::Round;
+		stroke.dash_lengths = vec![5., 2.];
+		editor
+			.handle_message(GraphOperationMessage::StrokeSet {
+				layer: right,
+				color: Some(Color::RED),
+				stroke,
+			})
+			.await;
+		let options = get_stroke_options(right, &editor.active_document().network_interface).unwrap();
+		let request = edit(&editor, json!({ "stroke": { "width": 6. } }));
+		editor.editor.edit_selection(&request).unwrap();
+		editor.eval_graph_until_finished().await.unwrap();
+		let snapshot = editor.editor.selection_snapshot().unwrap();
+		let current = snapshot.layers[0].stroke.as_ref().unwrap();
+		assert_eq!(current.width, Some(6.));
+		assert_eq!(current.paint, LayerFill::Solid("#ff0000".into()));
+		assert_eq!(get_stroke_options(right, &editor.active_document().network_interface).unwrap(), options);
+		let stroke = get_stroke_id(right, &editor.active_document().network_interface).unwrap();
+		editor
+			.handle_message(NodeGraphMessage::DeleteNodes {
+				node_ids: vec![stroke],
+				delete_children: true,
+			})
+			.await;
+		assert!(editor.editor.selection_snapshot().unwrap().layers[0].stroke.is_none());
+		let request = edit(&editor, json!({ "stroke": { "color": "#aaffcc" } }));
+		editor.editor.edit_selection(&request).unwrap();
+		editor.eval_graph_until_finished().await.unwrap();
+		let snapshot = editor.editor.selection_snapshot().unwrap();
+		let stroke = snapshot.layers[0].stroke.as_ref().unwrap();
+		assert_eq!(stroke.paint, LayerFill::Solid("#aaffcc".into()));
+		assert_eq!(stroke.width, Some(DEFAULT_STROKE_WIDTH));
+	}
+
+	#[tokio::test]
+	async fn wired_stroke_and_transform_inputs_are_preserved() {
+		use crate::messages::portfolio::document::utility_types::network_interface::OutputConnector;
+		use graphene_std::transform_nodes::transform;
+
+		let mut editor = EditorTestUtils::create();
+		let [_, right] = rectangles(&mut editor).await;
+		let number = editor.create_node_by_name(DefinitionIdentifier::ProtoNode(graphene_std::math_nodes::number::IDENTIFIER)).await;
+		let network = &mut editor.active_document_mut().network_interface;
+		let stroke_id = get_stroke_id(right, network).unwrap();
+		let transform_id = ModifyInputsContext::locate_node_in_layer_chain(&DefinitionIdentifier::ProtoNode(transform::IDENTIFIER), right, network).unwrap();
+		let width = InputConnector::node(stroke_id, stroke::WeightInput);
+		let rotation = InputConnector::node(transform_id, transform::RotationInput);
+		for input in [&width, &rotation] {
+			network.create_wire(&OutputConnector::primary_output(number), input, &[]);
+		}
+		editor.handle_message(NodeGraphMessage::SelectedNodesSet { nodes: vec![right.to_node()] }).await;
+		let snapshot = editor.editor.selection_snapshot().unwrap();
+		let layer = &snapshot.layers[0];
+		assert!(!layer.can_set_stroke && !layer.can_transform);
+		assert_eq!(layer.stroke.as_ref().unwrap().width, None);
+		let edit_width = edit(&editor, json!({"fill": "#990000", "stroke": {"width": 8.}}));
+		assert_eq!(editor.editor.edit_selection(&edit_width).unwrap_err(), SelectionError::UnsupportedStroke(layer_id(right)));
+		let rotate = edit(&editor, json!({"fill": "#990000", "transform": {"rotationDegrees": 45.}}));
+		assert_eq!(editor.editor.edit_selection(&rotate).unwrap_err(), SelectionError::UnsupportedTransform(layer_id(right)));
+		assert_eq!(editor.editor.selection_snapshot().unwrap().revision, snapshot.revision);
+	}
+
+	#[tokio::test]
+	async fn invalid_or_stale_geometry_prevents_partial_writes() {
+		let mut editor = EditorTestUtils::create();
+		rectangles(&mut editor).await;
+		let original = editor.active_document().current_hash();
+		for invalid in [json!({"scale":[0., 1.]}), json!({"translate":[1., 0.], "position":[0., 1.]})] {
+			let request = edit(&editor, json!({ "fill": "#ff3300", "stroke": {"width": 12.}, "transform": invalid }));
+			assert_eq!(editor.editor.edit_selection(&request).unwrap_err(), SelectionError::InvalidTransform);
+		}
+		let request = edit(&editor, json!({ "fill": "#ff3300", "stroke": { "width": -2. } }));
+		assert_eq!(editor.editor.edit_selection(&request).unwrap_err(), SelectionError::InvalidStroke);
+		let request = edit(&editor, json!({ "transform": { "rotationDegrees": 360. } }));
+		assert!(editor.editor.edit_selection(&request).unwrap().is_empty());
+		editor.render_without_applying().await;
+		assert!(editor.editor.selection_snapshot().unwrap().geometry_pending);
+		let request = edit(&editor, json!({ "fill": "#ff3300", "transform": { "translate": [2., 0.] } }));
+		assert_eq!(editor.editor.edit_selection(&request).unwrap_err(), SelectionError::GeometryPending);
+		assert_eq!(editor.active_document().current_hash(), original);
+		assert_eq!(editor.active_document().network_interface.transaction_status(), TransactionStatus::Finished);
 	}
 
 	#[tokio::test]
@@ -271,12 +602,20 @@ mod tests {
 		let mut editor = EditorTestUtils::create();
 		let [left, right] = rectangles(&mut editor).await;
 		let network = &mut editor.active_document_mut().network_interface;
+		// A new Transform would be inserted before this shared Fill, affecting both layers.
+		let reference = DefinitionIdentifier::ProtoNode(graphene_std::transform_nodes::transform::IDENTIFIER);
+		let transform = ModifyInputsContext::locate_node_in_layer_chain(&reference, right, network).unwrap();
+		network.delete_nodes(vec![transform], false, &[]);
+		assert!(ModifyInputsContext::locate_node_in_layer_chain(&reference, right, network).is_none());
 		let shared = get_fill_id(right, network).unwrap();
 		network.set_input(&InputConnector::layer_secondary_input(left.to_node()), NodeInput::node(shared, 0), &[]);
 		let snapshot = editor.editor.selection_snapshot().unwrap();
 		assert_eq!(snapshot.layers.len(), 1);
 		assert_eq!(snapshot.layers[0].id, layer_id(right));
 		assert!(!snapshot.layers[0].can_set_fill);
+		assert!(!snapshot.layers[0].can_transform);
+		let move_right = edit(&editor, json!({"transform": {"translate": [12., 0.]}}));
+		assert_eq!(editor.editor.edit_selection(&move_right).unwrap_err(), SelectionError::UnsupportedTransform(layer_id(right)));
 		assert_eq!(editor.editor.set_selection_fill(&recolor(&snapshot)).unwrap_err(), SelectionError::UnsupportedFill(layer_id(right)));
 		assert_eq!(editor.editor.selection_snapshot().unwrap().revision, snapshot.revision);
 	}

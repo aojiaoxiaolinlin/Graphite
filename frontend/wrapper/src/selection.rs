@@ -2,7 +2,8 @@
 
 use crate::{EDITOR, EDITOR_HAS_CRASHED, EDITOR_WRAPPER};
 use editor::application::Editor;
-use editor::selection::{SelectionError, SetSelectionFill};
+use editor::messages::prelude::FrontendMessage;
+use editor::selection::{SelectionEdit, SelectionError, SetSelectionFill};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::*;
@@ -29,10 +30,21 @@ pub fn read_selection() -> Result<JsValue, JsError> {
 #[wasm_bindgen(js_name = setSelectionFill)]
 pub fn set_selection_fill(request: JsValue) -> Result<JsValue, JsError> {
 	let request: SetSelectionFill = serde_wasm_bindgen::from_value(request)?;
+	apply_edit(|editor| editor.set_selection_fill(&request))
+}
+
+/// Apply fill, stroke and document-space transforms as one undoable selection edit.
+#[wasm_bindgen(js_name = editSelection)]
+pub fn edit_selection(request: JsValue) -> Result<JsValue, JsError> {
+	let request: SelectionEdit = serde_wasm_bindgen::from_value(request)?;
+	apply_edit(|editor| editor.edit_selection(&request))
+}
+
+fn apply_edit(operation: impl FnOnce(&mut Editor) -> Result<Vec<FrontendMessage>, SelectionError>) -> Result<JsValue, JsError> {
 	let wrapper = EDITOR_WRAPPER
 		.with(|slot| slot.try_lock().ok().and_then(|guard| guard.clone()))
 		.ok_or_else(|| JsError::new("Editor UI is not ready"))?;
-	let messages = with_editor(|editor| editor.set_selection_fill(&request))?;
+	let messages = with_editor(operation)?;
 	// Release both locks before invoking any JS callbacks.
 	wrapper.deliver_frontend_messages(messages);
 	read_selection()

@@ -279,6 +279,11 @@ impl NodeGraphExecutor {
 		self.work_in_progress == Some(document_id)
 	}
 
+	/// Bounds and parent transforms can still describe a previous frame until these results arrive.
+	pub(crate) fn geometry_pending(&self, document_id: DocumentId) -> bool {
+		self.is_work_in_progress(document_id) || self.futures.iter().any(|(_, context)| context.document_id == document_id)
+	}
+
 	/// Cancels the work in progress of the node at this full path from the root network.
 	pub fn cancel_node_work(&self, node_path: Vec<NodeId>) {
 		self.sender.send(GraphRuntimeRequest::Cancel(node_path)).expect("Failed to send the cancellation");

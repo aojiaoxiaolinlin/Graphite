@@ -70,3 +70,38 @@ cargo test --locked -p graphite-editor --lib -- selection::tests fill_tool::
 ```
 
 下一步是让同一套接口支持描边与精确移动，验证变换过的父级下如何将文档坐标映射到图层。桌面端调用、MCP 和自然语言助手仍待接入。
+
+## 2026-12-29 · 第二步，描边与文档坐标变换
+
+`editSelection()` 可以在一次操作中给指定图层改填色、调描边、移动、缩放和旋转。一次撤销恢复整批修改。`setSelectionFill()` 继续接受第一步的请求格式。[Rust 接口](editor/src/selection.rs) · [坐标变换](editor/src/selection/transform.rs) · [Web 入口](frontend/wrapper/src/selection.rs)
+
+### 在 Web 开发版试用
+
+选中矩形，待画面稳定后，在开发者控制台运行以下示例。矩形会变成金色、加上深蓝描边，沿文档横轴放大 25%、纵轴缩小 20%，绕中心顺时针旋转 30°，再向右移动 80、向上移动 40 个文档单位。
+
+```js
+const api = await import("/wrapper/pkg/graphite_wasm_wrapper.js");
+const selection = api.readSelection();
+if (selection.layers.length && selection.layers.every(layer => layer.canSetFill && layer.canSetStroke && layer.canTransform)) {
+    api.editSelection({
+        documentId: selection.documentId,
+        revision: selection.revision,
+        layerIds: selection.layers.map(layer => layer.id),
+        fill: "#ffc24e",
+        stroke: { color: "#213d77", width: 15 },
+        transform: { scale: [1.25, 0.8], rotationDegrees: 30, translate: [80, -40] },
+    });
+}
+```
+
+- **描边**可单独设置颜色或宽度，已有描边保留端点、拐角和虚线等参数。创建描边时，省略颜色默认用黑色，省略宽度默认用 2 个单位。宽度为零时隐藏描边。`readSelection()` 返回 `stroke.paint` 和 `stroke.width`，缺少描边节点时 `stroke` 为 `null`。
+- **定位**默认使用请求中所有目标的几何包围盒中心作为共同支点，`pivot: [x, y]` 可以指定支点。`position: [x, y]` 将支点放到绝对位置，`translate: [dx, dy]` 表示相对位移。两者选其一或同时省略。负缩放表示镜像。父子图层同时入选时，子图层继承父级的几何变换一次。
+- **读取结果**时，`geometryPending: true` 表示编辑器正在计算新画面。等下一帧再调用 `readSelection()`，直到该标志为 `false` 后使用边界或提交下一次变换。样式读取与几何求值可以分别进行。
+- **写入保护**在开启事务前检查整批参数和目标。线宽为负、缩放为零、输入由节点连线驱动或目标操作会改动共享节点时，接口会报告错误。调用方可以先查看 `canSetFill`、`canSetStroke` 和 `canTransform`。
+
+### 验证结果
+
+- 运行 `cargo test --locked -p graphite-editor --lib`，1,258 项通过，2 项按测试设置跳过。9 项选区测试覆盖父级旋转与非等比缩放、父子同时入选、保留虚线样式、连线和共享节点保护、无效请求及整批撤销。
+- 在 Chromium 153 中实测上述组合编辑，核对几何中心位移、旋转后的包围盒、填色和描边。移开鼠标后，撤销和重做的局部截图与操作前后分别逐字节一致。另验证了绝对定位、过期请求和第一步的填色接口。
+
+下一步是从空白画布创建具名的矩形、椭圆与贝塞尔路径。当前可通过 Rust 内核和 Web 开发版接口操作选区。桌面端调用和模型接入仍待开发。

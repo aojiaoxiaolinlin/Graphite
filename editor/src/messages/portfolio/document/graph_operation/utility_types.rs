@@ -1090,21 +1090,22 @@ impl<'a> ModifyInputsContext<'a> {
 		}
 	}
 
+	/// The paint node whose input would be rewired when inserting a new Transform, if any.
+	pub(crate) fn transform_insertion_paint_node(output_layer: LayerNodeIdentifier, network: &NodeNetworkInterface) -> Option<NodeId> {
+		let paint_nodes = [graphene_std::vector_nodes::fill::IDENTIFIER, graphene_std::vector_nodes::stroke::IDENTIFIER].map(DefinitionIdentifier::ProtoNode);
+		network
+			.upstream_flow_back_from_nodes(vec![output_layer.to_node()], &[], FlowType::HorizontalFlow)
+			.skip(1)
+			.take_while(|node_id| !network.is_layer(node_id, &[]))
+			.filter(|node_id| network.reference(node_id, &[]).is_some_and(|reference| paint_nodes.contains(&reference)))
+			.last()
+	}
+
 	/// Creates the layer's Transform node upstream of its Fill and Stroke, as the Shape tools build it,
 	/// so transforming the layer resizes its geometry and leaves its stroke weight as set.
 	fn create_transform_node(&mut self) -> Option<NodeId> {
 		let output_layer = self.get_output_layer()?;
-		let paint_nodes = [graphene_std::vector_nodes::fill::IDENTIFIER, graphene_std::vector_nodes::stroke::IDENTIFIER].map(DefinitionIdentifier::ProtoNode);
-
-		// The most upstream Fill or Stroke in the layer's own chain
-		let upstream_paint_node = self
-			.network_interface
-			.upstream_flow_back_from_nodes(vec![output_layer.to_node()], &[], FlowType::HorizontalFlow)
-			.skip(1)
-			.take_while(|node_id| !self.network_interface.is_layer(node_id, &[]))
-			.filter(|node_id| self.network_interface.reference(node_id, &[]).is_some_and(|reference| paint_nodes.contains(&reference)))
-			.last();
-		let Some(paint_node) = upstream_paint_node else {
+		let Some(paint_node) = Self::transform_insertion_paint_node(output_layer, self.network_interface) else {
 			return self.existing_proto_node_id(graphene_std::transform_nodes::transform::IDENTIFIER, true);
 		};
 
