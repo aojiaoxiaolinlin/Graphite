@@ -139,6 +139,7 @@ pub fn selection_error_code(err: &SelectionError) -> &'static str {
 		SelectionError::UnsupportedBlendMode(_) => "UnsupportedBlendMode",
 		SelectionError::InvalidBooleanLayers => "InvalidBooleanLayers",
 		SelectionError::InvalidParameter(_) => "InvalidParameter",
+		SelectionError::InvalidSymbol(_) => "InvalidSymbol",
 	}
 }
 
