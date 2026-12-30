@@ -1,17 +1,14 @@
 //! Graphite evaluates the saved layers once. Only B3 vector data crosses the runtime boundary.
-mod artwork;
-mod project;
-mod skin;
 
 use animation_asset::{Asset, AssetCodec, Attachment, Binary, Clip, Definition, Instance, Joint, MeshCache, Morph, Parameter, Slot, Socket, SurfaceSocket, Transform, VERSION};
 use animation_player::Player;
-use artwork::Artwork;
 use clap::Parser;
+use graphite_animation_export::artwork::Artwork;
+use graphite_animation_export::procedural_bake::{DiagnosticReport, ProceduralBakeReport, SharedGeometryPool, analyze_network};
+use graphite_animation_export::{Result, project, skin};
 use serde::Deserialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Export embedded animation or supply a legacy JSON manifest between PROJECT and OUTPUT.
 #[derive(Parser)]
@@ -20,6 +17,9 @@ struct Args {
 	project: PathBuf,
 	manifest: Option<PathBuf>,
 	output: PathBuf,
+	/// Optional path to write structured procedural bake & G2DA v1 diagnostics JSON report.
+	#[arg(long)]
+	diagnostics: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +74,7 @@ struct Drawing {
 }
 
 impl Drawing {
-	fn extract(self, art: &Artwork, joints: &[Joint]) -> Result<Attachment> {
+	fn extract(self, art: &Artwork, joints: &[Joint], pool: &mut SharedGeometryPool, diagnostics: &mut DiagnosticReport) -> Result<Attachment> {
 		let mut attachment = Attachment {
 			id: self.id,
 			points: Vec::new(),
@@ -84,19 +84,24 @@ impl Drawing {
 			skin: None,
 			mesh: self.mesh,
 		};
-		art.extract(&self.layer, self.origin, &mut attachment)?;
+		art.extract_with_diagnostics(&self.layer, self.origin, &mut attachment, Some(diagnostics))?;
 		if let Some(bend) = self.bend {
 			bend.bake(joints, &mut attachment)?;
 		}
+		pool.register(None, format!("layer:{}/att:{}", self.layer, attachment.id), &mut attachment);
 		Ok(attachment)
 	}
 }
 
 impl Source {
-	fn build(self, art: &Artwork) -> Result<Definition> {
+	fn build(self, art: &Artwork, pool: &mut SharedGeometryPool, diagnostics: &mut DiagnosticReport) -> Result<Definition> {
 		let mut slots = Vec::new();
 		for mapping in self.slots {
-			let attachments = mapping.attachments.into_iter().map(|drawing| drawing.extract(art, &self.joints)).collect::<Result<_>>()?;
+			let attachments = mapping
+				.attachments
+				.into_iter()
+				.map(|drawing| drawing.extract(art, &self.joints, pool, diagnostics))
+				.collect::<Result<_>>()?;
 			slots.push(Slot {
 				id: mapping.id,
 				joint: mapping.joint,
@@ -118,8 +123,8 @@ impl Source {
 }
 
 impl Manifest {
-	fn build(self, art: &Artwork) -> Result<Asset> {
-		let definitions = self.definitions.into_iter().map(|source| source.build(art)).collect::<Result<_>>()?;
+	fn build(self, art: &Artwork, pool: &mut SharedGeometryPool, diagnostics: &mut DiagnosticReport) -> Result<Asset> {
+		let definitions = self.definitions.into_iter().map(|source| source.build(art, pool, diagnostics)).collect::<Result<_>>()?;
 		Ok(Asset {
 			version: VERSION,
 			ticks_per_second: self.ticks_per_second,
@@ -147,12 +152,25 @@ async fn run() -> Result<()> {
 		}
 	}
 	let mut doc = graphene_cli::open_document(&args.project, true).await?;
-	let asset = if let Some(path) = args.manifest {
+	let (asset, report) = if let Some(path) = args.manifest {
 		let manifest: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
-		manifest.build(&Artwork::evaluate(doc).await?)?
+		let mut diagnostics = DiagnosticReport::default();
+		if let Some(names) = doc.names.as_ref() {
+			diagnostics.extend(analyze_network(&doc.network, names, 24));
+		}
+		let mut pool = SharedGeometryPool::new();
+		let art = Artwork::evaluate(doc).await?;
+		let asset = manifest.build(&art, &mut pool, &mut diagnostics)?;
+		(
+			asset,
+			ProceduralBakeReport {
+				shared_geometry: pool.summary(),
+				diagnostics,
+			},
+		)
 	} else {
 		let animation = std::mem::take(&mut doc.animation);
-		project::build(&animation, doc).await?
+		project::build_with_report(&animation, doc).await?
 	};
 	let bytes = encode(asset)?;
 	let directory = args.output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -160,6 +178,11 @@ async fn run() -> Result<()> {
 	let mut staging = tempfile::NamedTempFile::new_in(directory)?;
 	staging.write_all(&bytes)?;
 	staging.persist(&args.output)?;
+	if let Some(diag_path) = args.diagnostics {
+		let diag_dir = diag_path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+		std::fs::create_dir_all(diag_dir)?;
+		std::fs::write(&diag_path, serde_json::to_vec_pretty(&report)?)?;
+	}
 	println!("{} bytes written to {}", bytes.len(), args.output.display());
 	Ok(())
 }

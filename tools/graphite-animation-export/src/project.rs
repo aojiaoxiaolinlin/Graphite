@@ -1,7 +1,9 @@
 //! A synthetic scene root preserves even the outermost placement's ID and local transform.
 mod timeline;
 
-use crate::{Artwork, Result};
+use crate::Result;
+use crate::artwork::Artwork;
+use crate::procedural_bake::{DiagnosticReport, ProceduralBakeReport, SharedGeometryPool, analyze_animation, analyze_network};
 use animation_asset as asset;
 use animation_player::DVec2;
 use document_format::animation::{Animation, DefinitionId, InstanceId, LocalTransform, Parameter, ParameterValue, Target};
@@ -30,10 +32,22 @@ fn layer_order(doc: &OpenedDocument, layers: &BTreeSet<u64>, animation: &Animati
 	order
 }
 
-pub async fn build(animation: &Animation, mut doc: OpenedDocument) -> Result<asset::Asset> {
+pub async fn build(animation: &Animation, doc: OpenedDocument) -> Result<asset::Asset> {
+	let (asset, _) = build_with_report(animation, doc).await?;
+	Ok(asset)
+}
+
+pub async fn build_with_report(animation: &Animation, mut doc: OpenedDocument) -> Result<(asset::Asset, ProceduralBakeReport)> {
 	if animation.definitions.is_empty() {
 		return Err("no embedded definitions, supply a JSON animation manifest for a layered drawing".into());
 	}
+	let fps_hint = (animation.timebase.fps().p / animation.timebase.fps().q).max(1);
+	let mut diagnostics = DiagnosticReport::default();
+	if let Some(names) = doc.names.as_ref() {
+		diagnostics.extend(analyze_network(&doc.network, names, fps_hint));
+	}
+	diagnostics.extend(analyze_animation(animation));
+	let mut geometry_pool = SharedGeometryPool::new();
 	let layers: BTreeSet<_> = doc
 		.layers
 		.iter()
@@ -94,7 +108,7 @@ pub async fn build(animation: &Animation, mut doc: OpenedDocument) -> Result<ass
 	};
 	let mut definitions = BTreeMap::new();
 	for &id in animation.definitions.keys() {
-		definitions.insert(id, definition(animation, id, &art).map_err(|e| format!("{id:?}: {e}"))?);
+		definitions.insert(id, definition(animation, id, &art, &mut geometry_pool, &mut diagnostics).map_err(|e| format!("{id:?}: {e}"))?);
 	}
 	let mut scene = empty_definition("scene".into());
 	let mut placements: Vec<_> = animation.instances.iter().collect();
@@ -118,12 +132,19 @@ pub async fn build(animation: &Animation, mut doc: OpenedDocument) -> Result<ass
 		definitions.push(scene);
 		"scene".into()
 	};
-	Ok(asset::Asset {
-		version: asset::VERSION,
-		ticks_per_second: animation.timebase.ticks_per_second(),
-		root,
-		definitions,
-	})
+	let report = ProceduralBakeReport {
+		shared_geometry: geometry_pool.summary(),
+		diagnostics,
+	};
+	Ok((
+		asset::Asset {
+			version: asset::VERSION,
+			ticks_per_second: animation.timebase.ticks_per_second(),
+			root,
+			definitions,
+		},
+		report,
+	))
 }
 
 fn empty_definition(id: String) -> asset::Definition {
@@ -138,7 +159,7 @@ fn empty_definition(id: String) -> asset::Definition {
 	}
 }
 
-fn definition(animation: &Animation, id: DefinitionId, art: &Artwork) -> Result<asset::Definition> {
+fn definition(animation: &Animation, id: DefinitionId, art: &Artwork, geometry_pool: &mut SharedGeometryPool, diagnostics: &mut DiagnosticReport) -> Result<asset::Definition> {
 	let definition = &animation.definitions[&id];
 	let rig = &definition.rig;
 	let mut output = empty_definition(id.0.to_string());
@@ -173,7 +194,8 @@ fn definition(animation: &Animation, id: DefinitionId, art: &Artwork) -> Result<
 	for slot in &rig.slots {
 		let mut attachments = Vec::new();
 		for (name, &layer) in &slot.attachments {
-			let drawing = attachment(art, definition.layer_id, layer, name).map_err(|e| format!("slot '{}' attachment '{name}': {e}", slot.id))?;
+			let consumer = format!("def:{}/slot:{}/att:{name}", id.0, slot.id);
+			let drawing = attachment(art, definition.layer_id, layer, name, &consumer, geometry_pool, diagnostics).map_err(|e| format!("slot '{}' attachment '{name}': {e}", slot.id))?;
 			attachments.push(drawing);
 		}
 		output.slots.push(asset::Slot {
@@ -188,7 +210,8 @@ fn definition(animation: &Animation, id: DefinitionId, art: &Artwork) -> Result<
 		&& let Some(layer) = definition.layer_id
 	{
 		let name = layer.to_string();
-		let drawing = attachment(art, Some(layer), Some(layer), &name)?;
+		let consumer = format!("def:{}/layer:{layer}", id.0);
+		let drawing = attachment(art, Some(layer), Some(layer), &name, &consumer, geometry_pool, diagnostics)?;
 		output.slots.push(asset::Slot {
 			id: format!("layer/{layer}"),
 			joint: None,
@@ -200,7 +223,15 @@ fn definition(animation: &Animation, id: DefinitionId, art: &Artwork) -> Result<
 	Ok(output)
 }
 
-fn attachment(art: &Artwork, source: Option<u64>, layer: Option<u64>, name: &str) -> Result<asset::Attachment> {
+fn attachment(
+	art: &Artwork,
+	source: Option<u64>,
+	layer: Option<u64>,
+	name: &str,
+	consumer: &str,
+	geometry_pool: &mut SharedGeometryPool,
+	diagnostics: &mut DiagnosticReport,
+) -> Result<asset::Attachment> {
 	let mut drawing = asset::Attachment {
 		id: name.into(),
 		points: Vec::new(),
@@ -212,7 +243,8 @@ fn attachment(art: &Artwork, source: Option<u64>, layer: Option<u64>, name: &str
 	};
 	if let Some(layer) = layer {
 		let source = source.ok_or_else(|| format!("attachment layer {layer} has no source group"))?;
-		art.extract_id(source, layer, &mut drawing)?;
+		art.extract_id_with_diagnostics(source, layer, &mut drawing, Some(diagnostics))?;
+		geometry_pool.register(Some(layer), consumer, &mut drawing);
 	}
 	Ok(drawing)
 }
