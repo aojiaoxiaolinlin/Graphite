@@ -1,0 +1,15 @@
+[package]
+name = "animation-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+animation-asset = { path = "../animation-asset" }
+animation-player = { path = "../animation-player" }
+kurbo = "0.13"
+lyon_tessellation = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["time"] }
