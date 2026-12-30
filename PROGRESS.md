@@ -1,6 +1,6 @@
 # Graphite 实施记录
 
-计划原稿以提交 `96f216569` 为基线。后续按日期在本页追加完成项、验证结果和待验证事项。设计调整也记录在相应条目，便于和最初的目标对照。[计划原稿](ROADMAP.md)
+长期路线保留提交 `96f216569` 的计划原稿。近期路线随里程碑调整。本页按日期追加交付、验证结果和设计调整，各条目中的“下一步”反映当时的安排。[长期路线](ROADMAP.md) · [近期路线](ROADMAP-NEXT.md) · [并行开发基线](#并行开发基线)
 
 ## 2026-12-29 · 规划与原型准备
 
@@ -315,4 +315,20 @@ JSONL
   - `python3 editor/examples/native-driver/procedural_sword.py` 通过（1.16 s），验证渐变剑身、径向高光（`Screen` + `opacity: 0.65`）、布尔月牙剑首及沿剑柄 `RepeatArray` 缠带（`Count` 5→7→9 与间距动态调整）、单步撤销/重做及 `.graphite` 保存重开 PNG 逐字节一致；
   - `python3 tools/graphite-mcp/tests/e2e_mcp.py` 通过（1.83 s），完整覆盖 MCP 22 个工具发现、标准短剑精修闭环以及程序化缠带/渐变/混合模式/布尔运算的 MCP 端到端闭环与 PNG 逐字节校验。
 
+## 并行开发基线
+
+2026-12-30，`feature/selection-editing` 的 `edb5e1bb6` 和 `feature/layer-grouping` 的 `47af8aa9d` 已推送至 fork。分组提交直接接在选区分支之后，`develop` 从 `fork/master@b6437516f` 快进到 `47af8aa9d`，收录最初的路线、前五步和原生驱动。[首个集成基线](https://github.com/aojiaoxiaolinlin/Graphite/commit/47af8aa9d4b4b50d55a54e562e396be8bcb8fb43)
+
+截至 `fdec20afb`，`develop` 在首个基线上合入 6 个 PR。下表按合入顺序列出编辑器与独立运行时两条线的交付。第六至八步记录了编辑器侧的详细验证，运行时的回归和基准随独立工作区维护。[本轮提交范围](https://github.com/aojiaoxiaolinlin/Graphite/compare/47af8aa9d...fdec20afb)
+
+| 合入提交 | 任务与交付 | 核对入口 |
+| --- | --- | --- |
+| `4fdf4f050` | AOJIAO-1 · 文档树查询、跨选区编辑、幂等重试与批量事务 | [文档操作回归](editor/examples/native-driver/document_ops.py) · [PR #2](https://github.com/aojiaoxiaolinlin/Graphite/pull/2) |
+| `306b8b71e` | AOJIAO-2 · 独立 Rust 资产模型、引用校验、嵌套时间映射与确定性取样 | [挥剑回归](animation-runtime/animation-player/tests/swing.rs) · [PR #1](https://github.com/aojiaoxiaolinlin/Graphite/pull/1) |
+| `b731f8d4b` | AOJIAO-3 · 独立 stdio MCP 服务，支持原生工程读写、预览和撤销 | [MCP 端到端测试](tools/graphite-mcp/tests/e2e_mcp.py) · [PR #3](https://github.com/aojiaoxiaolinlin/Graphite/pull/3) |
+| `c40e8425d` | AOJIAO-4 · 量化挥剑轨道误差、双骨骼弯折失真和多实例细分的 CPU 成本 | [几何基准与复现条件](animation-runtime/BENCHMARK.md) · [PR #4](https://github.com/aojiaoxiaolinlin/Graphite/pull/4) |
+| `f4e8aae80` | AOJIAO-6 · G2DA v1 二进制编解码、矢量蒙皮、表面挂点和网格回退判定 | [格式与加载实测](node-graph/rfcs/2d-animation-format.md#体积与加载实测) · [PR #5](https://github.com/aojiaoxiaolinlin/Graphite/pull/5) |
+| `fdec20afb` | AOJIAO-5 · 程序化参数、阵列、渐变、透明度、混合模式与布尔运算，MCP 扩展至 22 个工具 | [程序化短剑回归](editor/examples/native-driver/procedural_sword.py) · [PR #6](https://github.com/aojiaoxiaolinlin/Graphite/pull/6) |
+
+下一轮以共享元件、时间轴创作和 Bevy 接入为主线。已合入的独立播放器提供取样对照，编辑器导出与游戏画面的一致性留给下一轮验证。[近期路线与并行分工](ROADMAP-NEXT.md) · [动画创作设计](node-graph/rfcs/2d-animation.md) · [运行时使用说明](animation-runtime/README.md)
 
