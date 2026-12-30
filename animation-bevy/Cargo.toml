@@ -1,0 +1,19 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "animation-bevy"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Bevy adapter for Graphite's engine-agnostic 2D animation runtime"
+
+[dependencies]
+animation-asset = { path = "../animation-runtime/animation-asset" }
+animation-player = { path = "../animation-runtime/animation-player" }
+bevy = { version = "0.20.1", default-features = false, features = ["std", "async_executor", "bevy_asset", "bevy_color", "bevy_mesh"] }
+lyon_tessellation = "1.0"
+serde_json = "1"
+thiserror = "2"
