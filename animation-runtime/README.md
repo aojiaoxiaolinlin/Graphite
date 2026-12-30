@@ -13,6 +13,35 @@ cargo fmt --all --check
 cargo run --release --locked -p animation-bench -- --codec
 ~~~
 
+## 从 Graphite 工程导出并预览
+
+仓库根目录执行下列命令。Python 3 脚本分别使用主工作区和动画子工作区的构建缓存。它通过 stdio MCP 从空白画布重建分层工程，运行导出器集成测试，分别从新工程和仓库样例导出资产与两圈画面，比较二进制、每帧 SVG 和 PNG 的全部字节，检查尺寸、可见像素和循环接缝。生成的文件位于指定的输出目录。
+
+~~~sh
+python3 -B tools/graphite-animation-export/examples/verify.py target/dagger-preview
+~~~
+
+单独使用时，导出器通过 Graphite 的文档加载器和节点执行器读取静态矢量画稿。MCP 重建画稿需要 wgpu 适配器，Linux 无头环境可用 Mesa lavapipe。离线渲染只需要 `animation-runtime` 与已导出的 G2DA 文件，使用关闭默认特性的 `resvg` 在 CPU 上光栅化。
+
+~~~sh
+sample=tools/graphite-animation-export/examples
+CARGO_TARGET_DIR="$HOME/.cache/graphite-target" CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=0 \
+  cargo run --locked -j 4 -p graphite-animation-export -- "$sample/dagger.graphite" "$sample/swing.json" target/dagger-preview/swing.g2da
+CARGO_TARGET_DIR="$HOME/.cache/graphite-anim-target" \
+  cargo run --locked --manifest-path animation-runtime/Cargo.toml -p animation-render -- \
+  target/dagger-preview/swing.g2da swing target/dagger-preview/debug --fps 24 --start 0 --end 48000 --loop --y=-32 --param wind=2 --debug
+~~~
+
+`animation-render ASSET CLIP OUTPUT` 按资产刻度区间 `[start, end)` 输出从 `frame-000000` 起的序列。默认取首圈、24 fps、512 × 512、透明背景。用 `--format svg|png|both` 选择输出，用 `--x`、`--y` 指定左上角世界坐标，用 `--width`、`--height` 指定像素尺寸，每设计单位一个像素。每个实例先画自身插槽，再按广度优先的实例顺序绘制可见子元件。调试图以青色表示骨骼，黄色表示骨架挂点，红色表示表面挂点。不同长度的序列请指定不同目录，重跑会替换同名帧。
+
+### 动作清单
+
+[分层短剑示例](../tools/graphite-animation-export/examples/swing.json) 沿用 B3 的 `root`、`definitions`、`ticksPerSecond` 及关节、挂点、插槽、实例与片段字段。版本由导出器写入。附件的 `layer` 指向工程内唯一的图层或组名，`origin` 是其在文档坐标中的绑定原点，默认 `[0,0]`。工具将组内各项的变换烘焙到共享点池，再减去原点。组内保持求值绘制顺序，组间由插槽顺序决定。缺失、重名或在求值结果中找不到矢量项的映射会报错。布尔运算等产生空矢量时，导出器提示并保留空白附件。
+
+- 清单中的 `surfaceSockets` 和 `morphs` 索引指向预插点前的画稿。每个求值矢量项按原点池顺序追加，路径和轮廓从零编号。可选 `bend` 按 `from` 到 `to` 的局部坐标投影，在指定的两个关节之间线性分配权重。`inverseBind` 按定义内的全部关节排序。烘焙时在过渡区二分曲线，同步插值形变偏移并重映射表面挂点。可选 `mesh` 使用 B3 结构，省略蒙皮网格权重时按同一过渡区计算。导出前后均由播放器编译校验，离线渲染直接使用取样后的世界空间路径。
+- G2DA v1 存储纯色填充和基础描边。渐变取色带中点色，混合模式按普通叠加处理，导出时会提示。透明度乘入每条路径的 RGBA，组内重叠区域可能与整组一次合成有差异。非等比缩放以面积缩放率的平方根估算线宽。图像、滤镜和裁切效果超出该矢量格式的范围。
+- 示例的 `swing` 每圈 24000 刻度。24 fps 时第 12、13 帧切至 `smear`，第 14 帧恢复蒙皮袖口，第 24 帧回到起点。可重复传入 `--param 名称=值` 绑定根参数。第 12 帧 `wind=0` 和 `wind=2` 的火焰摆角分别为 0 和 −0.75 弧度，剑尖挂点均为 `(282, 84)`。
+
 ## 从资产到画面
 
 - `animation-asset` 定义版本 1 的数据模型和 `AssetCodec` 接口。`Json` 与 `Binary` 共用模型，整份资产共享 `ticksPerSecond`。附件中的有序轮廓、控制柄和形变偏移引用同一个点池。旧点池画稿可直接加载。

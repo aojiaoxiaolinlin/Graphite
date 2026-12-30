@@ -1,0 +1,60 @@
+{
+  "ticksPerSecond": 24000,
+  "root": "fighter",
+  "definitions": [{
+    "id": "fighter",
+    "parameters": [{ "name": "wind", "type": "scalar", "default": 1, "range": [0, 2] }],
+    "joints": [
+      { "id": "shoulder", "rest": { "translation": [170, 320] } },
+      { "id": "arm", "parent": "shoulder" },
+      { "id": "hand", "parent": "arm", "rest": { "translation": [112, 0] } },
+      { "id": "flame", "parent": "hand", "rest": { "translation": [0, -222] } }
+    ],
+    "sockets": [{ "id": "tip", "joint": "hand", "local": { "translation": [0, -236] } }],
+    "slots": [
+      {
+        "id": "halo", "joint": "hand", "defaultAttachment": "light",
+        "attachments": [{ "id": "light", "layer": "glow", "origin": [282, 320] }]
+      },
+      {
+        "id": "fire", "joint": "flame", "defaultAttachment": "spark",
+        "attachments": [{ "id": "spark", "layer": "flame", "origin": [282, 98] }]
+      },
+      {
+        "id": "weapon", "joint": "hand", "defaultAttachment": "blade",
+        "attachments": [{ "id": "blade", "layer": "sword", "origin": [282, 320] }]
+      },
+      {
+        "id": "glove", "joint": "hand", "defaultAttachment": "grasp",
+        "attachments": [{ "id": "grasp", "layer": "arm", "origin": [282, 320] }]
+      },
+      {
+        "id": "cloth", "joint": "arm", "defaultAttachment": "sleeve",
+        "attachments": [
+          {
+            "id": "sleeve", "layer": "sleeve", "origin": [170, 320],
+            "bend": {
+              "joints": ["shoulder", "arm"], "from": [-24, 0], "to": [24, 0],
+              "inverseBind": [[1,0,0,1,0,0], [1,0,0,1,0,0], [1,0,0,1,-112,0], [1,0,0,1,-112,222]]
+            },
+            "surfaceSockets": [{ "id": "cuff", "path": 2, "contour": 0, "segment": 0, "t": 0.5 }]
+          },
+          { "id": "smear", "layer": "smear", "origin": [170, 320] }
+        ]
+      }
+    ],
+    "clips": [{
+      "name": "swing", "duration": 24000,
+      "samplers": [
+        { "input": "time", "keys": [0, 6000, 12000, 18000, 24000], "values": [-0.75, -0.625, 0, 0.75, -0.75], "interpolation": "linear" },
+        { "input": "time", "keys": [0, 12000, 24000], "values": [0, -0.375, 0], "interpolation": "linear" }
+      ],
+      "channels": [
+        { "sampler": 0, "target": "arm", "property": "rotation" },
+        { "sampler": 1, "target": "flame", "property": "rotation", "scaleBy": "wind" }
+      ],
+      "exposures": [{ "slot": "cloth", "start": 12000, "end": 14000, "attachment": "smear" }],
+      "markers": [{ "time": 0, "name": "ready" }, { "time": 12000, "name": "sword_pass" }, { "time": 24000, "name": "finish" }]
+    }]
+  }]
+}
