@@ -271,3 +271,22 @@ JSONL
 - `cargo test --locked -p graphite-editor --lib` 通过 1,276 项，按设置跳过 2 项（其中 `selection::` 共 27 项全部通过，新增跨选区保选区编辑、删/复制/跨父级视觉补偿移动、路径增删锚点、`requestId` 幂等、`clientId`/`$ref` 批处理与失败原子回滚单测）。
 - 构建 `native-driver` 后运行既有 `sword.py`（1.26 s）与新增 `document_ops.py`（1.37 s）全部通过，覆盖无选区读树、跨选区编辑、删/复制/跨父级重排、增删锚点、局部/全局 PNG 导出、`requestId` 幂等、单步撤销/重做及 `.graphite` 保存重开逐字节一致。[文档协议回归脚本](editor/examples/native-driver/document_ops.py)
 - `cargo check --locked -p graphite-wasm-wrapper` 检查通过，无编译错误或警告。
+
+## 2026-12-30 · 第七步，标准 MCP Server 封装与 AI 矢量绘图端到端闭环（AOJIAO-3）
+
+基于 `develop` 完成 AOJIAO-3，在独立可执行 crate `tools/graphite-mcp/` 中封装标准 stdio JSON-RPC 2.0 MCP Server（零侵入 `editor/` 核心代码），跑通“空白画布起稿 → PNG 预览与文档树检视 → 画师手调 → 版本冲突保护 → AI 跨选区单步精修与幂等重试 → 单步撤销/重做 → `.graphite` 保存重开一致”的完整端到端闭环。[MCP Server](tools/graphite-mcp/src/mcp.rs) · [无头引擎封装](tools/graphite-mcp/src/engine.rs) · [工具 Schema](tools/graphite-mcp/src/schema.rs) · [接入文档与桌面 IPC 方案](tools/graphite-mcp/README.md) · [端到端测试](tools/graphite-mcp/tests/e2e_mcp.py)
+
+- **标准 MCP 协议与会话管理**：实现 `initialize`（协议版本协商 `2025-03-26` / `2024-11-05`）、`notifications/initialized`、`ping`、`tools/list` 与 `tools/call`，严格区分协议错误（JSON-RPC error codes）与工具业务错误（`isError: true`），所有诊断输出至 `stderr` 保持 `stdout` 纯净。支持 `new_document`、`open_document`、`save_document`（原子写入并自动创建父目录）与持久化会话撤销栈。
+- **完整工具集（18 个 MCP Tools）**：
+  - 无侵入读：`read_document`、`read_layers`、`read_paths`；
+  - 跨选区写与批处理：`create_shapes`、`edit_layers`、`group_layers`、`delete_layers`、`duplicate_layers`、`move_layers`、`apply_document_batch`（支持 `clientId`/`$ref` 与 `requestId` 幂等及 `documentId`+`revision` 乐观锁）；
+  - 历史与预览：`undo`、`redo`、`export_png`（支持全画稿、画板、`layerIds`+`padding` 局部裁剪或显式 `bounds`+`scaleFactor`，可写本地文件并支持内联返回 MCP `image/png` Base64 内容块供多模态视觉模型自检）；
+  - 交互辅助：`select_layers`、`pointer_drag`。
+- **接入文档与桌面 IPC 规划**：在 `tools/graphite-mcp/README.md` 提供 Codex / Claude Code / Antigravity 即用配置、完整工具表，并给出下一步对接运行中 `desktop`（egui）同画布实时协作的 `EngineBackend` 抽象与本地 Unix Socket / Named Pipe IPC 接口方案。
+
+### 验证结果
+
+- `cargo test --locked -j 4 -p graphite-mcp` 通过 3 项单元测试（PNG IHDR 尺寸解析、MCP 协议版本协商、工具名称唯一性与 Schema 校验），无编译警告。
+- 构建 `graphite-mcp` 后运行 `python3 tools/graphite-mcp/tests/e2e_mcp.py` 全部通过，实测整套端到端闭环耗时 **1.80 s**（含进程启动、握手、5 层 2 组短剑原子起稿、全画稿 233×471 与护手局部 252×87 PNG 导出及 MCP inline image 逐字节核对、画师路径拖动与旧版本拒绝、AI 单步多图层精修与 `requestId` 幂等重放、单步撤销/重做及 10,398 字节 `.graphite` 保存重开像素与路径逐字节一致）。
+- 人工目视核查 `01_initial_draft.png`、`01b_guard_crop.png`、`02_artist_dragged.png` 与 `03_ai_refined.png`，分层遮挡、贝塞尔曲线、描边与局部裁剪渲染清晰无缺陷。
+

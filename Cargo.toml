@@ -52,6 +52,7 @@ members = [
 	"tools/crate-hierarchy-viz",
 	"tools/third-party-licenses",
 	"tools/editor-message-tree",
+	"tools/graphite-mcp",
 	"tools/node-docs",
 	"tools/regression",
 	"tools/web-editor-driver",
