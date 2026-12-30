@@ -7,6 +7,57 @@ fn bits(value: f64) -> u64 {
 	if value == 0. { 0 } else { value.to_bits() }
 }
 
+fn hash_rows(rows: &[Vec<Influence>], state: &mut impl Hasher) {
+	rows.len().hash(state);
+	for row in rows {
+		row.len().hash(state);
+		for influence in row {
+			(influence.joint, bits(influence.weight)).hash(state);
+		}
+	}
+}
+
+impl Hash for Slot {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		(&self.id, &self.joint, &self.default_attachment, &self.attachments).hash(state);
+		if !self.deformations.is_empty() {
+			self.deformations.hash(state);
+		}
+	}
+}
+
+impl Hash for Deformation {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		(self.point_count, self.morphs.len()).hash(state);
+		for morph in &self.morphs {
+			(&morph.name, morph.offsets.len()).hash(state);
+			for offset in &morph.offsets {
+				(offset.point, offset.delta.map(bits)).hash(state);
+			}
+		}
+		self.skin.is_some().hash(state);
+		let Some(skin) = &self.skin else { return };
+		skin.inverse_bind.len().hash(state);
+		for matrix in &skin.inverse_bind {
+			matrix.map(bits).hash(state);
+		}
+		hash_rows(&skin.weights, state);
+		skin.bend.map(|b| (b.joints, b.from.map(bits), b.to.map(bits), b.smooth)).hash(state);
+		skin.mesh.is_some().hash(state);
+		if let Some(mesh) = &skin.mesh {
+			(mesh.scale_range.map(bits), &mesh.triangles, mesh.vertices.len()).hash(state);
+			for vertex in &mesh.vertices {
+				vertex.map(bits).hash(state);
+			}
+			hash_rows(&mesh.weights, state);
+			mesh.pose_ranges.len().hash(state);
+			for range in &mesh.pose_ranges {
+				(range.joint, range.rotation.map(bits)).hash(state);
+			}
+		}
+	}
+}
+
 impl Hash for Rig {
 	fn hash<H: Hasher>(&self, state: &mut H) {
 		if self.is_empty() {

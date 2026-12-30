@@ -1,4 +1,4 @@
-use super::{Editor, Error};
+use super::{ContourPose, Editor, Error, skin::MorphWeights};
 use crate::messages::animation::PlaybackPosition;
 use crate::messages::portfolio::document::utility_types::document_metadata::LayerNodeIdentifier;
 use crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface;
@@ -6,7 +6,7 @@ use crate::selection::symbols::placement_matrix;
 use document_format::animation::{
 	Animation, Child, Clip, ClipId, DefinitionId, InstanceId, Interpolation, LocalTransform, Mode, ParameterValue, Property, Rig, Sampler, Source, Target, TimelineError,
 };
-use glam::DAffine2;
+use glam::{DAffine2, DVec2};
 use graph_craft::document::NodeId;
 use kurbo::{CubicBez, ParamCurve, common::solve_itp};
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,11 @@ pub struct SlotPose {
 	pub attachment: Option<String>,
 	pub layer_id: Option<u64>,
 	pub world: DAffine2,
+	/// Deformed attachments supply world-space geometry. Other drawings follow the slot transform.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub points: Vec<DVec2>,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub contours: Vec<ContourPose>,
 }
 
 fn evaluate(sampler: &Sampler, input: f64) -> f64 {
@@ -135,7 +140,8 @@ fn validate_clocks(animation: &Animation, root: ClipId, clocks: &BTreeMap<String
 }
 
 impl Pose {
-	fn apply_channels(&mut self, clip: &Clip, clocks: &BTreeMap<String, f64>, children: &mut BTreeMap<InstanceId, Pose>) -> Result<(), TimelineError> {
+	fn apply_channels<'a>(&mut self, clip: &'a Clip, clocks: &BTreeMap<String, f64>, children: &mut BTreeMap<InstanceId, Pose>) -> Result<MorphWeights<'a>, TimelineError> {
+		let mut morphs = MorphWeights::new();
 		let samples: Vec<_> = clip
 			.timeline
 			.samplers
@@ -161,6 +167,9 @@ impl Pose {
 				return Err(TimelineError::Transform(format!("{:?}", channel.target)));
 			}
 			match &channel.target {
+				Target::Morph { slot, name } => {
+					morphs.insert((slot, name), value);
+				}
 				Target::Joint { joint, property } => set_property(&mut self.joints.get_mut(joint).expect("validated joint").local, *property, value),
 				Target::Instance { instance, property } => {
 					if let Some(child) = children.get_mut(instance) {
@@ -174,7 +183,7 @@ impl Pose {
 				}
 			}
 		}
-		Ok(())
+		Ok(morphs)
 	}
 
 	fn parent_world(&self, joint: Option<&str>) -> DAffine2 {
@@ -202,6 +211,8 @@ impl Pose {
 				attachment: attachment.clone(),
 				layer_id: attachment.as_ref().and_then(|id| slot.attachments[id]),
 				world: self.parent_world(slot.joint.as_deref()),
+				points: Vec::new(),
+				contours: Vec::new(),
 			});
 		}
 		Ok(())
@@ -314,8 +325,9 @@ impl Evaluation<'_> {
 					children.insert(child.instance, self.child_pose(&pose, child));
 				}
 			}
-			pose.apply_channels(clip, &self.request.clocks, &mut children)?;
+			let morphs = pose.apply_channels(clip, &self.request.clocks, &mut children)?;
 			pose.solve(&definition.rig, clip, visible)?;
+			pose.deform(definition, self.network, &morphs)?;
 			for mapping in &clip.timeline.children {
 				if let Some(mut child) = children.remove(&mapping.instance) {
 					child.world = pose.parent_world(mapping.joint.as_deref());

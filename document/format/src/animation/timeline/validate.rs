@@ -99,6 +99,10 @@ impl Rig {
 					return Err(Error::reference("attachment", id));
 				}
 			}
+			for (id, deformation) in &slot.deformations {
+				slot.validate_attachment(Some(id))?;
+				deformation.validate(id, self.joints.len())?;
+			}
 		}
 		Ok(())
 	}
@@ -167,6 +171,12 @@ impl Clip {
 					child(instance)?;
 				}
 				Target::Parameter { instance, name } => child(instance)?.scalar(name)?,
+				Target::Morph { slot, name } => {
+					let drawing = rig.slots.iter().find(|s| s.id == *slot).ok_or_else(|| Error::reference("slot", slot))?;
+					if !drawing.deformations.values().any(|d| d.morphs.iter().any(|m| m.name == *name)) {
+						return Err(Error::reference("morph", name));
+					}
+				}
 			}
 		}
 		Ok(())

@@ -2,7 +2,9 @@
 //! with layer edits. Evaluation is read-only, including time channels and marker queries.
 
 mod sample;
+mod skin;
 pub use sample::{JointPose, Pose, SampleTimeline, SlotPose};
+pub use skin::ContourPose;
 
 use super::{IdempotencyCache, SelectionError, WriteOutcome};
 use crate::application::Editor;
@@ -191,6 +193,7 @@ impl Editor {
 		if next != document.animation {
 			let delta = next.attribute_delta()?;
 			document.validate_attachment_layers(&next)?;
+			skin::validate_sources(&next, &document.network_interface)?;
 			if document.storage().is_none() {
 				return Err(Error::Storage);
 			}

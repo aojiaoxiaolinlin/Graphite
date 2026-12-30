@@ -39,7 +39,8 @@ migration-core = { workspace = true, optional = true, features = ["typed"] }
 migration-runner = { workspace = true, optional = true }
 core-types = { workspace = true, optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# Preserve f64 bind matrices, weights and mesh coordinates in the legacy JSON copy of a GDD.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 postcard = { workspace = true }
 futures = { workspace = true }
 thiserror = "2.0"
