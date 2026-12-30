@@ -2,8 +2,10 @@
 //! The same versioned object lives in the GDD document attributes and the legacy JSON root.
 
 mod time;
+mod timeline;
 
 pub use time::{FrameRate, Tick, TimeError, Timebase};
+pub use timeline::*;
 
 use crate::{Error, Gdd, Layout};
 use document_graph_storage::{AttributeDelta, RegistryDelta, Value};
@@ -30,6 +32,8 @@ pub struct Definition {
 	/// Editable source group in the document network. Metadata-only definitions predate this binding.
 	#[serde(default, rename = "layerId", skip_serializing_if = "Option::is_none")]
 	pub layer_id: Option<u64>,
+	#[serde(default, skip_serializing_if = "Rig::is_empty")]
+	pub rig: Rig,
 }
 
 /// Scale about the definition's origin, rotate, then translate into the parent space.
@@ -67,6 +71,8 @@ pub struct Instance {
 	/// Instance-local multiplier applied to the whole group after evaluating its contents.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub opacity: Option<f64>,
+	#[serde(default, skip_serializing_if = "Overrides::is_empty")]
+	pub overrides: Overrides,
 }
 
 #[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
@@ -76,6 +82,8 @@ pub struct Clip {
 	pub name: String,
 	/// Exclusive end in document ticks.
 	pub duration: NonZeroU32,
+	#[serde(flatten)]
+	pub timeline: Timeline,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +132,8 @@ pub enum AnimationError {
 	InvalidOpacity(InstanceId),
 	#[error("Symbol reference cycle: {0}")]
 	ReferenceCycle(String),
+	#[error(transparent)]
+	Timeline(#[from] TimelineError),
 }
 
 impl Animation {
@@ -175,7 +185,9 @@ impl Animation {
 				}
 			}
 		}
-		self.validate_references(&edges)
+		self.validate_references(&edges)?;
+		self.validate_timelines()?;
+		Ok(())
 	}
 
 	/// Walk iteratively so a deep project cannot exhaust the call stack. A repeated child only
@@ -212,6 +224,13 @@ impl Animation {
 		Ok(())
 	}
 
+	/// Shared by graph transactions and standalone timeline edits in the editor.
+	pub fn attribute_delta(&self) -> Result<AttributeDelta, AnimationError> {
+		self.validate()?;
+		let value = if *self == Self::default() { None } else { Some(Value::from(serde_json::to_value(self)?)) };
+		Ok(AttributeDelta { key: ATTRIBUTE.into(), value })
+	}
+
 	/// Keep pre-animation saved-state hashes valid for static documents. Map order is stable across reopens.
 	pub fn hash_into(&self, state: &mut impl std::hash::Hasher) {
 		use std::hash::Hash;
@@ -224,6 +243,7 @@ impl Animation {
 			if let Some(layer) = definition.layer_id {
 				layer.hash(state);
 			}
+			definition.rig.hash(state);
 		}
 		for (id, instance) in &self.instances {
 			let transform = instance.transform;
@@ -232,6 +252,7 @@ impl Animation {
 			if instance.layer_id.is_some() || instance.parent_definition_id.is_some() || instance.opacity.is_some() {
 				(instance.layer_id, instance.parent_definition_id, instance.opacity.map(f64::to_bits)).hash(state);
 			}
+			instance.overrides.hash(state);
 		}
 		self.clips.hash(state);
 	}
@@ -248,14 +269,8 @@ impl<L: Layout> Gdd<L> {
 
 	/// Stage with the graph. A static document needs no extra history entry on opening or saving.
 	pub fn stage_animation(&mut self, animation: &Animation) -> Result<(), Error> {
-		animation.validate()?;
-		let value = if *animation == Animation::default() {
-			None
-		} else {
-			Some(Value::from(serde_json::to_value(animation).map_err(AnimationError::Invalid)?))
-		};
-		if self.animation_attribute() != value.as_ref() {
-			let delta = AttributeDelta { key: ATTRIBUTE.into(), value };
+		let delta = animation.attribute_delta()?;
+		if self.animation_attribute() != delta.value.as_ref() {
 			self.stage_ops([RegistryDelta::ChangeDocumentAttribute { delta }])?;
 		}
 		Ok(())
@@ -307,6 +322,7 @@ mod tests {
 				layer_id: None,
 				parent_definition_id: None,
 				opacity: None,
+				overrides: Default::default(),
 			},
 		);
 		assert!(matches!(animation.validate(), Err(AnimationError::MissingDefinition(..))));
@@ -316,6 +332,7 @@ mod tests {
 				name: "Sword".into(),
 				origin: [0., 1.],
 				layer_id: None,
+				rig: Default::default(),
 			},
 		);
 		let stored = serde_json::to_value(&animation).unwrap();
@@ -331,6 +348,7 @@ mod tests {
 				definition_id: hand,
 				name: "grip".into(),
 				duration: NonZeroU32::MIN,
+				timeline: Default::default(),
 			},
 		);
 		assert!(matches!(animation.validate(), Err(AnimationError::ClipOwner(..))));
@@ -340,6 +358,7 @@ mod tests {
 				name: "Hand".into(),
 				origin: [0.; 2],
 				layer_id: None,
+				rig: Default::default(),
 			},
 		);
 		assert!(matches!(animation.validate(), Err(AnimationError::WrongOwner(..))));
