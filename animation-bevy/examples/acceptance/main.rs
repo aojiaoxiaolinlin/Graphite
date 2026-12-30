@@ -1,0 +1,246 @@
+//! Run via animation-bevy/acceptance.py. Test-only modules share the reference
+//! schema and distance metric with the exporter, without linking the editor.
+#[path = "../../../tools/graphite-animation-export/tests/project/metric.rs"]
+mod metric;
+mod outline;
+mod perf;
+#[path = "../../../tools/graphite-animation-export/tests/project/reference.rs"]
+mod reference;
+#[path = "../../../animation-runtime/animation-bench/examples/support/mod.rs"]
+mod support;
+
+use animation_bevy::*;
+use animation_player::Frame;
+use bevy::asset::{AssetPlugin, Assets};
+use bevy::ecs::message::Messages;
+use bevy::mesh::Mesh;
+use bevy::prelude::{App, Entity, MinimalPlugins, Transform, World};
+use metric::SCALE;
+use reference::Sample;
+use std::fs;
+use std::path::PathBuf;
+use support::{TICKS, live_bytes, measure};
+
+struct Actor {
+	entity: Entity,
+	tip: Entity,
+	wind: String,
+	clip: String,
+}
+
+impl Actor {
+	fn spawn(world: &mut World, asset: bevy::asset::Handle<CompiledAnimation>, sample: &Sample, wind_value: f64) -> Self {
+		let wind = format!("{}.wind", sample.actor);
+		let clip = format!("{}/101", sample.actor);
+		let player = AnimationPlayer2d::new(asset, &clip)
+			.with_tick(11000.)
+			.with_paused(true)
+			.with_display_scale(SCALE)
+			.with_parameter(&wind, Value::Scalar(wind_value));
+		let entity = world.spawn((player, AnimationPoseState::default(), AnimationMeshSlots::default())).id();
+		let tracker = AnimationSocketTracker::transform(entity, sample.poses[2].path.clone(), "tip");
+		let tip = world.spawn((tracker, Transform::default())).id();
+		Self { entity, tip, wind, clip }
+	}
+
+	fn state<'a>(&self, world: &'a World) -> &'a AnimationPoseState {
+		let state = world.get::<AnimationPoseState>(self.entity).unwrap();
+		assert!(state.last_error.is_none(), "{:?}", state.last_error);
+		state
+	}
+
+	fn point(&self, world: &World) -> DVec2 {
+		let v = world.get::<Transform>(self.tip).unwrap().translation;
+		DVec2::new(v.x.into(), v.y.into())
+	}
+}
+
+#[derive(Default)]
+struct Results {
+	outline: outline::Errors,
+	tips: [f64; 3],
+	reused: usize,
+	fallbacks: usize,
+}
+
+impl Results {
+	fn check(&mut self, world: &World, actor: &Actor, sample: &Sample, frame: &Frame) {
+		let state = actor.state(world);
+		let slots = world.get::<AnimationMeshSlots>(actor.entity).unwrap();
+		assert_eq!(state.poses.len(), sample.poses.len() + 1);
+		assert_eq!(frame.poses().count(), state.poses.len());
+		let mut order = 0;
+		for expected in &sample.poses {
+			let path: Vec<_> = expected.path.iter().map(String::as_str).collect();
+			let pose = frame.pose(&path).unwrap();
+			let bevy = &state.poses[&expected.path];
+			assert_eq!(pose.definition, expected.definition);
+			assert_eq!(bevy.definition, expected.definition);
+			assert_eq!(pose.tick, expected.tick);
+			assert_eq!(bevy.tick, expected.tick);
+			assert_eq!(pose.slots().len(), expected.slots.len());
+			for (slot, art) in expected.slots.iter().zip(pose.slots()) {
+				let output = &state.slots[order];
+				let binding = slots.get(&path, &slot.id).unwrap();
+				assert_eq!(output.pose_path, expected.path);
+				assert_eq!(output.slot_id, slot.id);
+				assert_eq!(art.id, slot.id);
+				assert_eq!(art.attachment, slot.attachment.as_deref());
+				assert_eq!(output.attachment, slot.attachment);
+				assert_eq!(binding.attachment, slot.attachment);
+				assert_eq!(binding.visible, slot.attachment.is_some());
+				assert_eq!((binding.draw_order, output.draw_order), (order, order));
+				let surface = binding.entity.unwrap();
+				assert_eq!(
+					world.get::<Transform>(surface).unwrap().translation.z,
+					order as f32 * world.resource::<AnimationBevyConfig>().slot_z_step
+				);
+				order += 1;
+				if slot.attachment.as_deref() == Some("sleeve") {
+					if sample.flipped == 0 {
+						assert!(matches!(art.mesh, MeshPose::Reuse { .. }));
+						assert_eq!(binding.mesh_mode, SlotMeshMode::ReusedCache);
+						assert_eq!(binding.triangle_count, 72);
+						self.reused += 1;
+					} else {
+						assert_eq!(art.mesh, MeshPose::Retessellate(MeshFallback::FlippedOrDegenerate));
+						assert_eq!(binding.mesh_mode, SlotMeshMode::Retessellated(Some(RetessellationReason::FlippedOrDegenerate)));
+						self.fallbacks += 1;
+					}
+				}
+				if binding.visible {
+					let mesh = world.resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
+					self.outline.compare(slot, art, mesh);
+				} else {
+					assert!(art.paths.is_empty());
+					assert_eq!(binding.triangle_count, 0);
+				}
+			}
+		}
+		assert_eq!(order, state.slots.len());
+		let path = &sample.poses[2].path;
+		let sword = frame.pose(&path.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+		let flame = sword.transform("flame").unwrap().local.rotation;
+		assert!((flame - sample.flame).abs() < 1e-6);
+		assert_eq!(state.poses[path].transforms["flame"].local.rotation, flame);
+		let editor = DVec2::from(sample.tip);
+		let player = sword.transform("tip").unwrap().world.translation;
+		let bevy = actor.point(world);
+		for (max, error) in self.tips.iter_mut().zip([editor.distance(player), editor.distance(bevy), player.distance(bevy)]) {
+			let px = error * SCALE;
+			assert!(px < 0.5);
+			*max = max.max(px);
+		}
+	}
+}
+
+fn controls(app: &mut App, actors: &[Actor], samples: &[Sample], player: &Player) {
+	for (i, actor) in actors.iter().enumerate() {
+		let mut host = app.world_mut().get_mut::<AnimationPlayer2d>(actor.entity).unwrap();
+		host.set_parameter(&actor.wind, Value::Scalar((i + 1) as f64));
+		host.seek_tick(11000.);
+		host.advance_ticks(3000.);
+	}
+	app.update();
+	let hits: Vec<_> = app.world_mut().resource_mut::<Messages<AnimationMarkerEvent>>().drain().collect();
+	assert_eq!(hits.len(), 2);
+	for actor in actors {
+		assert!(
+			hits.iter()
+				.any(|hit| hit.entity == actor.entity && hit.clip == actor.clip && hit.tick == 12000 && hit.name == "sword_pass")
+		);
+		app.world_mut().get_mut::<AnimationPlayer2d>(actor.entity).unwrap().seek_tick(12000.);
+	}
+	app.update();
+	let flame = |world: &World, i: usize| actors[i].state(world).poses[&samples[i].poses[2].path].transforms["flame"].local.rotation;
+	assert_eq!((flame(app.world(), 0), flame(app.world(), 1)), (0.25, 0.5));
+	let tips: Vec<_> = actors.iter().map(|actor| actor.point(app.world())).collect();
+	let other = actors[1].state(app.world()).poses.clone();
+	app.world_mut().get_mut::<AnimationPlayer2d>(actors[0].entity).unwrap().set_clock("flame", Some(18000.));
+	let mut host = player.instance();
+	let other_host = player.instance();
+	let before = host.sample(&actors[0].clip, 12000.).unwrap();
+	let before_other = other_host.sample(&actors[1].clip, 12000.).unwrap();
+	host.set_time("flame", Some(18000.)).unwrap();
+	let frame = host.sample(&actors[0].clip, 12000.).unwrap();
+	let path: Vec<_> = samples[0].poses[2].path.iter().map(String::as_str).collect();
+	assert_eq!(frame.pose(&path).unwrap().transform("flame").unwrap().local.rotation, 0.125);
+	assert_eq!(frame.pose(&path).unwrap().transform("tip"), before.pose(&path).unwrap().transform("tip"));
+	assert_eq!(other_host.sample(&actors[1].clip, 12000.).unwrap(), before_other);
+	assert_eq!(player.markers("scene", 12000, 12000, false).unwrap().count(), 0);
+	for _ in 0..5 {
+		app.update();
+		assert_eq!(flame(app.world(), 0), 0.125);
+		assert_eq!(actors[1].state(app.world()).poses, other);
+		assert!(actors.iter().map(|actor| actor.point(app.world())).eq(tips.iter().copied()));
+		assert!(app.world().resource::<Messages<AnimationMarkerEvent>>().is_empty());
+	}
+}
+
+fn verify(app: &mut App, actors: &[Actor], samples: &[Sample], player: &Player) {
+	let mut results = Results::default();
+	assert_eq!(samples.len(), 30);
+	for (i, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
+		for (actor, sample) in actors.iter().zip(pair) {
+			assert_eq!((sample.tick, sample.wind), (TICKS[i / 3], (i % 3) as u32));
+			assert_eq!(actor.clip, format!("{}/101", sample.actor));
+			let mut host = app.world_mut().get_mut::<AnimationPlayer2d>(actor.entity).unwrap();
+			host.seek_tick(sample.tick.into());
+			host.set_parameter(&actor.wind, Value::Scalar(sample.wind.into()));
+		}
+		app.update();
+		for (actor, sample) in actors.iter().zip(pair) {
+			let mut host = player.instance();
+			host.set_display_scale(SCALE).unwrap();
+			host.set_parameter(&actor.wind, Value::Scalar(sample.wind.into())).unwrap();
+			let frame = host.sample(&actor.clip, sample.tick.into()).unwrap();
+			results.check(app.world(), actor, sample, &frame);
+		}
+	}
+	controls(app, actors, samples, player);
+	assert_eq!((results.reused, results.fallbacks), (12, 6));
+	let errors = results.outline;
+	assert_eq!(errors.contours, 312);
+	println!("30 poses, {} contours, {} reuses, {} flip fallbacks", errors.contours, results.reused, results.fallbacks);
+	println!("max px: editor/player, editor/Bevy, player/Bevy");
+	println!("tip {:?}, outline {:?}", results.tips, [errors.editor_player, errors.editor_bevy, errors.player_bevy]);
+}
+
+fn main() {
+	let dir = PathBuf::from(std::env::args_os().nth(1).expect("directory with editor.json and swing.g2da"));
+	let samples: Vec<Sample> = serde_json::from_slice(&fs::read(dir.join("editor.json")).unwrap()).unwrap();
+	let bytes = fs::read(dir.join("swing.g2da")).unwrap();
+	measure("Bevy binary load", |_| CompiledAnimation::from_binary_bytes(&bytes).unwrap());
+	let asset = CompiledAnimation::from_binary_bytes(&bytes).unwrap();
+	for count in [1, 2] {
+		let mut app = App::new();
+		app.add_plugins((MinimalPlugins, AssetPlugin::default(), AnimationBevyPlugin));
+		let handle = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(asset.clone());
+		for _ in 0..5 {
+			app.update();
+		}
+		let before = live_bytes();
+		let actors: Vec<_> = samples[..count]
+			.iter()
+			.enumerate()
+			.map(|(i, sample)| Actor::spawn(app.world_mut(), handle.clone(), sample, (i + 1) as f64))
+			.collect();
+		let initial = live_bytes();
+		for _ in 0..5 {
+			app.update();
+		}
+		let resident = live_bytes() - before;
+		println!("Bevy x{count} spawn {} B, with pose + mesh {resident} B", initial - before);
+		measure(&format!("Bevy x{count} update"), |tick| {
+			for actor in &actors {
+				app.world_mut().get_mut::<AnimationPlayer2d>(actor.entity).unwrap().seek_tick(tick.into());
+			}
+			app.update();
+		});
+		perf::meshes(asset.player(), &actors);
+		perf::capture(&mut app, &actors, &dir);
+		if count == 2 {
+			verify(&mut app, &actors, &samples, asset.player());
+		}
+	}
+}
