@@ -28,6 +28,7 @@ mod ops;
 mod ops_tests;
 mod path;
 mod procedural;
+mod procedural_bake;
 #[cfg(test)]
 mod procedural_tests;
 mod symbols;
@@ -37,13 +38,15 @@ pub use create::{CreateShapes, PathSegment, Shape, ShapeGeometry};
 pub use document::{DocumentLayer, DocumentSnapshot, ExportPngOptions, LayerKind, ReadLayers, ReadPaths, WriteOutcome};
 pub use group::GroupSelection;
 pub(crate) use idempotency::IdempotencyCache;
-pub use ops::{
-	BatchDocumentOps, BooleanLayers, DeleteLayers, DocumentLayerEdit, DocumentOp, DuplicateLayerItem, DuplicateLayers, EditLayers, GroupLayers, MoveLayers,
-};
+pub use ops::{BatchDocumentOps, BooleanLayers, DeleteLayers, DocumentLayerEdit, DocumentOp, DuplicateLayerItem, DuplicateLayers, EditLayers, GroupLayers, MoveLayers};
 pub use path::{InsertPathAnchor, LayerEdit, LayerEdits, LayerPath, PathAnchor, PathSegmentEdit, ReadSelectionPaths, RemovePathAnchor, SelectedSegment};
 pub use procedural::{
 	AddProceduralModifier, EditLayerParameters, LayerParameterEdit, LayerParameters, NodeParameterInfo, NodeParameters, ParameterType, ParameterUpdate, ParameterValue, ProceduralModifier,
 	ProceduralNodeSummary, ReadLayerParameters,
+};
+pub use procedural_bake::{
+	AuthoringBakeDiagnostic, BakeDiagnosticCode, BakeDiagnosticSeverity, BakePeriodicMotion, BakePeriodicMotionOutcome, BakeableProceduralLayer, PeriodicFitMode, ProceduralBakeAnalysis,
+	SuggestedBakeStrategy,
 };
 pub use symbols::{EditSymbol, SymbolDefinition, SymbolInstance, SymbolOperation, SymbolSnapshot};
 pub use transform::SelectionTransform;
@@ -432,12 +435,7 @@ fn gradient_fill_from_ramp(ramp: &graphene_std::vector::style::GradientRamp, gra
 		GradientForm::Linear => GradientType::Linear,
 		GradientForm::Radial => GradientType::Radial,
 	};
-	LayerFill::Gradient {
-		gradient_type,
-		start,
-		end,
-		stops,
-	}
+	LayerFill::Gradient { gradient_type, start, end, stops }
 }
 
 fn paint_value(value: Option<&TaggedValue>) -> LayerFill {
@@ -488,11 +486,7 @@ fn fill_details(layer: LayerNodeIdentifier, network: &NodeNetworkInterface) -> (
 					let doc_xform = to_doc * local_transform;
 					let s = doc_xform.transform_point2(DVec2::ZERO);
 					let e = doc_xform.transform_point2(DVec2::X);
-					if s.is_finite() && e.is_finite() {
-						(Some([s.x, s.y]), Some([e.x, e.y]))
-					} else {
-						(None, None)
-					}
+					if s.is_finite() && e.is_finite() { (Some([s.x, s.y]), Some([e.x, e.y])) } else { (None, None) }
 				} else {
 					(None, None)
 				}
@@ -703,12 +697,7 @@ fn plan_style(layer: LayerNodeIdentifier, fill_spec: Option<&ValidatedFill>, str
 					messages.push(GraphOperationMessage::FillColorSet { layer, color }.into());
 				}
 			}
-			ValidatedFill::Gradient {
-				gradient,
-				form,
-				start_doc,
-				end_doc,
-			} => {
+			ValidatedFill::Gradient { gradient, form, start_doc, end_doc } => {
 				let transform = match (start_doc, end_doc) {
 					(Some(s), Some(e)) => {
 						let to_doc = network.document_metadata().transform_to_document(layer);

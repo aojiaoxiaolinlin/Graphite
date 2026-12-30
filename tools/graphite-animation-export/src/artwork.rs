@@ -1,4 +1,5 @@
 use crate::Result;
+use crate::procedural_bake::diagnostics::{BakeDiagnostic, BakeStrategy, DiagnosticCode, DiagnosticReport, DiagnosticSeverity};
 use animation_asset::{Attachment, Contour, FillRule, Path, Segment, Stroke, Winding};
 use animation_player::{DAffine2, DVec2};
 use graph_craft::document::NodeId;
@@ -119,15 +120,23 @@ impl Artwork {
 	}
 
 	pub fn extract(&self, name: &str, origin: [f64; 2], attachment: &mut Attachment) -> Result<()> {
+		self.extract_with_diagnostics(name, origin, attachment, None)
+	}
+
+	pub fn extract_with_diagnostics(&self, name: &str, origin: [f64; 2], attachment: &mut Attachment, mut diagnostics: Option<&mut DiagnosticReport>) -> Result<()> {
 		let paths = self.layers.get(name).ok_or_else(|| format!("unknown layer '{name}'"))?;
 		let [path] = paths.as_slice() else {
 			return Err(format!("ambiguous layer '{name}': {paths:?}").into());
 		};
-		self.extract_path(path, None, origin, attachment)
+		self.extract_path(path, None, origin, attachment, diagnostics.as_deref_mut())
 	}
 
 	pub fn extract_id(&self, source: u64, layer: u64, attachment: &mut Attachment) -> Result<()> {
-		self.extract_path(&[NodeId(layer)], Some(NodeId(source)), [0.; 2], attachment)
+		self.extract_id_with_diagnostics(source, layer, attachment, None)
+	}
+
+	pub fn extract_id_with_diagnostics(&self, source: u64, layer: u64, attachment: &mut Attachment, diagnostics: Option<&mut DiagnosticReport>) -> Result<()> {
+		self.extract_path(&[NodeId(layer)], Some(NodeId(source)), [0.; 2], attachment, diagnostics)
 	}
 
 	fn label(&self, path: &[NodeId]) -> String {
@@ -135,7 +144,7 @@ impl Artwork {
 		format!("layer '{name}' {path:?}")
 	}
 
-	fn extract_path(&self, path: &[NodeId], source: Option<NodeId>, origin: [f64; 2], attachment: &mut Attachment) -> Result<()> {
+	fn extract_path(&self, path: &[NodeId], source: Option<NodeId>, origin: [f64; 2], attachment: &mut Attachment, mut diagnostics: Option<&mut DiagnosticReport>) -> Result<()> {
 		let mut matched = false;
 		for (placement, vector) in &self.vectors {
 			if !placement.ancestors.iter().any(|p| p == path) || source.is_some_and(|id| !placement.ancestors.iter().any(|p| p == &[id])) {
@@ -145,12 +154,47 @@ impl Artwork {
 			// Inner path nodes also stamp IDs on vectors. Walk back to the layer
 			// carrying the display name, even when exporting an entire group.
 			let layer = placement.ancestors.iter().rev().find(|p| self.names.contains_key(*p));
-			let label = self.label(layer.map_or(path, Vec::as_slice));
+			let target_path = layer.map_or(path, Vec::as_slice);
+			let label = self.label(target_path);
 			for blend in &placement.blends {
-				let affected = if self.names.contains_key(blend) { self.label(blend) } else { label.clone() };
+				let affected_path = if self.names.contains_key(blend) { blend.as_slice() } else { target_path };
+				let affected = self.label(affected_path);
 				eprintln!("G2DA v1: {affected}: flattening blend mode to normal");
+				if let Some(report) = diagnostics.as_deref_mut() {
+					report.push(BakeDiagnostic {
+						code: DiagnosticCode::UnsupportedBlendMode,
+						severity: DiagnosticSeverity::Warning,
+						layer_id: affected_path.last().map(|id| id.0),
+						layer_name: self.names.get(affected_path).cloned(),
+						node_id: affected_path.last().map(|id| id.0),
+						node_reference: None,
+						affected_parameters: vec!["blendMode".into()],
+						message: format!("G2DA v1: {affected}: flattening non-normal blend mode to normal."),
+						suggested_strategies: vec![
+							BakeStrategy::FlattenStyleApproximation {
+								fallback: "BlendMode::Normal".into(),
+								reason: "按 G2DA v1 语义降级为普通混合叠加".into(),
+							},
+							BakeStrategy::BakeToTextureAtlas {
+								reason: "若需完整保留非普通混合效果，离线烘焙为纹理图集/序列帧".into(),
+							},
+						],
+					});
+				}
 			}
-			append(attachment, vector, placement, DVec2::from(origin), &label).map_err(|e| format!("{label}: {e}"))?;
+			let target_layer_id = target_path.last().map(|id| id.0);
+			let target_layer_name = self.names.get(target_path).cloned();
+			append(
+				attachment,
+				vector,
+				placement,
+				DVec2::from(origin),
+				&label,
+				target_layer_id,
+				target_layer_name.as_deref(),
+				diagnostics.as_deref_mut(),
+			)
+			.map_err(|e| format!("{label}: {e}"))?;
 		}
 		if !matched {
 			return Err(format!("{} has no evaluated vector items", self.label(path)).into());
@@ -162,17 +206,43 @@ impl Artwork {
 	}
 }
 
-fn paint(graphic: &Graphic, alpha: f64, label: &str) -> Result<[u8; 4]> {
+fn record_gradient_diagnostic(diagnostics: Option<&mut DiagnosticReport>, layer_id: Option<u64>, layer_name: Option<&str>, param: &str, label: &str) {
+	if let Some(report) = diagnostics {
+		report.push(BakeDiagnostic {
+			code: DiagnosticCode::GradientApproximation,
+			severity: DiagnosticSeverity::Warning,
+			layer_id,
+			layer_name: layer_name.map(str::to_owned),
+			node_id: layer_id,
+			node_reference: None,
+			affected_parameters: vec![param.into()],
+			message: format!("G2DA v1: {label}: approximating gradient {param} with its midpoint color."),
+			suggested_strategies: vec![
+				BakeStrategy::FlattenStyleApproximation {
+					fallback: "midpoint solid RGBA8 color".into(),
+					reason: "按 G2DA v1 语义取渐变中点纯色".into(),
+				},
+				BakeStrategy::BakeToTextureAtlas {
+					reason: "若需保留完整渐变色带，离线烘焙为纹理图集或拆分为多层纯色共享轮廓".into(),
+				},
+			],
+		});
+	}
+}
+
+fn paint(graphic: &Graphic, alpha: f64, label: &str, layer_id: Option<u64>, layer_name: Option<&str>, param: &str, diagnostics: Option<&mut DiagnosticReport>) -> Result<[u8; 4]> {
 	let (color, opacity) = match graphic {
 		Graphic::Color(item) => (*item.element(), opacity(item)),
 		Graphic::ColorList(list) if list.len() == 1 => (*list.element(0).unwrap(), list.attribute_cloned_or(ATTR_OPACITY, 0, 1.)),
-		Graphic::Graphic(item) => return paint(item.element(), alpha * opacity(item), label),
+		Graphic::Graphic(item) => return paint(item.element(), alpha * opacity(item), label, layer_id, layer_name, param, diagnostics),
 		Graphic::Gradient(item) => {
 			eprintln!("G2DA v1: {label}: using the midpoint color of a gradient");
+			record_gradient_diagnostic(diagnostics, layer_id, layer_name, param, label);
 			(item.element().evaluate(0.5, GradientSettings::from_item_attributes(item)), opacity(item))
 		}
 		Graphic::GradientList(list) if list.len() == 1 => {
 			eprintln!("G2DA v1: {label}: using the midpoint color of a gradient");
+			record_gradient_diagnostic(diagnostics, layer_id, layer_name, param, label);
 			(
 				list.element(0).unwrap().evaluate(0.5, GradientSettings::from_list_row_attributes(list, 0)),
 				list.attribute_cloned_or(ATTR_OPACITY, 0, 1.),
@@ -184,7 +254,17 @@ fn paint(graphic: &Graphic, alpha: f64, label: &str) -> Result<[u8; 4]> {
 	Ok([red, green, blue, (f64::from(a) * alpha * opacity).round() as u8])
 }
 
-fn append(attachment: &mut Attachment, item: &Item<Vector>, placement: &Placement, origin: DVec2, label: &str) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn append(
+	attachment: &mut Attachment,
+	item: &Item<Vector>,
+	placement: &Placement,
+	origin: DVec2,
+	label: &str,
+	layer_id: Option<u64>,
+	layer_name: Option<&str>,
+	mut diagnostics: Option<&mut DiagnosticReport>,
+) -> Result<()> {
 	// A Boolean difference may legitimately return a painted item with no remaining contours.
 	let pool = &item.element().0;
 	if pool.is_empty() {
@@ -196,7 +276,10 @@ fn append(attachment: &mut Attachment, item: &Item<Vector>, placement: &Placemen
 		return Ok(());
 	}
 	let style = item.attribute::<Appearance>(ATTR_APPEARANCE).map(Appearance::fill_and_stroke).unwrap_or_default();
-	let fill = style.fill_paint.map(|p| paint(p, placement.opacity, label)).transpose()?;
+	let fill = style
+		.fill_paint
+		.map(|p| paint(p, placement.opacity, label, layer_id, layer_name, "fill", diagnostics.as_deref_mut()))
+		.transpose()?;
 	let determinant = placement.transform.matrix2.determinant();
 	let stroke = if let (Some(p), Some(stroke)) = (style.stroke_paint, style.stroke)
 		&& stroke.weight() > 0.
@@ -204,7 +287,7 @@ fn append(attachment: &mut Attachment, item: &Item<Vector>, placement: &Placemen
 		// The stroke is measured in the coordinate system at the Graphite Stroke node.
 		let scale = (determinant / stroke.transform.matrix2.determinant()).abs().sqrt();
 		Some(Stroke {
-			color: paint(p, placement.opacity, label)?,
+			color: paint(p, placement.opacity, label, layer_id, layer_name, "stroke", diagnostics.as_deref_mut())?,
 			width: stroke.weight() * scale,
 		})
 	} else {
