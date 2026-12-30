@@ -1,5 +1,11 @@
 //! Versioned interchange data. Decoding preserves source order. The player checks references.
 
+mod binary;
+mod geometry;
+
+pub use binary::{Binary, BinaryError, Precision};
+pub use geometry::*;
+
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
@@ -53,7 +59,7 @@ pub struct Definition {
 	pub clips: Vec<Clip>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parameter {
 	pub name: Id,
@@ -63,14 +69,14 @@ pub struct Parameter {
 	pub range: Option<[f64; 2]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParameterType {
 	Scalar,
 	Bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(untagged)]
 pub enum Value {
 	Scalar(f64),
@@ -92,7 +98,7 @@ fn unit_scale() -> [f64; 2] {
 }
 
 /// Local TRS in design units, with positive clockwise angles in radians (Y down).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transform {
 	#[serde(default)]
@@ -113,7 +119,7 @@ impl Default for Transform {
 	}
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Joint {
 	pub id: Id,
@@ -122,7 +128,7 @@ pub struct Joint {
 	pub rest: Transform,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Socket {
 	pub id: Id,
@@ -131,7 +137,7 @@ pub struct Socket {
 	pub local: Transform,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Instance {
 	pub id: Id,
@@ -154,24 +160,32 @@ pub struct Slot {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attachment {
 	pub id: Id,
 	#[serde(default)]
 	pub points: Vec<[f64; 2]>,
 	#[serde(default)]
 	pub morphs: Vec<Morph>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub paths: Vec<Path>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub surface_sockets: Vec<SurfaceSocket>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub skin: Option<Skin>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub mesh: Option<MeshCache>,
 }
 
 /// Attachments in one slot may use the same weight with different point pools.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Morph {
 	pub name: Id,
 	pub offsets: Vec<PointOffset>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointOffset {
 	pub point: usize,
@@ -225,7 +239,7 @@ impl Key {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Interpolation {
 	Hold,
@@ -233,7 +247,7 @@ pub enum Interpolation {
 	CubicBezier,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Channel {
 	pub sampler: Option<usize>,
@@ -244,7 +258,7 @@ pub struct Channel {
 	pub scale_by: Option<Id>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Exposure {
 	pub slot: Id,
@@ -259,7 +273,7 @@ fn normal_rate() -> f64 {
 	1.
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Child {
 	pub instance: Id,
@@ -276,7 +290,7 @@ pub struct Child {
 	pub time_channel: Option<Id>,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
 	#[default]
@@ -285,7 +299,7 @@ pub enum Mode {
 	Fixed,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Marker {
 	pub time: Tick,

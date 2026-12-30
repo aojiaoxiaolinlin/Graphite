@@ -1,11 +1,12 @@
 use super::*;
-use animation_asset::{Child, Clip, Definition, Mode, Slot, Value};
+use animation_asset::{Child, Clip, Definition, Mode, Path, Value};
 
 /// Host-owned inputs for one character. Sampling borrows these immutably.
 pub struct Instance<'a> {
 	player: &'a Player,
 	parameters: Vec<Value>,
 	clocks: Vec<Option<f64>>,
+	display_scale: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,8 +76,12 @@ pub struct SlotPose<'a> {
 	pub id: &'a str,
 	pub attachment: Option<&'a str>,
 	pub world: DAffine2,
+	/// World-space anchors and handles. Paths index this pool in drawing order.
 	pub points: Vec<DVec2>,
-	weights: Vec<f64>,
+	pub paths: &'a [Path],
+	pub surface_sockets: Vec<SurfacePose<'a>>,
+	pub mesh: MeshPose<'a>,
+	pub(super) weights: Vec<f64>,
 }
 
 impl Player {
@@ -85,6 +90,7 @@ impl Player {
 			player: self,
 			parameters: defaults(self.root_definition()),
 			clocks: vec![None; self.clocks.len()],
+			display_scale: 1.,
 		}
 	}
 }
@@ -101,6 +107,15 @@ struct BoundLayer {
 }
 
 impl<'a> Instance<'a> {
+	/// Pixels per world unit for mesh cache selection. Defaults to one.
+	pub fn set_display_scale(&mut self, scale: f64) -> Result<()> {
+		if !scale.is_finite() || scale <= 0. {
+			return Err(Error::Invalid("display scale must be finite and positive".into()));
+		}
+		self.display_scale = scale;
+		Ok(())
+	}
+
 	pub fn set_parameter(&mut self, name: &str, value: Value) -> Result<()> {
 		let id = lookup(&self.player.root().parameters, "parameter", name)?;
 		if !self.player.root_definition().parameters[id].accepts(value) {
@@ -182,7 +197,7 @@ impl<'a> Instance<'a> {
 			for layer in active {
 				pose.apply(layer, &definition.clips[layer.clip], &plan.clips[layer.clip], &self.clocks, children, &mut samples)?;
 			}
-			pose.solve(plan, definition, visible_tick, children)?;
+			pose.solve(plan, definition, visible_tick, children, self.display_scale)?;
 		}
 		Ok(Frame { poses })
 	}
@@ -228,6 +243,9 @@ impl<'a> Pose<'a> {
 				attachment: None,
 				world: DAffine2::IDENTITY,
 				points: Vec::new(),
+				paths: &[],
+				surface_sockets: Vec::new(),
+				mesh: MeshPose::Uncached,
 				weights: vec![0.; plan.weights.len()],
 			})
 			.collect();
@@ -320,7 +338,7 @@ impl<'a> Pose<'a> {
 		binding.parent.map_or(self.world, |index| self.transforms[index].world)
 	}
 
-	fn solve(&mut self, plan: &Plan, definition: &'a Definition, tick: f64, children: &mut [Option<Self>]) -> Result<()> {
+	fn solve(&mut self, plan: &Plan, definition: &'a Definition, tick: f64, children: &mut [Option<Self>], display_scale: f64) -> Result<()> {
 		for (parameter, &value) in definition.parameters.iter().zip(&self.parameters) {
 			if !parameter.accepts(value) {
 				return Err(Error::Parameter(parameter.name.clone()));
@@ -331,9 +349,14 @@ impl<'a> Pose<'a> {
 			self.transforms[i].world = parent * affine(self.transforms[i].local);
 		}
 		for (i, slot) in plan.slots.iter().enumerate() {
-			let world = self.parent_world(&slot.binding) * affine(slot.binding.local);
+			self.slots[i].world = self.parent_world(&slot.binding) * affine(slot.binding.local);
 			let spans = &plan.clips[self.clip].exposures[i];
-			self.slots[i].draw(world, &definition.slots[i], slot, spans, tick);
+			let next = spans.partition_point(|span| f64::from(span.end) <= tick);
+			let active = spans.get(next).filter(|span| f64::from(span.start) <= tick);
+			if let Some(index) = active.map_or(slot.default, |span| span.attachment) {
+				let art = &definition.slots[i].attachments[index];
+				self.slots[i].draw(art, &slot.drawings[index], &self.transforms, display_scale)?;
+			}
 		}
 		for (child, compiled) in children.iter_mut().zip(&plan.children) {
 			if let Some(child) = child {
@@ -341,25 +364,5 @@ impl<'a> Pose<'a> {
 			}
 		}
 		Ok(())
-	}
-}
-
-impl<'a> SlotPose<'a> {
-	fn draw(&mut self, world: DAffine2, slot: &'a Slot, plan: &SlotPlan, spans: &[Span], tick: f64) {
-		self.world = world;
-		let next = spans.partition_point(|span| f64::from(span.end) <= tick);
-		let active = spans.get(next).filter(|span| f64::from(span.start) <= tick);
-		let Some(index) = active.map_or(plan.default, |span| span.attachment) else { return };
-		let art = &slot.attachments[index];
-		self.attachment = Some(&art.id);
-		self.points.extend(art.points.iter().copied().map(DVec2::from));
-		for (morph, &weight) in art.morphs.iter().zip(&plan.morph_weights[index]) {
-			for offset in &morph.offsets {
-				self.points[offset.point] += self.weights[weight] * DVec2::from(offset.delta);
-			}
-		}
-		for point in &mut self.points {
-			*point = world.transform_point2(*point);
-		}
 	}
 }

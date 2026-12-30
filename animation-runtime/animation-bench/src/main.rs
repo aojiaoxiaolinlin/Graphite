@@ -1,4 +1,5 @@
 //! Standalone CPU/geometry experiment. Run in release mode. See ../../BENCHMARK.md.
+mod codec;
 mod scene;
 mod skin;
 mod svg;
@@ -86,6 +87,10 @@ fn geometry(player: &Player, count: u32, split: &Sleeve, mesh: &Sleeve) {
 fn main() -> std::io::Result<()> {
 	let clock = if cfg!(target_os = "linux") { "thread CPU" } else { "wall" };
 	println!("{clock} time, debug assertions = {}", cfg!(debug_assertions));
+	if std::env::args_os().nth(1).is_some_and(|arg| arg == "--codec") {
+		codec::run();
+		return Ok(());
+	}
 	let (sparse, dense) = scene::tracks();
 	let sleeves = [Method::Direct, Method::Split, Method::Mesh].map(Sleeve::new);
 	println!("skin: angle, method, points, straight px, curved px, contour px, pin px, flips, p50/p95 ns");

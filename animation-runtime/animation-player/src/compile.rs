@@ -156,7 +156,7 @@ impl Plan {
 		let mut slots = Vec::new();
 		for slot in &def.slots {
 			insert(&mut targets, "target", &slot.id, Target::Slot(slots.len()))?;
-			slots.push(SlotPlan::build(slot, slot.joint.as_deref().map(joint).transpose()?)?);
+			slots.push(SlotPlan::build(slot, slot.joint.as_deref().map(joint).transpose()?, &transforms[..def.joints.len()])?);
 		}
 		let mut children = Vec::new();
 		for child in &def.instances {
@@ -192,12 +192,12 @@ impl Plan {
 }
 
 impl SlotPlan {
-	fn build(slot: &Slot, parent: Option<usize>) -> Result<Self> {
+	fn build(slot: &Slot, parent: Option<usize>, joints: &[Binding]) -> Result<Self> {
 		let binding = Binding::new(parent, slot.local)?;
 		let attachments = index("attachment", slot.attachments.iter().map(|a| &a.id))?;
 		let default = slot.default_attachment.as_ref().map(|id| lookup(&attachments, "attachment", id)).transpose()?;
 		let mut weights = Names::new();
-		let mut morph_weights = Vec::new();
+		let mut drawings = Vec::new();
 		for art in &slot.attachments {
 			if !art.points.iter().copied().all(finite) {
 				return Err(Error::Invalid(format!("{}: non-finite point", art.id)));
@@ -213,14 +213,15 @@ impl SlotPlan {
 				}
 				indices.push(intern(&mut weights, &morph.name));
 			}
-			morph_weights.push(indices);
+			index("surface socket", art.surface_sockets.iter().map(|s| &s.id))?;
+			drawings.push(geometry::DrawingPlan::build(art, indices, joints)?);
 		}
 		Ok(Self {
 			binding,
 			attachments,
 			default,
 			weights,
-			morph_weights,
+			drawings,
 		})
 	}
 }

@@ -46,9 +46,9 @@ impl Bones {
 	}
 }
 
-struct Binding {
-	position: DVec2,
-	weight: f64,
+pub(super) struct Binding {
+	pub(super) position: DVec2,
+	pub(super) weight: f64,
 }
 
 impl Binding {
@@ -76,9 +76,9 @@ pub enum Method {
 
 pub struct Sleeve {
 	pub method: Method,
-	knots: Vec<f64>,
-	bindings: Vec<Binding>,
-	triangles: Vec<[u16; 3]>,
+	pub(super) knots: Vec<f64>,
+	pub(super) bindings: Vec<Binding>,
+	pub(super) triangles: Vec<[u16; 3]>,
 }
 
 impl Sleeve {

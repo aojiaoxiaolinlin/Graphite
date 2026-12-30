@@ -1,6 +1,6 @@
 //! Exercise the public asset codec and player, including child clocks and exposure edges.
 use crate::skin::SCALE;
-use animation_asset::{Asset, AssetCodec, Channel, Interpolation, Json, Key, Value};
+use animation_asset::{Asset, AssetCodec, Binary, Channel, Interpolation, Json, Key, Value};
 use animation_player::{Frame, Instance, Player, Pose};
 
 const DURATION: u32 = 24000;
@@ -12,7 +12,7 @@ fn swing() -> Asset {
 	asset
 }
 
-fn eased() -> Asset {
+pub(super) fn eased() -> Asset {
 	let mut asset = swing();
 	let clip = &mut asset.definitions[0].clips[0];
 	// Off-grid acceleration through the sword pass. Reuse the arm track for elbow flexion.
@@ -33,13 +33,7 @@ fn eased() -> Asset {
 }
 
 fn rounded() -> Asset {
-	let mut asset = eased();
-	for sampler in &mut asset.definitions[0].clips[0].samplers {
-		for value in sampler.values.iter_mut().chain(sampler.handles.iter_mut().flatten().flatten()) {
-			*value = f64::from(*value as f32);
-		}
-	}
-	asset
+	Binary::decode(&Binary::encode(&eased()).unwrap()).unwrap()
 }
 
 fn uniform(source: fn() -> Asset, hz: u32) -> Asset {
