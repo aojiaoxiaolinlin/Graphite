@@ -44,6 +44,9 @@ pub enum Error {
 	/// The manifest declares a format version newer than this build can open.
 	#[error("unsupported format version: found {found}, max supported {max_supported}")]
 	UnsupportedVersion { found: u32, max_supported: u32 },
+	/// Incompatible authoring data must survive even when a legacy recovery copy is available.
+	#[error(transparent)]
+	Animation(#[from] crate::animation::AnimationError),
 	/// The requested export options are incoherent (e.g. neither registry nor history included).
 	#[error("invalid export options: {0}")]
 	InvalidExportOptions(&'static str),

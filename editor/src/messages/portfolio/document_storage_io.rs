@@ -151,7 +151,13 @@ pub(super) async fn load_stored_document(store: DocumentStoreHandle, document_id
 	let (document, gdd) = match store.open_existing(document_key(document_id)).await {
 		Ok(Some(container)) => {
 			saved_state = container.read(SAVED_STATE_PATH).await.ok().and_then(|bytes| String::from_utf8(bytes.as_slice().to_vec()).ok());
-			load_from_container(container, document_id, &resources).await
+			match load_from_container(container, document_id, &resources).await {
+				Ok((document, gdd)) => (Some(document), gdd),
+				Err(error) => {
+					log::error!("Loading stored document {document_id:?} failed: {error}");
+					(None, None)
+				}
+			}
 		}
 		Ok(None) => (None, None),
 		Err(error) => {
@@ -326,8 +332,18 @@ pub(super) async fn open_document_file(
 		in_memory.write_sized_non_blocking(path, size, fill)
 	});
 
+	let mut animation_error = None;
 	let (mut document, mut gdd) = match unpacked {
-		Ok(()) => load_from_container(in_memory.clone(), document_id, &resources).await,
+		Ok(()) => match load_from_container(in_memory.clone(), document_id, &resources).await {
+			Ok((document, gdd)) => (Some(document), gdd),
+			Err(error) => {
+				log::error!("Loading document {document_id:?} failed: {error}");
+				if let EditorError::Animation(reason) = error {
+					animation_error = Some(reason);
+				}
+				(None, None)
+			}
+		},
 		Err(error) => {
 			log::error!("Opening the document archive for {document_id:?} failed: {error}");
 			(None, None)
@@ -375,6 +391,7 @@ pub(super) async fn open_document_file(
 	let declarations = load_declarations(gdd.as_ref(), &resources, document_id).await;
 	PortfolioMessage::DocumentFileLoaded {
 		document_id,
+		animation_error,
 		document_name,
 		document_path,
 		is_stored,
@@ -411,53 +428,39 @@ async fn queue_copy_with_manifest_last(source: &AnyContainer, destination: &AnyC
 }
 
 /// Builds the document from its storage. The legacy file only stands in when the storage is missing or unusable.
-pub(super) async fn load_from_container(container: AnyContainer, document_id: DocumentId, resources: &ResourcesHandle) -> (Option<DocumentMessageHandler>, Option<GddV1>) {
+pub(super) async fn load_from_container(container: AnyContainer, document_id: DocumentId, resources: &ResourcesHandle) -> Result<(DocumentMessageHandler, Option<GddV1>), EditorError> {
 	let storage_error = match open_migrating(container.clone(), resources).await {
 		Ok(gdd) => match build_document_from_storage(gdd, resources, document_id).await {
 			Ok(mut document) => {
 				document.container = Some(container);
-				return (Some(document), None);
+				return Ok((document, None));
 			}
 			// Keeping the storage stages the legacy document onto its history
 			Err(gdd) => {
-				let Some(document) = load_legacy_from(&container, document_id, resources).await else {
-					return (None, None);
-				};
-				return (Some(document), Some(*gdd));
+				let document = load_legacy_from(&container, resources).await?;
+				return Ok((document, Some(*gdd)));
 			}
 		},
+		// A stale recovery copy would silently replace the newer animation on the next save.
+		Err(DocumentFormatError::Animation(error)) => return Err(EditorError::Animation(error.to_string())),
 		Err(error) => error,
 	};
 
 	// Only replace the storage once the legacy document is known to load, so a document with neither keeps its files
-	let Some(document) = load_legacy_from(&container, document_id, resources).await else {
-		log::error!("Loading {document_id:?} failed, since its storage could not open either: {storage_error}");
-		return (None, None);
-	};
+	let document = load_legacy_from(&container, resources)
+		.await
+		.inspect_err(|_| log::error!("Storage for {document_id:?} could not open either: {storage_error}"))?;
 	let gdd = replace_unopenable_storage(container, document_id, storage_error).await;
-	(Some(document), gdd)
+	Ok((document, gdd))
 }
 
-/// Loads the legacy file of `container`, logging why when it is missing or broken.
-async fn load_legacy_from(container: &AnyContainer, document_id: DocumentId, resources: &ResourcesHandle) -> Option<DocumentMessageHandler> {
-	let loaded = match container.read(legacy_path()).await {
-		Ok(bytes) => String::from_utf8(bytes.as_slice().to_vec())
-			.map_err(|error| error.to_string())
-			.and_then(|text| load_legacy_document(text, resources).map_err(|error| error.to_string())),
-		Err(error) => Err(error.to_string()),
-	};
-
-	match loaded {
-		Ok(mut document) => {
-			document.set_auto_save_state(true);
-			document.container = Some(container.clone());
-			Some(document)
-		}
-		Err(error) => {
-			log::error!("Loading the legacy file of {document_id:?} failed: {error}");
-			None
-		}
-	}
+async fn load_legacy_from(container: &AnyContainer, resources: &ResourcesHandle) -> Result<DocumentMessageHandler, EditorError> {
+	let bytes = container.read(legacy_path()).await.map_err(|error| error.to_string())?;
+	let text = String::from_utf8(bytes.as_slice().to_vec()).map_err(|error| error.to_string())?;
+	let mut document = load_legacy_document(text, resources)?;
+	document.set_auto_save_state(true);
+	document.container = Some(container.clone());
+	Ok(document)
 }
 
 /// Open a document's storage, offering its migrations the compiler and the global cache's declarations.
@@ -478,7 +481,11 @@ async fn replace_unopenable_storage(container: AnyContainer, document_id: Docume
 	match error {
 		DocumentFormatError::MissingManifest => {}
 		// Container I/O, newer-format, and migration errors keep the existing files, since a later build can still read them. Anything else is broken data the legacy document replaces.
-		error @ (DocumentFormatError::Container(_) | DocumentFormatError::Read(ReadError::Container(_)) | DocumentFormatError::UnsupportedVersion { .. } | DocumentFormatError::Migration(_)) => {
+		error @ (DocumentFormatError::Container(_)
+		| DocumentFormatError::Read(ReadError::Container(_))
+		| DocumentFormatError::UnsupportedVersion { .. }
+		| DocumentFormatError::Animation(_)
+		| DocumentFormatError::Migration(_)) => {
 			log::error!("Opening storage for {document_id:?} failed: {error}");
 			return None;
 		}
@@ -568,6 +575,7 @@ async fn build_document_from_storage(gdd: GddV1, byte_store: &ResourcesHandle, d
 
 /// Deserializes a legacy `.graphite` document, running the migrations and importing its embedded resources.
 pub(super) fn load_legacy_document(document_serialized_content: String, byte_store: &impl ResourceStorage) -> Result<DocumentMessageHandler, EditorError> {
+	let (has_interface, animation) = document_migration_header(&document_serialized_content)?;
 	// Upgrade the document being opened to use fresh copies of all nodes
 	let reset_node_definitions = document_migration_reset_node_definition(&document_serialized_content);
 	let predates_ranked_types = document_migration_predates_ranked_types(&document_serialized_content);
@@ -576,7 +584,7 @@ pub(super) fn load_legacy_document(document_serialized_content: String, byte_sto
 	// Upgrade resources from being referenced by hash to being referenced by ID
 	let (document_serialized_content, resource_hash_to_id_migration_map) = document_migration_replace_resources_referenced_by_hash(document_serialized_content);
 
-	let mut document = DocumentMessageHandler::deserialize_document(&document_serialized_content)?;
+	let mut document = DocumentMessageHandler::deserialize_with_header(&document_serialized_content, has_interface, animation)?;
 	document.network_interface.lift_nested_networks();
 
 	// Upgrade the document's nodes to be compatible with the latest version
@@ -652,6 +660,42 @@ pub(super) fn load_legacy_document(document_serialized_content: String, byte_sto
 mod tests {
 	use super::*;
 	use document_container::backends::memory::MemoryBackend;
+
+	#[tokio::test]
+	async fn future_animation_versions_preserve_both_sources_and_block_legacy_fallback() {
+		use document_graph_storage::{AttributeDelta, RegistryDelta};
+		use graph_craft::application_io::resource::HashMapResourceStorage;
+
+		async fn files(container: &AnyContainer) -> std::collections::BTreeMap<String, Vec<u8>> {
+			let mut files = std::collections::BTreeMap::new();
+			for path in container.list("").await.unwrap() {
+				files.insert(path.clone(), container.read(&path).await.unwrap().as_slice().to_vec());
+			}
+			files
+		}
+
+		let resources = ResourcesHandle::new(Arc::new(HashMapResourceStorage::new()));
+		let future = serde_json::json!({ "version": 99, "fps": "new representation" });
+		for gdd_source in [false, true] {
+			let container = AnyContainer::Memory(MemoryBackend::new());
+			let mut legacy = serde_json::to_value(DocumentMessageHandler::default()).unwrap();
+			if gdd_source {
+				let mut gdd = GddV1::create_in(container.clone(), GddV1Layout, PeerId(1), UserId(1), 1, "editor".into(), "std".into()).unwrap();
+				let delta = AttributeDelta {
+					key: "animation".into(),
+					value: Some(future.clone().into()),
+				};
+				gdd.stage_ops([RegistryDelta::ChangeDocumentAttribute { delta }]).unwrap();
+			} else {
+				legacy["animation"] = future.clone();
+			}
+			container.write(legacy_path(), &serde_json::to_vec(&legacy).unwrap()).await.unwrap();
+			let before = files(&container).await;
+			let result = load_from_container(container.clone(), DocumentId(1), &resources).await;
+			assert!(matches!(result, Err(EditorError::Animation(message)) if message.contains("Unsupported animation version 99")));
+			assert_eq!(files(&container).await, before);
+		}
+	}
 
 	#[tokio::test]
 	async fn a_failed_migration_keeps_the_stored_document() {

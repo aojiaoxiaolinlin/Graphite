@@ -167,6 +167,8 @@ pub enum PortfolioMessage {
 	},
 	DocumentFileLoaded {
 		document_id: DocumentId,
+		#[serde(default)]
+		animation_error: Option<String>,
 		document_name: Option<String>,
 		document_path: Option<PathBuf>,
 		/// False when the store couldn't hold the document, which then lives only in memory.

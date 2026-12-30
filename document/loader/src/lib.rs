@@ -63,6 +63,7 @@ pub async fn open_document(path: &Path) -> Result<LoadedDocument, Box<dyn Error>
 		let document_string = String::from_utf8(bytes).map_err(|error| format!("Document {} is neither a .gdd archive nor text: {error}", path.display()))?;
 		let parse_error = |error| format!("Failed to parse legacy document {}: {error}", path.display());
 		let document: serde_json::Value = serde_json::from_str(&document_string).map_err(parse_error)?;
+		document_format::animation::Animation::migrate(document.get("animation").cloned())?;
 		let network = legacy_network(&document).map_err(parse_error)?;
 		let layers = legacy_layer_paths(&network, &document);
 		return Ok(LoadedDocument {

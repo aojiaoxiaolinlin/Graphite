@@ -4,8 +4,9 @@
 //! postcard codecs, hot-op retirement, file layout, replay-on-open).
 
 use crate::messages::resource_storage::ResourcesHandle;
-use document_container::AnyContainer;
 use document_container::backends::memory::MemoryBackend;
+use document_container::{AnyContainer, AsyncContainer};
+use document_format::animation::{Animation, ClipId, DefinitionId, InstanceId, Timebase};
 use document_format::{GddV1, GddV1Layout};
 use document_graph_storage::{NodeMetadataSource, PeerId, UserId, to_value};
 use graph_craft::application_io::resource::{DataSource, HashMapResourceStorage, ResourceHash, ResourceId};
@@ -45,6 +46,96 @@ fn assert_documents_match(original: &NodeNetworkInterface, round_trip: &RoundTri
 		);
 		assert_eq!(rebuilt_view.locked(network_path, local_id), original_view.locked(network_path, local_id), "locked: {at}");
 		assert_eq!(rebuilt_view.pinned(network_path, local_id), original_view.pinned(network_path, local_id), "pinned: {at}");
+	}
+}
+
+fn open_project(content: Vec<u8>) -> EditorTestUtils {
+	let mut editor = EditorTestUtils::create();
+	if document_container::archive::ArchiveFormat::detect(&content).is_some() {
+		editor.dispatch(PortfolioMessage::OpenDocumentFile {
+			document_name: None,
+			document_path: None,
+			content,
+			fresh_identity: true,
+		});
+	} else {
+		editor.dispatch(PortfolioMessage::OpenLegacyDocumentFile {
+			document_name: None,
+			document_path: None,
+			document_serialized_content: String::from_utf8(content).unwrap(),
+		});
+	}
+	editor
+}
+
+fn save_project(editor: &mut EditorTestUtils) -> Vec<u8> {
+	editor
+		.dispatch(DocumentMessage::SaveDocumentAs)
+		.into_iter()
+		.find_map(|message| match message {
+			FrontendMessage::TriggerSaveDocument { content, .. } => Some(content.to_vec()),
+			_ => None,
+		})
+		.expect("save should export a .graphite project")
+}
+
+async fn legacy_copy(archive: &[u8]) -> Vec<u8> {
+	let mut container = MemoryBackend::new();
+	document_container::archive::open_auto(archive, &mut container).unwrap();
+	container.read("legacy.graphite").await.unwrap().as_slice().to_vec()
+}
+
+#[tokio::test]
+async fn animation_defaults_preserve_static_gdd_and_legacy_artwork() {
+	// This historical archive includes both pre-animation formats, with 16 editable paths and styled layers.
+	let archive = std::fs::read("../tools/graphite-animation-export/examples/dagger.graphite").unwrap();
+	let legacy = legacy_copy(&archive).await;
+	assert!(serde_json::from_slice::<serde_json::Value>(&legacy).unwrap().get("animation").is_none());
+	for input in [archive, legacy] {
+		let mut editor = open_project(input);
+		let original = editor.active_document();
+		assert_eq!(original.animation, Animation::default());
+		assert!(!original.storage().unwrap().registry().attributes.contains_key("animation"));
+		let layers = |doc: &DocumentMessageHandler| {
+			doc.metadata()
+				.all_layers()
+				.map(|layer| (layer, doc.network_interface.display_name(&layer.to_node(), &[]).to_string()))
+				.collect::<Vec<_>>()
+		};
+		let original_layers = layers(original);
+		assert!(!original_layers.is_empty());
+		let network = original.network_interface.document_network().clone();
+		let saved = save_project(&mut editor);
+		let reopened = open_project(saved);
+		let restored = reopened.active_document();
+		assert_eq!(restored.animation, Animation::default());
+		assert_eq!(layers(restored), original_layers);
+		assert_eq!(restored.network_interface.document_network(), &network, "all path, fill and stroke inputs must survive");
+	}
+}
+
+#[tokio::test]
+async fn animation_sword_project_round_trips_ids_references_and_timebase() {
+	let mut editor = open_project(include_bytes!("fixtures/sword.graphite").to_vec());
+	let expected = editor.active_document().animation.clone();
+	assert_eq!((expected.definitions.len(), expected.instances.len(), expected.clips.len()), (1, 2, 1));
+	assert_eq!(expected.definitions[&DefinitionId(101)].name, "Sword");
+	assert_eq!(expected.timebase, Timebase::new(24_000, 24_000, 1001).unwrap());
+	let archive = save_project(&mut editor);
+	let gdd = GddV1::open_from_archive(&archive, AnyContainer::Memory(MemoryBackend::new()), GddV1Layout).await.unwrap();
+	assert_eq!(gdd.animation().unwrap(), expected);
+	for input in [legacy_copy(&archive).await, archive] {
+		let reopened = open_project(input);
+		let animation = &reopened.active_document().animation;
+		assert_eq!(*animation, expected);
+		for id in [InstanceId(201), InstanceId(202)] {
+			let instance = &animation.instances[&id];
+			assert_eq!(instance.definition_id, DefinitionId(101));
+			assert_eq!(instance.clip_id, Some(ClipId(301)));
+			let clip = &animation.clips[&instance.clip_id.unwrap()];
+			assert_eq!(clip.definition_id, instance.definition_id);
+			assert_eq!(animation.timebase.frame_to_tick(24), Ok(clip.duration.get()));
+		}
 	}
 }
 

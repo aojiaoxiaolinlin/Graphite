@@ -20,6 +20,9 @@ pub enum EditorError {
 	DocumentDeserialization(String),
 
 	#[error("{0}")]
+	Animation(String),
+
+	#[error("{0}")]
 	Misc(String),
 }
 
