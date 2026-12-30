@@ -115,7 +115,7 @@ impl Builder<ReadyEditorBuilder, ReadyRuntimeBuilder, Spawner, u64> {
 		node_runtime.replace_application_io(application_io);
 		node_runtime.replace_task_executor(spawner, runtime_wake);
 
-		(Editor { dispatcher }, node_runtime)
+		(Editor { dispatcher, idempotency: Default::default() }, node_runtime)
 	}
 }
 

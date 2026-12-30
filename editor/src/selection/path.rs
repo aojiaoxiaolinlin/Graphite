@@ -9,7 +9,7 @@ use crate::messages::prelude::*;
 use crate::messages::tool::common_functionality::path_flows::relative_handles;
 use glam::{DAffine2, DVec2};
 use graphene_std::vector::misc::{HandleId, point_to_dvec2, segment_to_handles};
-use graphene_std::vector::{PointId, VectorGeometry, VectorModificationType};
+use graphene_std::vector::{PointId, SegmentId, VectorGeometry, VectorModificationType};
 use kurbo::{ParamCurve, PathSeg};
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,8 @@ pub struct SelectedSegment {
 pub struct LayerEdits {
 	pub document_id: String,
 	pub revision: String,
+	#[serde(default)]
+	pub request_id: Option<String>,
 	pub edits: Vec<LayerEdit>,
 }
 
@@ -68,6 +70,44 @@ pub struct LayerEdit {
 	pub anchors: Vec<PathAnchor>,
 	#[serde(default)]
 	pub segments: Vec<PathSegmentEdit>,
+	#[serde(default)]
+	pub insert_anchors: Vec<InsertPathAnchor>,
+	#[serde(default)]
+	pub remove_anchors: Vec<RemovePathAnchor>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
+pub enum InsertPathAnchor {
+	/// Split an existing segment at parameter `t` in `(0, 1)` (default `0.5`).
+	/// When `position` is omitted, the new anchor lies on the curve and preserves its shape.
+	SplitSegment {
+		#[serde(rename = "segmentId")]
+		segment_id: String,
+		t: Option<f64>,
+		position: Option<DVec2>,
+	},
+	/// Append a new anchor connected to an existing anchor with a new segment.
+	AppendAnchor {
+		#[serde(rename = "fromAnchorId")]
+		from_anchor_id: String,
+		position: DVec2,
+		#[serde(default)]
+		controls: Vec<DVec2>,
+	},
+}
+
+fn default_bridge() -> bool {
+	true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemovePathAnchor {
+	pub id: String,
+	/// When true (default), removing a degree-2 anchor bridges its two neighbors with a single segment.
+	#[serde(default = "default_bridge")]
+	pub bridge: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,7 +130,7 @@ pub(super) fn path_transform(layer: LayerNodeIdentifier, network: &NodeNetworkIn
 }
 
 impl LayerPath {
-	fn read(layer: LayerNodeIdentifier, network: &NodeNetworkInterface) -> Result<Self, SelectionError> {
+	pub(super) fn read(layer: LayerNodeIdentifier, network: &NodeNetworkInterface) -> Result<Self, SelectionError> {
 		let unsupported = || SelectionError::UnsupportedPath(layer_id(layer));
 		let to_document = path_transform(layer, network, Access::Read).ok_or_else(unsupported)?;
 		let vector = network.compute_modified_vector(layer).ok_or_else(unsupported)?;
@@ -186,7 +226,7 @@ impl LayerEdit {
 		Ok(offsets)
 	}
 
-	fn path_edits(&self, vector: &VectorGeometry, to_document: DAffine2) -> Result<Vec<VectorModificationType>, SelectionError> {
+	pub(super) fn path_edits(&self, vector: &VectorGeometry, to_document: DAffine2) -> Result<Vec<VectorModificationType>, SelectionError> {
 		let deltas = self.anchor_deltas(vector, to_document)?;
 		let mut changes: Vec<_> = deltas.iter().map(|(&point, &delta)| VectorModificationType::ApplyPointDelta { point, delta }).collect();
 		let mut requested = self.index_edits(&self.segments, |segment| &segment.id)?;
@@ -236,7 +276,225 @@ impl LayerEdit {
 				}
 			}
 		}
+		self.plan_topology_edits(vector, to_document, &mut changes)?;
 		Ok(changes)
+	}
+
+	fn plan_topology_edits(&self, vector: &VectorGeometry, to_document: DAffine2, changes: &mut Vec<VectorModificationType>) -> Result<(), SelectionError> {
+		if self.insert_anchors.is_empty() && self.remove_anchors.is_empty() {
+			return Ok(());
+		}
+		let inverse = to_document.inverse();
+		let anchor_map: HashMap<u64, (PointId, DVec2)> = vector.anchors().map(|(id, pos)| (id.inner(), (id, pos))).collect();
+		let segment_map: HashMap<u64, (SegmentId, PathSeg, PointId, PointId)> = vector.segment_iter().map(|(id, seg, s, e)| (id.inner(), (id, seg, s, e))).collect();
+		let beginnings = vector.path_beginnings();
+		let smooth_pairs = vector.smooth_pairs();
+
+		let mut touched_segments: HashSet<u64> = self.segments.iter().filter_map(|s| s.id.parse::<u64>().ok()).collect();
+		let mut touched_anchors: HashSet<u64> = self.anchors.iter().filter_map(|a| a.id.parse::<u64>().ok()).collect();
+		let mut removed_anchors: HashSet<u64> = HashSet::new();
+		for rem in &self.remove_anchors {
+			let key = rem.id.parse::<u64>().map_err(|_| self.invalid_path())?;
+			if key.to_string() != rem.id || !anchor_map.contains_key(&key) || !removed_anchors.insert(key) || touched_anchors.contains(&key) {
+				return Err(self.invalid_path());
+			}
+		}
+		// Any segment incident to a removed anchor cannot also be edited or split in the same call.
+		let mut removed_segments: HashSet<u64> = HashSet::new();
+		for (&seg_key, &(_, _, start, end)) in &segment_map {
+			if removed_anchors.contains(&start.inner()) || removed_anchors.contains(&end.inner()) {
+				if touched_segments.contains(&seg_key) {
+					return Err(self.invalid_path());
+				}
+				removed_segments.insert(seg_key);
+			}
+		}
+
+		for insert in &self.insert_anchors {
+			match insert {
+				InsertPathAnchor::SplitSegment { segment_id, t, position } => {
+					let t = t.unwrap_or(0.5);
+					if !t.is_finite() || t <= 0. || t >= 1. {
+						return Err(self.invalid_path());
+					}
+					let key = segment_id.parse::<u64>().map_err(|_| self.invalid_path())?;
+					if key.to_string() != *segment_id || touched_segments.contains(&key) || removed_segments.contains(&key) {
+						return Err(self.invalid_path());
+					}
+					let &(seg_id, path_seg, start_pt, end_pt) = segment_map.get(&key).ok_or_else(|| self.invalid_path())?;
+					touched_segments.insert(key);
+
+					let first = path_seg.subsegment(0.0..t);
+					let second = path_seg.subsegment(t..1.0);
+					let split_local = point_to_dvec2(first.end());
+					let midpoint_local = match position {
+						Some(doc_pos) => {
+							if !doc_pos.is_finite() {
+								return Err(self.invalid_path());
+							}
+							let local = inverse.transform_point2(*doc_pos);
+							if !local.is_finite() {
+								return Err(self.invalid_path());
+							}
+							local
+						}
+						None => split_local,
+					};
+					let midpoint = PointId::generate();
+					let seg1 = SegmentId::generate();
+					let seg2 = SegmentId::generate();
+					let mut h1 = relative_handles(&first);
+					let mut h2 = relative_handles(&second);
+					let delta = midpoint_local - split_local;
+					if delta != DVec2::ZERO {
+						// Adjust midpoint-side handles so explicit position doesn't distort relative offsets unexpectedly.
+						if let Some(h) = h1[1].as_mut() {
+							*h -= delta;
+						}
+						if let Some(h) = h2[0].as_mut() {
+							*h -= delta;
+						}
+					}
+					if h1.iter().flatten().chain(h2.iter().flatten()).any(|v| !v.is_finite()) {
+						return Err(self.invalid_path());
+					}
+					changes.push(VectorModificationType::InsertPoint {
+						id: midpoint,
+						position: midpoint_local,
+					});
+					changes.push(VectorModificationType::InsertSegment {
+						id: seg1,
+						points: [start_pt, midpoint],
+						handles: h1,
+					});
+					if beginnings.contains(&seg_id) {
+						changes.push(VectorModificationType::SetPathBreak { segment: seg1, breaks: true });
+					}
+					changes.push(VectorModificationType::InsertSegment {
+						id: seg2,
+						points: [midpoint, end_pt],
+						handles: h2,
+					});
+					if position.is_none() && !matches!(path_seg, PathSeg::Line(_)) {
+						changes.push(VectorModificationType::SetSmoothPair {
+							handles: [HandleId::end(seg1), HandleId::primary(seg2)],
+							smooth: true,
+						});
+					}
+					changes.push(VectorModificationType::RemoveSegment { id: seg_id });
+					for &pair in &smooth_pairs {
+						if pair.contains(&HandleId::primary(seg_id)) {
+							let other = if pair[0] == HandleId::primary(seg_id) { pair[1] } else { pair[0] };
+							changes.push(VectorModificationType::SetSmoothPair { handles: pair, smooth: false });
+							changes.push(VectorModificationType::SetSmoothPair {
+								handles: [other, HandleId::primary(seg1)],
+								smooth: true,
+							});
+						}
+						if pair.contains(&HandleId::end(seg_id)) {
+							let other = if pair[0] == HandleId::end(seg_id) { pair[1] } else { pair[0] };
+							changes.push(VectorModificationType::SetSmoothPair { handles: pair, smooth: false });
+							changes.push(VectorModificationType::SetSmoothPair {
+								handles: [other, HandleId::end(seg2)],
+								smooth: true,
+							});
+						}
+					}
+				}
+				InsertPathAnchor::AppendAnchor { from_anchor_id, position, controls } => {
+					if !position.is_finite() || controls.len() > 2 || controls.iter().any(|c| !c.is_finite()) {
+						return Err(self.invalid_path());
+					}
+					let key = from_anchor_id.parse::<u64>().map_err(|_| self.invalid_path())?;
+					if key.to_string() != *from_anchor_id || removed_anchors.contains(&key) {
+						return Err(self.invalid_path());
+					}
+					let &(from_id, from_local) = anchor_map.get(&key).ok_or_else(|| self.invalid_path())?;
+					touched_anchors.insert(key);
+					let new_local = inverse.transform_point2(*position);
+					if !new_local.is_finite() {
+						return Err(self.invalid_path());
+					}
+					let handles = match controls.as_slice() {
+						[] => [None, None],
+						[c0] => {
+							let offset = inverse.transform_point2(*c0) - from_local;
+							if !offset.is_finite() {
+								return Err(self.invalid_path());
+							}
+							[Some(offset), None]
+						}
+						[c0, c1] => {
+							let h0 = inverse.transform_point2(*c0) - from_local;
+							let h1 = inverse.transform_point2(*c1) - new_local;
+							if !h0.is_finite() || !h1.is_finite() {
+								return Err(self.invalid_path());
+							}
+							[Some(h0), Some(h1)]
+						}
+						_ => return Err(self.invalid_path()),
+					};
+					let new_pt = PointId::generate();
+					let new_seg = SegmentId::generate();
+					changes.push(VectorModificationType::InsertPoint { id: new_pt, position: new_local });
+					changes.push(VectorModificationType::InsertSegment {
+						id: new_seg,
+						points: [from_id, new_pt],
+						handles,
+					});
+				}
+			}
+		}
+
+		let mut emitted_removed_segments: HashSet<SegmentId> = HashSet::new();
+		for rem in &self.remove_anchors {
+			let key = rem.id.parse::<u64>().map_err(|_| self.invalid_path())?;
+			let (anchor_id, _) = anchor_map[&key];
+			let connected: Vec<(SegmentId, PathSeg, PointId, PointId)> = vector
+				.segment_iter()
+				.filter(|&(_, _, s, e)| s == anchor_id || e == anchor_id)
+				.collect();
+			changes.push(VectorModificationType::RemovePoint { id: anchor_id });
+			for &(seg_id, _, _, _) in &connected {
+				if emitted_removed_segments.insert(seg_id) {
+					changes.push(VectorModificationType::RemoveSegment { id: seg_id });
+					for &pair in &smooth_pairs {
+						if pair.iter().any(|h| h.segment == seg_id) {
+							changes.push(VectorModificationType::SetSmoothPair { handles: pair, smooth: false });
+						}
+					}
+				}
+			}
+			if rem.bridge && connected.len() == 2 {
+				let (inc, out) = if connected[0].3 == anchor_id && connected[1].2 == anchor_id {
+					(connected[0], connected[1])
+				} else if connected[1].3 == anchor_id && connected[0].2 == anchor_id {
+					(connected[1], connected[0])
+				} else {
+					continue;
+				};
+				let start_pt = inc.2;
+				let end_pt = out.3;
+				if start_pt != end_pt && !removed_anchors.contains(&start_pt.inner()) && !removed_anchors.contains(&end_pt.inner()) {
+					let h_in = relative_handles(&inc.1);
+					let h_out = relative_handles(&out.1);
+					let bridge_seg = SegmentId::generate();
+					changes.push(VectorModificationType::InsertSegment {
+						id: bridge_seg,
+						points: [start_pt, end_pt],
+						handles: [h_in[0], h_out[1]],
+					});
+					if beginnings.contains(&inc.0) {
+						changes.push(VectorModificationType::SetPathBreak {
+							segment: bridge_seg,
+							breaks: true,
+						});
+					}
+				}
+			}
+		}
+
+		Ok(())
 	}
 }
 
@@ -256,14 +514,20 @@ impl Editor {
 
 	/// Apply distinct path and paint edits to selected layers in a single transaction.
 	pub fn edit_selected_layers(&mut self, request: &LayerEdits) -> Result<Vec<FrontendMessage>, SelectionError> {
+		let request_id = super::idempotency::IdempotencyCache::validate_request_id(request.request_id.as_deref())?;
+		if let Some(req_id) = request_id
+			&& self.check_idempotent(&request.document_id, req_id)?.is_some()
+		{
+			return Ok(Vec::new());
+		}
 		let (id, document) = self.editable_document(&request.document_id, &request.revision)?;
 		let network = &document.network_interface;
 		let targets = selected_targets(network, request.edits.iter().map(|edit| &edit.layer_id), Access::Edit)?;
 		let mut messages = Vec::new();
-		for (layer, edit) in targets.into_iter().zip(&request.edits) {
+		for (layer, edit) in targets.iter().copied().zip(&request.edits) {
 			let color = edit.fill.as_deref().map(parse_color).transpose()?;
 			plan_style(layer, color, edit.stroke.as_ref(), network, &mut messages)?;
-			if edit.anchors.is_empty() && edit.segments.is_empty() {
+			if edit.anchors.is_empty() && edit.segments.is_empty() && edit.insert_anchors.is_empty() && edit.remove_anchors.is_empty() {
 				if color.is_none() && edit.stroke.is_none() {
 					return Err(SelectionError::EmptyLayerEdit(edit.layer_id.clone()));
 				}
@@ -280,6 +544,17 @@ impl Editor {
 				messages.push(GraphOperationMessage::VectorEdits { layer, modification_types }.into());
 			}
 		}
-		Ok(self.apply_selection_edits(messages))
+		let frontend = self.apply_selection_edits(messages);
+		if let Some(req_id) = request_id {
+			self.idempotency.insert(
+				id,
+				req_id.to_owned(),
+				super::idempotency::IdempotentRecord {
+					affected_layer_ids: targets.into_iter().map(layer_id).collect(),
+					..Default::default()
+				},
+			);
+		}
+		Ok(frontend)
 	}
 }

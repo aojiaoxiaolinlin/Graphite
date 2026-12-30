@@ -22,14 +22,27 @@ mod tests;
 pub struct CreateShapes {
 	pub document_id: String,
 	pub revision: String,
+	#[serde(default)]
+	pub request_id: Option<String>,
 	/// Defaults to the only artboard, or the root of an infinite canvas.
 	pub artboard_id: Option<String>,
+	/// Optional explicit container (group or artboard) ID. Mutually exclusive with artboardId.
+	pub parent_id: Option<String>,
+	/// When false, keep the artist's current selection untouched. Defaults to true for legacy createShapes.
+	#[serde(default = "default_select_created")]
+	pub select_created: bool,
 	pub shapes: Vec<Shape>,
 }
 
+fn default_select_created() -> bool {
+	true
+}
+
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Shape {
+	#[serde(default)]
+	pub client_id: Option<String>,
 	pub name: String,
 	pub geometry: ShapeGeometry,
 	pub fill: Option<String>,
@@ -96,7 +109,7 @@ impl ShapeGeometry {
 }
 
 impl Shape {
-	fn plan(&self, parent: LayerNodeIdentifier, document_to_viewport: DAffine2, messages: &mut VecDeque<Message>) -> Result<NodeId, SelectionError> {
+	pub(super) fn plan(&self, parent: LayerNodeIdentifier, document_to_viewport: DAffine2, messages: &mut VecDeque<Message>) -> Result<NodeId, SelectionError> {
 		if self.name.trim().is_empty() {
 			return Err(SelectionError::InvalidShapes);
 		}
@@ -147,6 +160,19 @@ impl Shape {
 
 impl CreateShapes {
 	fn parent(&self, network: &NodeNetworkInterface) -> Result<LayerNodeIdentifier, SelectionError> {
+		if self.parent_id.is_some() && self.artboard_id.is_some() {
+			return Err(SelectionError::InvalidParent);
+		}
+		if let Some(parent_id) = &self.parent_id {
+			let parent = super::resolve_layer(network, parent_id)?;
+			if !super::document::is_container(parent, network) {
+				return Err(SelectionError::InvalidParent);
+			}
+			if network.selected_nodes().layer_locked(parent, network) {
+				return Err(SelectionError::Locked(parent_id.clone()));
+			}
+			return Ok(parent);
+		}
 		// Selection changes don't change the document revision. Never guess a destination from a moving selection.
 		let mut artboards = LayerNodeIdentifier::ROOT_PARENT
 			.children(network.document_metadata())
@@ -171,8 +197,14 @@ impl CreateShapes {
 }
 
 impl Editor {
-	/// Create and select a batch of native shapes. The editor only receives messages after the entire batch validates.
+	/// Create and optionally select a batch of native shapes. The editor only receives messages after the entire batch validates.
 	pub fn create_shapes(&mut self, request: &CreateShapes) -> Result<Vec<FrontendMessage>, SelectionError> {
+		let request_id = super::idempotency::IdempotencyCache::validate_request_id(request.request_id.as_deref())?;
+		if let Some(req_id) = request_id
+			&& self.check_idempotent(&request.document_id, req_id)?.is_some()
+		{
+			return Ok(Vec::new());
+		}
 		let (id, document) = self.editable_document(&request.document_id, &request.revision)?;
 		if request.shapes.is_empty() {
 			return Err(SelectionError::InvalidShapes);
@@ -186,14 +218,36 @@ impl Editor {
 		messages.add(DocumentMessage::NameInteraction { action: "Created Shapes".into() });
 		// new_custom inserts each layer at the top of the stack.
 		let mut nodes = Vec::with_capacity(request.shapes.len());
+		let mut refs = HashMap::new();
 		for shape in request.shapes.iter().rev() {
-			nodes.push(shape.plan(parent, document.metadata().document_to_viewport, &mut messages)?);
+			let node_id = shape.plan(parent, document.metadata().document_to_viewport, &mut messages)?;
+			if let Some(client_id) = &shape.client_id {
+				if client_id.trim().is_empty() || refs.insert(client_id.clone(), node_id.0.to_string()).is_some() {
+					return Err(SelectionError::InvalidReference(client_id.clone()));
+				}
+			}
+			nodes.push(node_id);
 		}
 		nodes.reverse();
-		messages.add(NodeGraphMessage::SelectedNodesSet { nodes });
+		let created_layer_ids: Vec<String> = nodes.iter().map(|n| n.0.to_string()).collect();
+		if request.select_created {
+			messages.add(NodeGraphMessage::SelectedNodesSet { nodes });
+		}
 		messages.add(DocumentMessage::EndTransaction);
-		Ok(self.handle_message(Message::Batched {
+		let frontend = self.handle_message(Message::Batched {
 			messages: Vec::from(messages).into_boxed_slice(),
-		}))
+		});
+		if let Some(req_id) = request_id {
+			self.idempotency.insert(
+				id,
+				req_id.to_owned(),
+				super::idempotency::IdempotentRecord {
+					affected_layer_ids: created_layer_ids.clone(),
+					created_layer_ids,
+					refs,
+				},
+			);
+		}
+		Ok(frontend)
 	}
 }

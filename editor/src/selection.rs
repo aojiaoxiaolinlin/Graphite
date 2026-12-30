@@ -16,12 +16,20 @@ use graphene_std::{Color, NodeParameter};
 use serde::{Deserialize, Serialize};
 
 mod create;
+mod document;
 mod group;
+mod idempotency;
+mod ops;
+#[cfg(test)]
+mod ops_tests;
 mod path;
 mod transform;
 pub use create::{CreateShapes, PathSegment, Shape, ShapeGeometry};
+pub use document::{DocumentLayer, DocumentSnapshot, ExportPngOptions, LayerKind, ReadLayers, ReadPaths, WriteOutcome};
 pub use group::GroupSelection;
-pub use path::{LayerEdit, LayerEdits, LayerPath, PathAnchor, PathSegmentEdit, ReadSelectionPaths, SelectedSegment};
+pub(crate) use idempotency::IdempotencyCache;
+pub use ops::{BatchDocumentOps, DeleteLayers, DocumentLayerEdit, DocumentOp, DuplicateLayerItem, DuplicateLayers, EditLayers, GroupLayers, MoveLayers};
+pub use path::{InsertPathAnchor, LayerEdit, LayerEdits, LayerPath, PathAnchor, PathSegmentEdit, ReadSelectionPaths, RemovePathAnchor, SelectedSegment};
 pub use transform::SelectionTransform;
 
 #[derive(Debug, Serialize)]
@@ -77,6 +85,8 @@ pub enum LayerFill {
 pub struct SetSelectionFill {
 	pub document_id: String,
 	pub revision: String,
+	#[serde(default)]
+	pub request_id: Option<String>,
 	pub layer_ids: Vec<String>,
 	/// CSS sRGB in #rrggbb or #rrggbbaa form.
 	pub color: String,
@@ -88,6 +98,8 @@ pub struct SetSelectionFill {
 pub struct SelectionEdit {
 	pub document_id: String,
 	pub revision: String,
+	#[serde(default)]
+	pub request_id: Option<String>,
 	pub layer_ids: Vec<String>,
 	pub fill: Option<String>,
 	pub stroke: Option<StrokeEdit>,
@@ -121,6 +133,8 @@ pub enum SelectionError {
 	InvalidColor,
 	#[error("Layer {0} is not selected")]
 	NotSelected(String),
+	#[error("Layer {0} does not exist in this document")]
+	NotFound(String),
 	#[error("Layer {0} or its parent is locked")]
 	Locked(String),
 	#[error("Layer {0} has no editable fill input")]
@@ -149,6 +163,16 @@ pub enum SelectionError {
 	EmptyLayerEdit(String),
 	#[error("Layer {0} requires unique, existing anchor and segment IDs, finite coordinates and at most two controls per segment")]
 	InvalidPathEdit(String),
+	#[error("Target parent must be an existing group, artboard, or document root")]
+	InvalidParent,
+	#[error("Invalid move destination or hierarchy cycle")]
+	InvalidMove,
+	#[error("Request ID must be nonempty")]
+	InvalidRequestId,
+	#[error("Invalid or unknown in-batch reference: {0}")]
+	InvalidReference(String),
+	#[error("Invalid export bounds, scale factor, or padding")]
+	InvalidExportBounds,
 }
 
 fn layer_id(layer: LayerNodeIdentifier) -> String {
@@ -277,6 +301,40 @@ enum Access {
 	Edit,
 }
 
+fn resolve_layer(network: &NodeNetworkInterface, id: &str) -> Result<LayerNodeIdentifier, SelectionError> {
+	let node_val = id.parse::<u64>().map_err(|_| SelectionError::NotFound(id.to_owned()))?;
+	if node_val.to_string() != id {
+		return Err(SelectionError::NotFound(id.to_owned()));
+	}
+	let candidate = LayerNodeIdentifier::new_unchecked(NodeId(node_val));
+	network
+		.document_metadata()
+		.all_layers()
+		.find(|&layer| layer == candidate)
+		.ok_or_else(|| SelectionError::NotFound(id.to_owned()))
+}
+
+fn document_targets<'a>(network: &NodeNetworkInterface, ids: impl Iterator<Item = &'a String>, access: Access) -> Result<Vec<LayerNodeIdentifier>, SelectionError> {
+	let available: HashMap<_, _> = network.document_metadata().all_layers().map(|layer| (layer_id(layer), layer)).collect();
+	let selected = network.selected_nodes();
+	let mut seen = HashSet::new();
+	let mut layers = Vec::new();
+	for id in ids {
+		let &layer = available.get(id).ok_or_else(|| SelectionError::NotFound(id.clone()))?;
+		if !seen.insert(layer) {
+			return Err(SelectionError::InvalidTargets);
+		}
+		if access == Access::Edit && selected.layer_locked(layer, network) {
+			return Err(SelectionError::Locked(id.clone()));
+		}
+		layers.push(layer);
+	}
+	if layers.is_empty() {
+		return Err(SelectionError::InvalidTargets);
+	}
+	Ok(layers)
+}
+
 fn selected_targets<'a>(network: &NodeNetworkInterface, ids: impl Iterator<Item = &'a String>, access: Access) -> Result<Vec<LayerNodeIdentifier>, SelectionError> {
 	let selected = network.selected_nodes();
 	let available: HashMap<_, _> = selected.selected_layers(network.document_metadata()).map(|layer| (layer_id(layer), layer)).collect();
@@ -335,6 +393,17 @@ impl Editor {
 		Ok((id, document))
 	}
 
+	fn check_idempotent(&self, document_id: &str, request_id: &str) -> Result<Option<idempotency::IdempotentRecord>, SelectionError> {
+		let (id, document) = self.selection_document()?;
+		if document.network_interface.transaction_status() != TransactionStatus::Finished || document.previewed_history_step().is_some() {
+			return Err(SelectionError::Busy);
+		}
+		if document_id != id.0.to_string() {
+			return Err(SelectionError::StaleDocument);
+		}
+		Ok(self.idempotency.get(id, request_id).cloned())
+	}
+
 	/// Selected artwork in layer-panel order, including layers with inherited locks.
 	pub fn selection_snapshot(&self) -> Result<SelectionSnapshot, SelectionError> {
 		let (id, document) = self.selection_document()?;
@@ -380,6 +449,7 @@ impl Editor {
 		self.edit_selection(&SelectionEdit {
 			document_id: request.document_id.clone(),
 			revision: request.revision.clone(),
+			request_id: request.request_id.clone(),
 			layer_ids: request.layer_ids.clone(),
 			fill: Some(request.color.clone()),
 			stroke: None,
@@ -389,6 +459,12 @@ impl Editor {
 
 	/// Preflight all targets and properties before enqueuing a single undoable edit.
 	pub fn edit_selection(&mut self, request: &SelectionEdit) -> Result<Vec<FrontendMessage>, SelectionError> {
+		let request_id = idempotency::IdempotencyCache::validate_request_id(request.request_id.as_deref())?;
+		if let Some(req_id) = request_id
+			&& self.check_idempotent(&request.document_id, req_id)?.is_some()
+		{
+			return Ok(Vec::new());
+		}
 		let (id, document) = self.editable_document(&request.document_id, &request.revision)?;
 		let network = &document.network_interface;
 		if request.fill.is_none() && request.stroke.is_none() && request.transform.is_none() {
@@ -396,6 +472,7 @@ impl Editor {
 		}
 		let color = request.fill.as_deref().map(parse_color).transpose()?;
 		let targets = selected_targets(network, request.layer_ids.iter(), Access::Edit)?;
+		let affected_layer_ids: Vec<String> = targets.iter().copied().map(layer_id).collect();
 		let mut messages = Vec::new();
 		for &layer in &targets {
 			plan_style(layer, color, request.stroke.as_ref(), network, &mut messages)?;
@@ -406,7 +483,18 @@ impl Editor {
 			}
 			transform.plan(&targets.into_iter().collect(), network, &mut messages)?;
 		}
-		Ok(self.apply_selection_edits(messages))
+		let frontend = self.apply_selection_edits(messages);
+		if let Some(req_id) = request_id {
+			self.idempotency.insert(
+				id,
+				req_id.to_owned(),
+				idempotency::IdempotentRecord {
+					affected_layer_ids,
+					..Default::default()
+				},
+			);
+		}
+		Ok(frontend)
 	}
 
 	fn apply_selection_edits(&mut self, mut messages: Vec<Message>) -> Vec<FrontendMessage> {
@@ -446,6 +534,7 @@ mod tests {
 		SetSelectionFill {
 			document_id: snapshot.document_id.clone(),
 			revision: snapshot.revision.clone(),
+			request_id: None,
 			layer_ids: snapshot.layers.iter().map(|layer| layer.id.clone()).collect(),
 			color: "#d4a63980".into(),
 		}

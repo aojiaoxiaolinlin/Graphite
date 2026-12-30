@@ -7,15 +7,19 @@ use graph_craft::application_io::{ApplicationIo, PlatformApplicationIo};
 use graphite_editor::application::{Editor, Environment, Host, Platform};
 use graphite_editor::builder::{Builder, EditorBuilder, RuntimeBuilder};
 use graphite_editor::document_store::MemoryStore;
-use graphite_editor::messages::frontend::utility_types::{ExportBounds, FileType, RenderStatus};
+use graphite_editor::messages::frontend::utility_types::RenderStatus;
 use graphite_editor::messages::input_mapper::utility_types::keyboard::ModifierKeys;
 use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPointerState, MouseKeys};
 use graphite_editor::messages::prelude::*;
 use graphite_editor::node_graph_executor::NodeRuntime;
-use graphite_editor::selection::{CreateShapes, GroupSelection, LayerEdits, ReadSelectionPaths, SelectionEdit, SelectionError, SetSelectionFill};
+use graphite_editor::selection::{
+	BatchDocumentOps, CreateShapes, DeleteLayers, DuplicateLayers, EditLayers, ExportPngOptions, GroupLayers, GroupSelection, LayerEdits, MoveLayers, ReadLayers, ReadPaths, ReadSelectionPaths,
+	SelectionEdit, SelectionError, SetSelectionFill, WriteOutcome,
+};
 use graphite_editor::task::{Spawn, Task};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::error::Error;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -28,20 +32,45 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Command {
-	NewDocument { name: String },
-	OpenDocument { path: PathBuf },
-	SaveDocument { path: PathBuf },
-	ExportPng { path: PathBuf },
+	NewDocument {
+		name: String,
+	},
+	OpenDocument {
+		path: PathBuf,
+	},
+	SaveDocument {
+		path: PathBuf,
+	},
+	ExportPng {
+		path: PathBuf,
+		#[serde(flatten)]
+		options: ExportPngOptions,
+	},
 	SelectAll {},
-	SelectLayers { layer_ids: Vec<String> },
-	Drag { tool: DragTool, from: DVec2, to: DVec2 },
+	SelectLayers {
+		layer_ids: Vec<String>,
+	},
+	Drag {
+		tool: DragTool,
+		from: DVec2,
+		to: DVec2,
+	},
 	ReadSelection {},
 	ReadSelectionPaths(ReadSelectionPaths),
+	ReadDocument {},
+	ReadLayers(ReadLayers),
+	ReadPaths(ReadPaths),
 	CreateShapes(CreateShapes),
 	GroupSelection(GroupSelection),
 	SetSelectionFill(SetSelectionFill),
 	EditSelection(SelectionEdit),
 	EditSelectedLayers(LayerEdits),
+	EditLayers(EditLayers),
+	GroupLayers(GroupLayers),
+	DeleteLayers(DeleteLayers),
+	DuplicateLayers(DuplicateLayers),
+	MoveLayers(MoveLayers),
+	ApplyDocumentBatch(BatchDocumentOps),
 	Undo {},
 	Redo {},
 }
@@ -119,6 +148,7 @@ struct Driver {
 // Rendering, mounting document storage, and writing an export can complete on different wakeups.
 enum Pending {
 	Geometry,
+	Outcome(WriteOutcome),
 	Open(Option<DocumentId>),
 	Save(PathBuf),
 	Export(PathBuf),
@@ -185,21 +215,16 @@ impl Driver {
 				pending = Pending::Save(path);
 				self.editor.handle_message(DocumentMessage::SaveDocumentAs)
 			}
-			Command::ExportPng { path } => {
+			Command::ExportPng { path, options } => {
 				pending = Pending::Export(path);
-				self.editor.handle_message(PortfolioMessage::SubmitDocumentExport {
-					name: "Preview".into(),
-					file_type: FileType::Png,
-					scale_factor: 1.,
-					bounds: ExportBounds::AllArtwork,
-					text_as_outlines: false,
-					animation_time: 0.,
-					artboard_name: None,
-					artboard_count: 0,
-				})
+				self.editor.submit_png_export(&options)?;
+				Vec::new()
 			}
 			Command::ReadSelection {} => return Ok(serde_json::to_value(self.editor.selection_snapshot()?)?),
 			Command::ReadSelectionPaths(request) => return Ok(serde_json::to_value(self.editor.read_selection_paths(&request)?)?),
+			Command::ReadDocument {} => return Ok(serde_json::to_value(self.editor.document_snapshot()?)?),
+			Command::ReadLayers(request) => return Ok(serde_json::to_value(self.editor.read_layers(&request)?)?),
+			Command::ReadPaths(request) => return Ok(serde_json::to_value(self.editor.read_paths(&request)?)?),
 			Command::SelectAll {} => self.editor.handle_message(DocumentMessage::SelectAllLayers),
 			Command::SelectLayers { layer_ids } => {
 				let (_, document) = self.editor.active_document().ok_or(SelectionError::NoDocument)?;
@@ -219,6 +244,42 @@ impl Driver {
 			Command::SetSelectionFill(request) => self.editor.set_selection_fill(&request)?,
 			Command::EditSelection(request) => self.editor.edit_selection(&request)?,
 			Command::EditSelectedLayers(request) => self.editor.edit_selected_layers(&request)?,
+			Command::EditLayers(request) => {
+				let (messages, outcome) = self.editor.edit_layers(&request)?;
+				pending = Pending::Outcome(outcome);
+				messages
+			}
+			Command::GroupLayers(request) => {
+				let (messages, outcome) = self.editor.group_layers(&request)?;
+				pending = Pending::Outcome(outcome);
+				messages
+			}
+			Command::DeleteLayers(request) => {
+				let (messages, outcome) = self.editor.delete_layers(&request)?;
+				pending = Pending::Outcome(outcome);
+				messages
+			}
+			Command::DuplicateLayers(request) => {
+				let (messages, outcome) = self.editor.duplicate_layers(&request)?;
+				pending = Pending::Outcome(outcome);
+				messages
+			}
+			Command::MoveLayers(request) => {
+				let (messages, outcome) = self.editor.move_layers(&request)?;
+				pending = Pending::Outcome(outcome);
+				messages
+			}
+			Command::ApplyDocumentBatch(request) => match self.editor.apply_document_batch(&request) {
+				Ok((messages, outcome)) => {
+					pending = Pending::Outcome(outcome);
+					messages
+				}
+				Err(err) => {
+					// If an in-batch rollback queued a graph render, let it settle before returning the error.
+					let _ = self.finish(Vec::new(), Pending::Geometry).await;
+					return Err(err.into());
+				}
+			},
 			Command::Undo {} => {
 				if !self.editor.active_document().is_some_and(|(_, doc)| doc.can_undo()) {
 					return Err("Nothing to undo".into());
@@ -272,6 +333,12 @@ impl Driver {
 				self.runtime.run().await;
 			} else if matches!(pending, Pending::Geometry) {
 				return Ok(serde_json::to_value(snapshot?)?);
+			} else if let Pending::Outcome(mut outcome) = pending {
+				let current = snapshot?;
+				outcome.document_id = current.document_id;
+				outcome.revision = current.revision;
+				outcome.geometry_pending = current.geometry_pending;
+				return Ok(serde_json::to_value(outcome)?);
 			}
 			self.wake.notified().await;
 			messages = self.editor.handle_message(Message::Wake);

@@ -184,6 +184,9 @@ pub struct ExportConfig {
 	pub file_type: FileType,
 	pub scale_factor: f64,
 	pub bounds: ExportBounds,
+	/// Optional explicit document-space export bounds `[min, max]`, overriding `bounds` when set.
+	#[serde(default)]
+	pub custom_bounds: Option<[DVec2; 2]>,
 	/// Exports text as the outlines of its glyphs, rather than as text that stays editable with its fonts embedded.
 	pub text_as_outlines: bool,
 	/// The moment of the animation to export, in seconds from its start.
