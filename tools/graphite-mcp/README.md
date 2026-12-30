@@ -78,6 +78,7 @@ Or in project-level `.mcp.json`:
 | `read_document` | _(none)_ | Return `documentId`, `revision`, `geometryPending`, `selectedLayerIds`, and full layer tree (`kind`, `depth`, `panelIndex`, `parentId`, `childIds`, `documentBounds`, `viewportBounds`, `fill`, `stroke`, `canSetFill`/`canSetStroke`/`canTransform`/`canEditPath`). |
 | `read_layers` | `documentId?`, `revision?`, `layerIds?` | Read all layers or a subset by ID with optional version assertion. |
 | `read_paths` | `documentId`, `revision`, `layerIds` | Read native path anchors (`id`, `position`) and segments (`id`, `startId`, `endId`, `beginsPath`, `controls`) in document coordinates. |
+| `read_layer_parameters` | `documentId`, `revision`, `layerIds` | Read structured procedural and parametric node parameters (`index`, `name`, `valueType`, `value`, `editable`, `reason`) along each target layer's horizontal chain. |
 
 ### Document Mutations, Batching & Idempotency
 All write tools enforce optimistic concurrency via `documentId` + `revision` (rejecting stale revisions safely without modifying state) and support optional `requestId` for idempotent retries within the session.
@@ -85,12 +86,15 @@ All write tools enforce optimistic concurrency via `documentId` + `revision` (re
 | Tool | Key Arguments | Description |
 | --- | --- | --- |
 | `create_shapes` | `documentId`, `revision`, `shapes`, `parentId?`, `artboardId?`, `selectCreated?`, `requestId?` | Batch-create named rectangles, circles, ellipses, and cubic/quadratic/line paths in one undo step. |
-| `edit_layers` | `documentId`, `revision`, `edits`, `requestId?` | Cross-selection per-layer fill, stroke, document-space transform, path anchors/segments, `insertAnchors` (`splitSegment` / `appendAnchor`), and `removeAnchors` (`bridge`) in one undo step. |
+| `edit_layers` | `documentId`, `revision`, `edits`, `requestId?` | Cross-selection per-layer fill (solid/linear/radial gradient), stroke, `opacity`, `blendMode`, document-space transform, path anchors/segments, `insertAnchors` (`splitSegment` / `appendAnchor`), and `removeAnchors` (`bridge`) in one undo step. |
+| `edit_layer_parameters` | `documentId`, `revision`, `edits`, `requestId?` | Edit structured procedural or parametric node parameters (`layerId`, `node`, `parameters`) in one undo step. |
+| `add_procedural_modifier` | `documentId`, `revision`, `layerId`, `modifier`, `requestId?` | Attach a native procedural modifier (`repeatArray` or `repeatRadial`) to a layer in one undo step. |
 | `group_layers` | `documentId`, `revision`, `layerIds`, `name`, `clientId?`, `requestId?` | Group sibling layers into a named group in one undo step without changing selection. |
+| `boolean_layers` | `documentId`, `revision`, `layerIds`, `operation`, `name`, `clientId?`, `requestId?` | Combine two or more sibling vector layers via a native `Boolean Operation` (`union`, `subtract`, `subtractFront`, `subtractBack`, `intersect`, `difference`) into a named layer. |
 | `delete_layers` | `documentId`, `revision`, `layerIds`, `requestId?` | Delete layers or groups by ID in one undo step. |
 | `duplicate_layers` | `documentId`, `revision`, `items` (`layerId`, `name?`, `offset?`, `clientId?`), `requestId?` | Duplicate layers with optional rename and document-space offset. |
 | `move_layers` | `documentId`, `revision`, `layerIds`, `parentId`, `insertIndex?`, `preserveVisualTransform?`, `requestId?` | Reorder Z-order or reparent across groups/artboards/root with visual transform compensation. |
-| `apply_document_batch` | `documentId`, `revision`, `operations`, `requestId?` | Execute multiple ops (`createShapes`, `editLayers`, `groupLayers`, `deleteLayers`, `duplicateLayers`, `moveLayers`) in a single atomic transaction & single undo step, with `clientId` / `$ref` in-batch references and automatic rollback on failure. |
+| `apply_document_batch` | `documentId`, `revision`, `operations`, `requestId?` | Execute multiple ops (`createShapes`, `editLayers`, `editLayerParameters`, `addProceduralModifier`, `groupLayers`, `booleanLayers`, `deleteLayers`, `duplicateLayers`, `moveLayers`) in a single atomic transaction & single undo step, with `clientId` / `$ref` in-batch references and automatic rollback on failure. |
 
 ### History, Visual Preview & Interaction Helpers
 | Tool | Key Arguments | Description |
@@ -112,6 +116,16 @@ cargo test --locked -j 4 -p graphite-mcp
 
 CARGO_TARGET_DIR=/home/linlin/.cache/graphite-target \
 python3 tools/graphite-mcp/tests/e2e_mcp.py --output /tmp/graphite-mcp-preview
+```
+
+### Animation-Friendly Layered Sample Generator (Track A4 / Track B4 Contract)
+
+To generate and verify the standard layered character-arm + procedural-sword + glow `.graphite` sample (see [examples/ANIMATION_LAYER_CONVENTIONS.md](examples/ANIMATION_LAYER_CONVENTIONS.md)):
+
+```sh
+CARGO_TARGET_DIR=/home/linlin/.cache/graphite-target \
+python3 tools/graphite-mcp/examples/generate_animation_sample.py \
+  --output /tmp/graphite-animation-sample
 ```
 
 ## Next-Step Architecture Proposal: Live `desktop` (egui) Same-Canvas IPC
