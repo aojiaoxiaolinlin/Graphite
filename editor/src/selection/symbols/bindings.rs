@@ -2,13 +2,18 @@
 
 use super::*;
 use crate::selection::opacity_details;
+use document_format::animation::TimelineError;
 use graphene_std::transform::Transform;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 type Sources = HashMap<LayerNodeIdentifier, DefinitionId>;
 
 fn layer(id: u64) -> LayerNodeIdentifier {
 	LayerNodeIdentifier::new_unchecked(NodeId(id))
+}
+
+fn attachment_layers(definition: &Definition) -> impl Iterator<Item = LayerNodeIdentifier> + '_ {
+	definition.rig.slots.iter().flat_map(|slot| slot.attachments.values().flatten()).copied().map(layer)
 }
 
 pub(super) fn sources(animation: &Animation) -> Sources {
@@ -20,6 +25,18 @@ pub(super) fn owner(sources: &Sources, network: &NodeNetworkInterface, child: La
 }
 
 impl DocumentMessageHandler {
+	pub(in crate::selection) fn validate_attachment_layers(&self, animation: &Animation) -> Result<(), TimelineError> {
+		let sources = sources(animation);
+		for (&id, definition) in &animation.definitions {
+			for drawing in attachment_layers(definition) {
+				if !drawing.exists(self.metadata()) || sources.contains_key(&drawing) || owner(&sources, &self.network_interface, drawing) != Some(id) {
+					return Err(TimelineError::reference("attachment layer", drawing.to_node().0));
+				}
+			}
+		}
+		Ok(())
+	}
+
 	/// Preflight moves of instances and whole subtrees, including earlier moves in a batch.
 	pub(in crate::selection) fn validate_symbol_move(&self, targets: &[LayerNodeIdentifier], parent: LayerNodeIdentifier) -> Result<(), SelectionError> {
 		if self.animation.definitions.is_empty() {
@@ -32,6 +49,11 @@ impl DocumentMessageHandler {
 			return Err(SelectionError::InvalidSymbol("Nest a symbol by placing an instance of its definition".into()));
 		}
 		let mut next = self.animation.clone();
+		for (&id, definition) in &next.definitions {
+			if destination != Some(id) && !definition.layer_id.map(layer).is_some_and(moved) && attachment_layers(definition).any(moved) {
+				return Err(SelectionError::InvalidSymbol("Cannot move an attachment outside its definition".into()));
+			}
+		}
 		for instance in next.instances.values_mut() {
 			let Some(child) = instance.layer_id.map(layer) else { continue };
 			// Reaching a definition first means its entire source moves with the instance.
@@ -52,7 +74,15 @@ impl DocumentMessageHandler {
 
 	pub(in crate::selection) fn validate_symbol_deletion(&self, targets: &[LayerNodeIdentifier]) -> Result<(), SelectionError> {
 		let removed = |child: LayerNodeIdentifier| child.ancestors(self.metadata()).any(|ancestor| targets.contains(&ancestor));
+		for child in self.animation.clips.values().flat_map(|clip| &clip.timeline.children) {
+			if self.animation.instances[&child.instance].layer_id.map(layer).is_some_and(removed) {
+				return Err(SelectionError::InvalidSymbol(format!("Instance {} is still referenced by a clip", child.instance.0)));
+			}
+		}
 		for (source, id) in sources(&self.animation) {
+			if !removed(source) && attachment_layers(&self.animation.definitions[&id]).any(removed) {
+				return Err(SelectionError::InvalidSymbol("Attachment is still referenced by a slot".into()));
+			}
 			if removed(source)
 				&& (self.animation.instances.values().any(|i| i.definition_id == id && !i.layer_id.map(layer).is_some_and(removed))
 					|| self.animation.clips.values().any(|clip| clip.definition_id == id))
@@ -70,8 +100,23 @@ impl DocumentMessageHandler {
 		}
 		let network = &self.network_interface;
 		let exists = |id| network.document_network().nodes.contains_key(&NodeId(id));
-		animation.instances.retain(|_, instance| instance.layer_id.is_none_or(exists));
+		// Direct node-graph deletions can bypass the layer command preflight. Keep a logical
+		// placement/drawing when it is still part of a timeline, as for metadata-only symbols.
+		let mapped: HashSet<_> = animation.clips.values().flat_map(|c| c.timeline.children.iter().map(|child| child.instance)).collect();
+		animation.instances.retain(|id, instance| {
+			if instance.layer_id.is_none_or(exists) {
+				return true;
+			}
+			instance.layer_id = None;
+			mapped.contains(id)
+		});
+		let sources = sources(animation);
 		animation.definitions.retain(|&id, definition| {
+			for drawing in definition.rig.slots.iter_mut().flat_map(|slot| slot.attachments.values_mut()) {
+				if drawing.is_some_and(|node| !exists(node) || owner(&sources, network, layer(node)) != Some(id)) {
+					*drawing = None;
+				}
+			}
 			if definition.layer_id.is_some_and(|layer| !exists(layer)) {
 				// A source deleted directly in the node graph may still have surviving references.
 				definition.layer_id = None;
@@ -79,10 +124,14 @@ impl DocumentMessageHandler {
 			}
 			true
 		});
-		let sources = sources(animation);
-		for instance in animation.instances.values_mut() {
+		for (id, instance) in &mut animation.instances {
 			let Some(child) = instance.layer_id.map(layer) else { continue };
-			instance.parent_definition_id = owner(&sources, network, child);
+			let parent = owner(&sources, network, child);
+			if instance.parent_definition_id != parent && (mapped.contains(id) || !instance.overrides.offsets.is_empty()) {
+				instance.layer_id = None;
+				continue;
+			}
+			instance.parent_definition_id = parent;
 			if let (Some(value), _) = opacity_details(child, network)
 				&& value != instance.opacity.unwrap_or(1.)
 			{

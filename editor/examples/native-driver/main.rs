@@ -12,6 +12,7 @@ use graphite_editor::messages::input_mapper::utility_types::keyboard::ModifierKe
 use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPointerState, MouseKeys};
 use graphite_editor::messages::prelude::*;
 use graphite_editor::node_graph_executor::NodeRuntime;
+use graphite_editor::selection::timeline::{EditTimeline, Error as TimelineError, SampleTimeline};
 use graphite_editor::selection::{
 	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DuplicateLayers, EditLayerParameters, EditLayers, EditSymbol, ExportPngOptions, GroupLayers, GroupSelection,
 	LayerEdits, MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, ReadSelectionPaths, SelectionEdit, SelectionError, SetSelectionFill, WriteOutcome,
@@ -60,6 +61,16 @@ enum Command {
 	ReadDocument {},
 	ReadSymbols {},
 	EditSymbol(EditSymbol),
+	ReadTimeline {},
+	EditTimeline(EditTimeline),
+	SampleTimeline(SampleTimeline),
+	TimelineMarkers {
+		clip_id: document_format::animation::ClipId,
+		from: u64,
+		to: u64,
+		#[serde(default)]
+		looping: bool,
+	},
 	ReadLayers(ReadLayers),
 	ReadPaths(ReadPaths),
 	ReadLayerParameters(ReadLayerParameters),
@@ -242,6 +253,25 @@ impl Driver {
 			Command::ReadSelectionPaths(request) => return Ok(serde_json::to_value(self.editor.read_selection_paths(&request)?)?),
 			Command::ReadDocument {} => return Ok(serde_json::to_value(self.editor.document_snapshot()?)?),
 			Command::ReadSymbols {} => return Ok(serde_json::to_value(self.editor.read_symbols()?)?),
+			Command::ReadTimeline {} => return Ok(serde_json::to_value(self.editor.read_timeline()?)?),
+			Command::SampleTimeline(request) => return Ok(serde_json::to_value(self.editor.sample_timeline(&request)?)?),
+			Command::TimelineMarkers { clip_id, from, to, looping } => {
+				let hits = self.editor.timeline_markers(clip_id, from, to, looping)?;
+				// A single JSON line must fit in memory even for a u64 interval on a one-tick loop.
+				let mut output = Vec::new();
+				for hit in hits {
+					if output.len() == 1_000_000 {
+						return Err(TimelineError::Limit.into());
+					}
+					output.push(hit);
+				}
+				return Ok(serde_json::to_value(output)?);
+			}
+			Command::EditTimeline(request) => {
+				let (messages, outcome) = self.editor.edit_timeline(&request)?;
+				pending = Pending::Outcome(outcome);
+				messages
+			}
 			Command::EditSymbol(request) => {
 				let (messages, outcome) = self.editor.edit_symbol(&request)?;
 				pending = Pending::Outcome(outcome);
@@ -405,7 +435,15 @@ async fn main() -> Result<()> {
 		};
 		let response = match result {
 			Ok(value) => json!({"ok":true,"result":value}),
-			Err(error) => json!({"ok":false,"error":error.to_string()}),
+			Err(error) => {
+				let mut response = json!({"ok":false,"error":error.to_string()});
+				if let Some(error) = error.downcast_ref::<TimelineError>() {
+					response["code"] = json!(error.code());
+				} else if error.is::<serde_json::Error>() {
+					response["code"] = json!("InvalidRequest");
+				}
+				response
+			}
 		};
 		writeln!(stdout, "{response}")?;
 		stdout.flush()?;
