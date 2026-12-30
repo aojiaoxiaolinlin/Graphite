@@ -1,14 +1,86 @@
+use std::ops::Range;
 use std::time::Duration;
+
+use document_format::animation::{Tick, TimeError, Timebase};
 
 use crate::messages::prelude::*;
 
 use super::TimingInformation;
 
-#[derive(PartialEq, Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, Eq, Clone, Copy, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub enum AnimationTimeMode {
 	#[default]
 	TimeBased,
 	FrameBased,
+}
+
+/// Snapshot of a document's playback position in raw document ticks.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct PlaybackPosition {
+	/// Exact cumulative integer tick (used for frame jumps, `[start, end)` exposure checks, and `u64` marker queries).
+	pub tick: u64,
+	/// Sub-tick remainder in `[0.0, 1.0)` preserved during real-time playback for continuous `f64` curve sampling.
+	pub sub_tick: f64,
+}
+
+impl PlaybackPosition {
+	pub const ZERO: Self = Self { tick: 0, sub_tick: 0. };
+
+	pub const fn exact(tick: u64) -> Self {
+		Self { tick, sub_tick: 0. }
+	}
+
+	/// Continuous curve sampling coordinate in ticks, preserving sub-tick precision.
+	pub fn sample_tick(self) -> f64 {
+		self.tick as f64 + self.sub_tick
+	}
+
+	/// Half-open `[start, end)` exposure membership using raw integer ticks (never derived `Duration`).
+	pub fn in_exposure(self, exposure: &Range<Tick>) -> bool {
+		self.tick >= u64::from(exposure.start) && self.tick < u64::from(exposure.end)
+	}
+
+	/// Zero-based authoring frame index containing `self.tick`.
+	pub fn frame(self, timebase: Timebase) -> u64 {
+		self.tick / u64::from(timebase.ticks_per_frame())
+	}
+
+	/// Checked conversion to G2DA `u32` tick before asset export.
+	pub fn to_g2da_tick(self) -> Result<Tick, TimeError> {
+		Tick::try_from(self.tick).map_err(|_| TimeError::OutOfRange(self.tick))
+	}
+
+	/// Derive `Duration` only when bridging to the existing `TimingInformation` render interface.
+	pub fn to_duration(self, timebase: Timebase) -> Duration {
+		let ticks_per_second = u64::from(timebase.ticks_per_second());
+		let whole_secs = self.tick / ticks_per_second;
+		let rem_ticks = (self.tick % ticks_per_second) as f64 + self.sub_tick;
+		let nanos = (rem_ticks * 1_000_000_000. / ticks_per_second as f64).round() as u64;
+		let extra_secs = nanos / 1_000_000_000;
+		let subsec_nanos = (nanos % 1_000_000_000) as u32;
+		Duration::new(whole_secs.saturating_add(extra_secs), subsec_nanos)
+	}
+}
+
+fn advance_position(anchor: PlaybackPosition, delta_ticks: f64) -> PlaybackPosition {
+	if !delta_ticks.is_finite() || delta_ticks <= 0. {
+		return anchor;
+	}
+	let total_sub = anchor.sub_tick + delta_ticks;
+	let whole = total_sub.floor();
+	let advance = if whole >= u64::MAX as f64 { u64::MAX } else { whole as u64 };
+	let tick = anchor.tick.saturating_add(advance);
+	let mut sub_tick = total_sub - whole;
+	if sub_tick >= 1. {
+		return PlaybackPosition {
+			tick: tick.saturating_add(1),
+			sub_tick: 0.,
+		};
+	}
+	if sub_tick < 0. {
+		sub_tick = 0.;
+	}
+	PlaybackPosition { tick, sub_tick }
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
@@ -16,12 +88,10 @@ enum AnimationState {
 	#[default]
 	Stopped,
 	Playing {
-		start: f64,
+		anchor_timestamp_ms: f64,
+		anchor: PlaybackPosition,
 	},
-	Paused {
-		start: f64,
-		pause_time: f64,
-	},
+	Paused,
 }
 
 /// The animation playback of one document, so playing one document leaves the others as they were.
@@ -29,21 +99,43 @@ enum AnimationState {
 struct Playback {
 	/// Used to re-send the UI on the next frame after playback starts
 	live_preview_recently_zero: bool,
-	frame_index: f64,
+	position: PlaybackPosition,
 	animation_state: AnimationState,
 }
 
 impl Playback {
-	fn animation_start(&self, timestamp: f64) -> f64 {
-		match self.animation_state {
-			AnimationState::Stopped => timestamp,
-			AnimationState::Playing { start } => start,
-			AnimationState::Paused { start, pause_time } => start + timestamp - pause_time,
+	fn position_at(&self, timestamp_ms: f64, timebase: Timebase, mode: AnimationTimeMode) -> PlaybackPosition {
+		match (self.animation_state, mode) {
+			(AnimationState::Playing { anchor_timestamp_ms, anchor }, AnimationTimeMode::TimeBased) => {
+				let elapsed_ms = (timestamp_ms - anchor_timestamp_ms).max(0.);
+				let delta_ticks = elapsed_ms * f64::from(timebase.ticks_per_second()) / 1000.;
+				advance_position(anchor, delta_ticks)
+			}
+			_ => self.position,
+		}
+	}
+
+	fn seek(&mut self, position: PlaybackPosition, timestamp_ms: f64) {
+		self.position = position;
+		if let AnimationState::Playing { .. } = self.animation_state {
+			self.animation_state = AnimationState::Playing {
+				anchor_timestamp_ms: timestamp_ms,
+				anchor: position,
+			};
 		}
 	}
 
 	fn is_playing(&self) -> bool {
 		matches!(self.animation_state, AnimationState::Playing { .. })
+	}
+}
+
+fn format_timebase_error(error: TimeError) -> String {
+	match error {
+		TimeError::Inexact { ticks_per_second: _, p, q } => {
+			format!("{error}. Choose a compatible ticksPerSecond where ticksPerSecond * {q} is divisible by {p}.")
+		}
+		other => other.to_string(),
 	}
 }
 
@@ -55,29 +147,40 @@ pub struct AnimationMessageContext<'a> {
 #[derive(Default, Debug, Clone, PartialEq, ExtractField)]
 pub struct AnimationMessageHandler {
 	timestamp: f64,
-	fps: f64,
 	animation_time_mode: AnimationTimeMode,
-	/// The playback of each document that has been played or restarted, while every other document is stopped at its start.
+	/// The playback of each document that has been played, seeked, or restarted, while every other document is stopped at tick 0.
 	playbacks: HashMap<DocumentId, Playback>,
 }
 impl AnimationMessageHandler {
-	pub(crate) fn timing_information(&self, document_id: Option<DocumentId>) -> TimingInformation {
-		let playback = self.playback(document_id);
+	pub fn playback_position(&self, document_id: Option<DocumentId>, timebase: Timebase) -> PlaybackPosition {
+		self.playback(document_id).position_at(self.timestamp, timebase, self.animation_time_mode)
+	}
 
-		let animation_time = self.timestamp - playback.animation_start(self.timestamp);
-		let animation_time = match self.animation_time_mode {
-			AnimationTimeMode::TimeBased => Duration::from_millis(animation_time as u64),
-			AnimationTimeMode::FrameBased => Duration::from_secs((playback.frame_index / self.fps) as u64),
-		};
-		TimingInformation { time: self.timestamp, animation_time }
+	pub(crate) fn timing_information(&self, document_id: Option<DocumentId>, timebase: Timebase) -> TimingInformation {
+		let position = self.playback_position(document_id, timebase);
+		TimingInformation {
+			time: self.timestamp,
+			animation_time: position.to_duration(timebase),
+		}
 	}
 
 	pub fn is_playing(&self, document_id: Option<DocumentId>) -> bool {
 		self.playback(document_id).is_playing()
 	}
 
+	pub fn animation_time_mode(&self) -> AnimationTimeMode {
+		self.animation_time_mode
+	}
+
 	fn playback(&self, document_id: Option<DocumentId>) -> Playback {
 		document_id.and_then(|document_id| self.playbacks.get(&document_id)).copied().unwrap_or_default()
+	}
+
+	fn document_timebase(portfolio: &PortfolioMessageHandler, document_id: Option<DocumentId>) -> Timebase {
+		document_id
+			.and_then(|id| portfolio.documents.get(&id))
+			.map(|document| document.animation.timebase)
+			.unwrap_or_default()
 	}
 
 	/// The active document's playback, made if it has none yet, or `None` while the document is still loading behind the last one's controls.
@@ -89,6 +192,34 @@ impl AnimationMessageHandler {
 		self.playbacks.retain(|id, _| open_documents.contains(id));
 
 		Some(self.playbacks.entry(document_id).or_default())
+	}
+
+	fn apply_timebase(&mut self, portfolio: &PortfolioMessageHandler, ticks_per_second: u32, p: u32, q: u32, responses: &mut VecDeque<Message>) {
+		let Some(document_id) = portfolio.active_document_id.filter(|id| portfolio.documents.contains_key(id)) else {
+			return;
+		};
+		let old_timebase = portfolio.documents[&document_id].animation.timebase;
+		let new_timebase = match Timebase::new(ticks_per_second, p, q) {
+			Ok(timebase) => timebase,
+			Err(error) => {
+				responses.add(DialogMessage::DisplayDialogError {
+					title: "Invalid Animation Timebase".into(),
+					description: format_timebase_error(error),
+				});
+				return;
+			}
+		};
+
+		let timestamp = self.timestamp;
+		let mode = self.animation_time_mode;
+		if let Some(playback) = self.playbacks.get_mut(&document_id)
+			&& playback.is_playing()
+		{
+			let current = playback.position_at(timestamp, old_timebase, mode);
+			playback.seek(current, timestamp);
+		}
+
+		responses.add(DocumentMessage::SetAnimationTimebase { timebase: new_timebase });
 	}
 }
 
@@ -102,12 +233,17 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 			AnimationMessage::ToggleLivePreview => match self.playback(portfolio.active_document_id).animation_state {
 				AnimationState::Stopped => responses.add(AnimationMessage::EnableLivePreview),
 				AnimationState::Playing { .. } => responses.add(AnimationMessage::DisableLivePreview),
-				AnimationState::Paused { .. } => responses.add(AnimationMessage::EnableLivePreview),
+				AnimationState::Paused => responses.add(AnimationMessage::EnableLivePreview),
 			},
 			AnimationMessage::EnableLivePreview => {
+				let timebase = Self::document_timebase(portfolio, portfolio.active_document_id);
+				let mode = self.animation_time_mode;
 				if let Some(playback) = self.active_playback_mut(portfolio) {
+					let current = playback.position_at(timestamp, timebase, mode);
+					playback.position = current;
 					playback.animation_state = AnimationState::Playing {
-						start: playback.animation_start(timestamp),
+						anchor_timestamp_ms: timestamp,
+						anchor: current,
 					};
 				}
 
@@ -115,18 +251,65 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}
 			AnimationMessage::DisableLivePreview => {
+				let timebase = Self::document_timebase(portfolio, portfolio.active_document_id);
+				let mode = self.animation_time_mode;
 				if let Some(playback) = self.active_playback_mut(portfolio)
-					&& let AnimationState::Playing { start } = playback.animation_state
+					&& playback.is_playing()
 				{
-					playback.animation_state = AnimationState::Paused { start, pause_time: timestamp };
+					playback.position = playback.position_at(timestamp, timebase, mode);
+					playback.animation_state = AnimationState::Paused;
 				}
 
 				// Update the restart and pause/play buttons
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}
-			AnimationMessage::SetFrameIndex { frame } => {
+			AnimationMessage::SetTimebase { ticks_per_second, fps } => {
+				self.apply_timebase(portfolio, ticks_per_second, fps.p, fps.q, responses);
+			}
+			AnimationMessage::SetFrameRate { fps } => {
+				let Some(document) = portfolio.active_document() else { return };
+				let ticks_per_second = document.animation.timebase.ticks_per_second();
+				self.apply_timebase(portfolio, ticks_per_second, fps.p, fps.q, responses);
+			}
+			AnimationMessage::SetTick { tick } => {
 				if let Some(playback) = self.active_playback_mut(portfolio) {
-					playback.frame_index = frame;
+					playback.seek(PlaybackPosition::exact(tick), timestamp);
+				}
+
+				responses.add(PortfolioMessage::SubmitActiveGraphRender);
+				// Update the restart and pause/play buttons
+				responses.add(PortfolioMessage::UpdateDocumentWidgets);
+			}
+			AnimationMessage::SetFrame { frame } => {
+				let Some(document) = portfolio.active_document() else { return };
+				match document.animation.timebase.frame_to_tick(frame) {
+					Ok(tick) => {
+						if let Some(playback) = self.active_playback_mut(portfolio) {
+							playback.seek(PlaybackPosition::exact(u64::from(tick)), timestamp);
+						}
+						responses.add(PortfolioMessage::SubmitActiveGraphRender);
+						responses.add(PortfolioMessage::UpdateDocumentWidgets);
+					}
+					Err(error) => {
+						responses.add(DialogMessage::DisplayDialogError {
+							title: "Invalid Animation Frame".into(),
+							description: error.to_string(),
+						});
+					}
+				}
+			}
+			AnimationMessage::SetFrameIndex { frame } => {
+				let timebase = Self::document_timebase(portfolio, portfolio.active_document_id);
+				let position = if !frame.is_finite() || frame <= 0. {
+					PlaybackPosition::ZERO
+				} else if frame.fract() == 0. && frame <= u64::MAX as f64 {
+					let tick = (frame as u64).saturating_mul(u64::from(timebase.ticks_per_frame()));
+					PlaybackPosition::exact(tick)
+				} else {
+					advance_position(PlaybackPosition::ZERO, frame * f64::from(timebase.ticks_per_frame()))
+				};
+				if let Some(playback) = self.active_playback_mut(portfolio) {
+					playback.seek(position, timestamp);
 				}
 
 				responses.add(PortfolioMessage::SubmitActiveGraphRender);
@@ -134,15 +317,23 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}
 			AnimationMessage::SetTime { time } => {
+				if !time.is_finite() {
+					return;
+				}
 				self.timestamp = time;
 				responses.add(AnimationMessage::UpdateTime);
 			}
 			AnimationMessage::IncrementFrameCounter => {
+				let timebase = Self::document_timebase(portfolio, portfolio.active_document_id);
+				let mode = self.animation_time_mode;
 				let active_playback = portfolio.active_document_id.and_then(|document_id| self.playbacks.get_mut(&document_id));
 				if let Some(playback) = active_playback
 					&& playback.is_playing()
 				{
-					playback.frame_index += 1.;
+					if mode == AnimationTimeMode::FrameBased {
+						let next = PlaybackPosition::exact(playback.position.tick.saturating_add(u64::from(timebase.ticks_per_frame())));
+						playback.seek(next, timestamp);
+					}
 					responses.add(AnimationMessage::UpdateTime);
 				}
 			}
@@ -161,9 +352,12 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 			}
 			AnimationMessage::RestartAnimation => {
 				if let Some(playback) = self.active_playback_mut(portfolio) {
-					playback.frame_index = 0.;
+					playback.position = PlaybackPosition::ZERO;
 					playback.animation_state = match playback.animation_state {
-						AnimationState::Playing { .. } => AnimationState::Playing { start: timestamp },
+						AnimationState::Playing { .. } => AnimationState::Playing {
+							anchor_timestamp_ms: timestamp,
+							anchor: PlaybackPosition::ZERO,
+						},
 						_ => AnimationState::Stopped,
 					};
 					playback.live_preview_recently_zero = true;
@@ -174,7 +368,17 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}
 			AnimationMessage::SetAnimationTimeMode { animation_time_mode } => {
-				self.animation_time_mode = animation_time_mode;
+				if self.animation_time_mode != animation_time_mode {
+					let old_mode = self.animation_time_mode;
+					for (&document_id, playback) in &mut self.playbacks {
+						if playback.is_playing() {
+							let timebase = portfolio.documents.get(&document_id).map(|doc| doc.animation.timebase).unwrap_or_default();
+							let current = playback.position_at(timestamp, timebase, old_mode);
+							playback.seek(current, timestamp);
+						}
+					}
+					self.animation_time_mode = animation_time_mode;
+				}
 			}
 		}
 	}
@@ -184,4 +388,251 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 		SetFrameIndex,
 		RestartAnimation,
 	);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::test_utils::test_prelude::*;
+	use document_format::animation::FrameRate;
+
+	fn active_doc_id(editor: &EditorTestUtils) -> DocumentId {
+		editor
+			.editor
+			.dispatcher
+			.message_handlers
+			.portfolio_message_handler
+			.active_document_id()
+			.expect("active document should exist")
+	}
+
+	fn playback_pos(editor: &EditorTestUtils, document_id: DocumentId) -> PlaybackPosition {
+		let timebase = editor.editor.dispatcher.message_handlers.portfolio_message_handler.documents[&document_id].animation.timebase;
+		editor
+			.editor
+			.dispatcher
+			.message_handlers
+			.animation_message_handler
+			.playback_position(Some(document_id), timebase)
+	}
+
+	fn active_timing(editor: &EditorTestUtils) -> TimingInformation {
+		let portfolio = &editor.editor.dispatcher.message_handlers.portfolio_message_handler;
+		let timebase = portfolio.active_document().map(|doc| doc.animation.timebase).unwrap_or_default();
+		editor
+			.editor
+			.dispatcher
+			.message_handlers
+			.animation_message_handler
+			.timing_information(portfolio.active_document_id, timebase)
+	}
+
+	fn save_active_document(editor: &mut EditorTestUtils) -> Vec<u8> {
+		editor
+			.dispatch(DocumentMessage::SaveDocumentAs)
+			.into_iter()
+			.find_map(|message| match message {
+				FrontendMessage::TriggerSaveDocument { content, .. } => Some(content.to_vec()),
+				_ => None,
+			})
+			.expect("SaveDocumentAs should produce a .graphite archive")
+	}
+
+	#[tokio::test]
+	async fn exact_frame_ticks_for_24fps_and_ntsc_24000_1001() {
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+
+		let doc_24 = active_doc_id(&editor);
+		let tb_24 = editor.active_document().animation.timebase;
+		assert_eq!(tb_24.ticks_per_second(), 24_000);
+		assert_eq!(tb_24.fps(), FrameRate { p: 24, q: 1 });
+		assert_eq!(tb_24.ticks_per_frame(), 1_000);
+
+		editor.dispatch(AnimationMessage::SetFrame { frame: 12 });
+		assert_eq!(playback_pos(&editor, doc_24), PlaybackPosition::exact(12_000));
+		assert_eq!(active_timing(&editor).animation_time, Duration::from_millis(500));
+
+		editor.dispatch(AnimationMessage::SetFrame { frame: 20 });
+		assert_eq!(playback_pos(&editor, doc_24), PlaybackPosition::exact(20_000));
+		assert_eq!(playback_pos(&editor, doc_24).frame(tb_24), 20);
+
+		// FrameBased mode steps by exact ticks_per_frame without fps=0 division-by-zero or whole-second truncation
+		editor.dispatch(AnimationMessage::RestartAnimation);
+		editor.dispatch(AnimationMessage::SetAnimationTimeMode {
+			animation_time_mode: AnimationTimeMode::FrameBased,
+		});
+		editor.dispatch(AnimationMessage::EnableLivePreview);
+		editor.dispatch(AnimationMessage::IncrementFrameCounter);
+		assert_eq!(playback_pos(&editor, doc_24), PlaybackPosition::exact(1_000));
+		assert_eq!(active_timing(&editor).animation_time, Duration::from_nanos(41_666_667));
+
+		// Switch active document to 24000/1001 fps at 24,000 ticks/s -> 1,001 ticks/frame
+		editor.dispatch(AnimationMessage::SetTimebase {
+			ticks_per_second: 24_000,
+			fps: FrameRate { p: 24_000, q: 1001 },
+		});
+		let tb_ntsc = editor.active_document().animation.timebase;
+		assert_eq!(tb_ntsc.ticks_per_frame(), 1_001);
+
+		editor.dispatch(AnimationMessage::SetFrame { frame: 20 });
+		assert_eq!(playback_pos(&editor, doc_24), PlaybackPosition::exact(20_020));
+		assert_eq!(playback_pos(&editor, doc_24).frame(tb_ntsc), 20);
+		assert_eq!(playback_pos(&editor, doc_24).to_g2da_tick(), Ok(20_020));
+
+		// Inexact frame rate is rejected without mutating the document timebase
+		editor.dispatch(AnimationMessage::SetFrameRate { fps: FrameRate { p: 29, q: 1 } });
+		assert_eq!(editor.active_document().animation.timebase, tb_ntsc);
+		assert_eq!(PlaybackPosition::exact(u64::from(u32::MAX) + 1).to_g2da_tick(), Err(TimeError::OutOfRange(u64::from(u32::MAX) + 1)));
+	}
+
+	#[tokio::test]
+	async fn multi_document_timebase_playback_isolation_and_round_trip() {
+		let mut editor = EditorTestUtils::create();
+
+		// Document A: 24,000 ticks/s, 24 fps (1,000 ticks/frame)
+		editor.new_document().await;
+		let doc_a = active_doc_id(&editor);
+		editor.dispatch(AnimationMessage::SetTimebase {
+			ticks_per_second: 24_000,
+			fps: FrameRate { p: 24, q: 1 },
+		});
+
+		// Document B: 24,000 ticks/s, 24000/1001 fps (1,001 ticks/frame)
+		editor.new_document().await;
+		let doc_b = active_doc_id(&editor);
+		editor.dispatch(AnimationMessage::SetTimebase {
+			ticks_per_second: 24_000,
+			fps: FrameRate { p: 24_000, q: 1001 },
+		});
+
+		// Play Doc A from t=0 to t=500ms (tick 12,000 = frame 12), then pause
+		editor.dispatch(PortfolioMessage::SelectDocument { document_id: doc_a });
+		editor.dispatch(AnimationMessage::SetTime { time: 0. });
+		editor.dispatch(AnimationMessage::EnableLivePreview);
+		editor.dispatch(AnimationMessage::SetTime { time: 500. });
+		assert_eq!(playback_pos(&editor, doc_a), PlaybackPosition::exact(12_000));
+		editor.dispatch(AnimationMessage::DisableLivePreview);
+
+		// Switch to Doc B, scrub to frame 20 (20,020 ticks), play for 100ms (+2,400 ticks), then pause
+		editor.dispatch(PortfolioMessage::SelectDocument { document_id: doc_b });
+		assert_eq!(editor.active_document().animation.timebase.ticks_per_frame(), 1_001);
+		editor.dispatch(AnimationMessage::SetFrame { frame: 20 });
+		assert_eq!(playback_pos(&editor, doc_b), PlaybackPosition::exact(20_020));
+		editor.dispatch(AnimationMessage::EnableLivePreview);
+		editor.dispatch(AnimationMessage::SetTime { time: 600. });
+		assert_eq!(playback_pos(&editor, doc_b), PlaybackPosition::exact(22_420));
+		editor.dispatch(AnimationMessage::DisableLivePreview);
+
+		// Switch back to Doc A: fps, paused state, and position are completely unaffected by Doc B
+		editor.dispatch(PortfolioMessage::SelectDocument { document_id: doc_a });
+		assert_eq!(editor.active_document().animation.timebase.ticks_per_frame(), 1_000);
+		assert!(!editor.editor.dispatcher.message_handlers.animation_message_handler.is_playing(Some(doc_a)));
+		assert_eq!(playback_pos(&editor, doc_a), PlaybackPosition::exact(12_000));
+
+		// Resume Doc A at t=1000ms (origin resets so 400ms spent paused does NOT jump playback)
+		editor.dispatch(AnimationMessage::SetTime { time: 1_000. });
+		editor.dispatch(AnimationMessage::EnableLivePreview);
+		assert_eq!(playback_pos(&editor, doc_a), PlaybackPosition::exact(12_000));
+		// Advance by 1/32 ms (exact 0.75 tick), pause, resume later, advance another 1/32 ms -> +1.5 ticks total (sub-tick remainder preserved)
+		editor.dispatch(AnimationMessage::SetTime { time: 1_000. + 0.03125 });
+		let mid = playback_pos(&editor, doc_a);
+		assert_eq!(mid.tick, 12_000);
+		assert!((mid.sub_tick - 0.75).abs() < 1e-12);
+		assert!((mid.sample_tick() - 12_000.75).abs() < 1e-12);
+		editor.dispatch(AnimationMessage::DisableLivePreview);
+
+		editor.dispatch(AnimationMessage::SetTime { time: 2_000. });
+		editor.dispatch(AnimationMessage::EnableLivePreview);
+		editor.dispatch(AnimationMessage::SetTime { time: 2_000. + 0.03125 });
+		let resumed = playback_pos(&editor, doc_a);
+		assert_eq!(resumed.tick, 12_001);
+		assert!((resumed.sub_tick - 0.5).abs() < 1e-12);
+		editor.dispatch(AnimationMessage::DisableLivePreview);
+
+		// Doc B still holds its exact paused position and timebase
+		editor.dispatch(PortfolioMessage::SelectDocument { document_id: doc_b });
+		assert_eq!(playback_pos(&editor, doc_b), PlaybackPosition::exact(22_420));
+
+		// Save both documents and reopen them to verify timebase persistence
+		let saved_b = save_active_document(&mut editor);
+		editor.dispatch(PortfolioMessage::SelectDocument { document_id: doc_a });
+		let saved_a = save_active_document(&mut editor);
+
+		let mut reopened_a = EditorTestUtils::create();
+		reopened_a.dispatch(PortfolioMessage::OpenDocumentFile {
+			document_name: None,
+			document_path: None,
+			content: saved_a,
+			fresh_identity: true,
+		});
+		let tb_a = reopened_a.active_document().animation.timebase;
+		assert_eq!(tb_a, Timebase::new(24_000, 24, 1).unwrap());
+		assert_eq!(tb_a.frame_to_tick(12), Ok(12_000));
+		assert_eq!(tb_a.frame_to_tick(20), Ok(20_000));
+
+		let mut reopened_b = EditorTestUtils::create();
+		reopened_b.dispatch(PortfolioMessage::OpenDocumentFile {
+			document_name: None,
+			document_path: None,
+			content: saved_b,
+			fresh_identity: true,
+		});
+		let tb_b = reopened_b.active_document().animation.timebase;
+		assert_eq!(tb_b, Timebase::new(24_000, 24_000, 1001).unwrap());
+		assert_eq!(tb_b.frame_to_tick(20), Ok(20_020));
+	}
+
+	#[tokio::test]
+	async fn exposure_boundaries_12000_to_14000_consistent_across_playback_jump_and_reverse() {
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		let doc = active_doc_id(&editor);
+		let tb = editor.active_document().animation.timebase;
+		let exposure = tb.exposure(12..14).unwrap();
+		assert_eq!(exposure, 12_000..14_000);
+
+		let probe_ticks = [11_999u64, 12_000, 13_999, 14_000];
+		let expected = [false, true, true, false];
+
+		// 1. Continuous real-time playback through the exact boundary ticks
+		editor.dispatch(AnimationMessage::SetTime { time: 0. });
+		editor.dispatch(AnimationMessage::EnableLivePreview);
+		let mut continuous_hits = Vec::new();
+		for &tick in &probe_ticks {
+			editor.dispatch(AnimationMessage::SetTime { time: tick as f64 / 24. });
+			let pos = playback_pos(&editor, doc);
+			assert_eq!(pos.tick, tick);
+			continuous_hits.push(pos.in_exposure(&exposure));
+		}
+		assert_eq!(continuous_hits, expected);
+
+		// Sub-tick positions just before boundaries stay in their containing integer tick
+		editor.dispatch(AnimationMessage::SetTime { time: 11_999.75 / 24. });
+		assert!(!playback_pos(&editor, doc).in_exposure(&exposure));
+		editor.dispatch(AnimationMessage::SetTime { time: 13_999.75 / 24. });
+		assert!(playback_pos(&editor, doc).in_exposure(&exposure));
+		editor.dispatch(AnimationMessage::DisableLivePreview);
+
+		// 2. Direct integer tick jumps
+		let mut jump_hits = Vec::new();
+		for &tick in &probe_ticks {
+			editor.dispatch(AnimationMessage::SetTick { tick });
+			let pos = playback_pos(&editor, doc);
+			assert_eq!(pos, PlaybackPosition::exact(tick));
+			jump_hits.push(pos.in_exposure(&exposure));
+		}
+		assert_eq!(jump_hits, expected);
+
+		// 3. Reverse positioning across the same boundaries
+		let mut reverse_hits = Vec::new();
+		for &tick in probe_ticks.iter().rev() {
+			editor.dispatch(AnimationMessage::SetTick { tick });
+			let pos = playback_pos(&editor, doc);
+			assert_eq!(pos, PlaybackPosition::exact(tick));
+			reverse_hits.push(pos.in_exposure(&exposure));
+		}
+		reverse_hits.reverse();
+		assert_eq!(reverse_hits, expected);
+	}
 }
