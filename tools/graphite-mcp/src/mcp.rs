@@ -1,14 +1,11 @@
 //! Standard MCP JSON-RPC 2.0 protocol handler over stdio.
 
-use crate::engine::{DragTool, HeadlessEngine};
+use crate::backend::EngineBackend;
+use crate::engine::{DragTool, EngineError};
 use crate::schema::all_tools;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use glam::DVec2;
-use graphite_editor::selection::{
-	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers, MoveLayers,
-	ReadLayerParameters, ReadLayers, ReadPaths,
-};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -17,7 +14,7 @@ use std::time::Duration;
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 
-const SERVER_INSTRUCTIONS: &str = "Graphite headless vector document MCP server. Start a session with `new_document` or `open_document`, inspect the layer tree non-intrusively via `read_document` / `read_layers` / `read_paths`, apply single-undo edits using `apply_document_batch` or per-operation tools with `documentId` + `revision` optimistic locking and optional `requestId` idempotency, inspect rendered output via `export_png` (file path and/or inline MCP image), and persist projects with `save_document`.";
+const SERVER_INSTRUCTIONS: &str = "Graphite vector document MCP server (supports headless and live desktop IPC backends). Start a session with `new_document` or `open_document` (or inspect the active document when connected to desktop), inspect the layer tree non-intrusively via `read_document` / `read_layers` / `read_paths`, apply single-undo edits using `apply_document_batch` or per-operation tools with `documentId` + `revision` optimistic locking and optional `requestId` idempotency, inspect rendered output via `export_png` (file path and/or inline MCP image), and persist projects with `save_document`.";
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -74,15 +71,6 @@ struct PointerDragArgs {
 	to: DVec2,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ExportPngArgs {
-	path: Option<PathBuf>,
-	include_image: Option<bool>,
-	#[serde(flatten)]
-	options: ExportPngOptions,
-}
-
 fn rpc_result(id: Value, result: Value) -> Value {
 	json!({
 		"jsonrpc": "2.0",
@@ -117,6 +105,14 @@ fn tool_error(message: impl Into<String>) -> Value {
 	})
 }
 
+fn map_engine_result<T: serde::Serialize>(result: Result<T, EngineError>) -> Result<Value, (i64, String)> {
+	match result {
+		Ok(val) => Ok(tool_ok_json(&val)),
+		Err(err) if err.is_invalid_params => Err((-32602, err.message)),
+		Err(err) => Ok(tool_error(err.to_tool_message())),
+	}
+}
+
 fn negotiate_protocol_version(requested: Option<&str>) -> String {
 	match requested {
 		Some(ver) if SUPPORTED_PROTOCOL_VERSIONS.contains(&ver) => ver.to_string(),
@@ -124,14 +120,14 @@ fn negotiate_protocol_version(requested: Option<&str>) -> String {
 	}
 }
 
-pub struct McpServer {
-	engine: HeadlessEngine,
+pub struct McpServer<B: EngineBackend> {
+	backend: B,
 	timeout: Duration,
 }
 
-impl McpServer {
-	pub fn new(engine: HeadlessEngine, timeout: Duration) -> Self {
-		Self { engine, timeout }
+impl<B: EngineBackend> McpServer<B> {
+	pub fn new(backend: B, timeout: Duration) -> Self {
+		Self { backend, timeout }
 	}
 
 	/// Handle one JSON-RPC line. Returns `Some(response)` for requests and `None` for notifications.
@@ -206,146 +202,44 @@ impl McpServer {
 		match name {
 			"new_document" => {
 				let parsed: NewDocumentArgs = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for new_document: {e}")))?;
-				Ok(match self.engine.new_document(parsed.name).await {
-					Ok(snapshot) => tool_ok_json(&snapshot),
-					Err(err) => tool_error(err),
-				})
+				map_engine_result(self.backend.new_document(parsed.name).await)
 			}
 			"open_document" => {
 				let parsed: PathArgs = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for open_document: {e}")))?;
-				Ok(match self.engine.open_document(parsed.path).await {
-					Ok(snapshot) => tool_ok_json(&snapshot),
-					Err(err) => tool_error(err),
-				})
+				map_engine_result(self.backend.open_document(parsed.path).await)
 			}
 			"save_document" => {
 				let parsed: PathArgs = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for save_document: {e}")))?;
-				Ok(match self.engine.save_document(parsed.path).await {
-					Ok(outcome) => tool_ok_json(&outcome),
-					Err(err) => tool_error(err),
-				})
+				map_engine_result(self.backend.save_document(parsed.path).await)
 			}
-			"read_document" => Ok(match self.engine.read_document() {
-				Ok(snapshot) => tool_ok_json(&snapshot),
-				Err(err) => tool_error(err),
-			}),
-			"read_layers" => {
-				let parsed: ReadLayers = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for read_layers: {e}")))?;
-				Ok(match self.engine.read_layers(&parsed) {
-					Ok(snapshot) => tool_ok_json(&snapshot),
-					Err(err) => tool_error(err),
-				})
-			}
-			"read_paths" => {
-				let parsed: ReadPaths = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for read_paths: {e}")))?;
-				Ok(match self.engine.read_paths(&parsed) {
-					Ok(paths) => tool_ok_json(&paths),
-					Err(err) => tool_error(err),
-				})
-			}
-			"read_layer_parameters" => {
-				let parsed: ReadLayerParameters = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for read_layer_parameters: {e}")))?;
-				Ok(match self.engine.read_layer_parameters(&parsed) {
-					Ok(params) => tool_ok_json(&params),
-					Err(err) => tool_error(err),
-				})
-			}
-			"create_shapes" => {
-				let parsed: CreateShapes = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for create_shapes: {e}")))?;
-				Ok(match self.engine.create_shapes(&parsed).await {
-					Ok(snapshot) => tool_ok_json(&snapshot),
-					Err(err) => tool_error(err),
-				})
-			}
-			"edit_layers" => {
-				let parsed: EditLayers = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for edit_layers: {e}")))?;
-				Ok(match self.engine.edit_layers(&parsed).await {
-					Ok(outcome) => tool_ok_json(&outcome),
-					Err(err) => tool_error(err),
-				})
-			}
-			"edit_layer_parameters" => {
-				let parsed: EditLayerParameters = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for edit_layer_parameters: {e}")))?;
-				Ok(match self.engine.edit_layer_parameters(&parsed).await {
-					Ok(outcome) => tool_ok_json(&outcome),
-					Err(err) => tool_error(err),
-				})
-			}
-			"add_procedural_modifier" => {
-				let parsed: AddProceduralModifier = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for add_procedural_modifier: {e}")))?;
-				Ok(match self.engine.add_procedural_modifier(&parsed).await {
-					Ok(outcome) => tool_ok_json(&outcome),
-					Err(err) => tool_error(err),
-				})
-			}
-			"group_layers" => {
-				let parsed: GroupLayers = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for group_layers: {e}")))?;
-				Ok(match self.engine.group_layers(&parsed).await {
-					Ok(outcome) => tool_ok_json(&outcome),
-					Err(err) => tool_error(err),
-				})
-			}
-			"boolean_layers" => {
-				let parsed: BooleanLayers = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for boolean_layers: {e}")))?;
-				Ok(match self.engine.boolean_layers(&parsed).await {
-					Ok(outcome) => tool_ok_json(&outcome),
-					Err(err) => tool_error(err),
-				})
-			}
-			"delete_layers" => {
-				let parsed: DeleteLayers = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for delete_layers: {e}")))?;
-				Ok(match self.engine.delete_layers(&parsed).await {
-					Ok(outcome) => tool_ok_json(&outcome),
-					Err(err) => tool_error(err),
-				})
-			}
-			"duplicate_layers" => {
-				let parsed: DuplicateLayers = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for duplicate_layers: {e}")))?;
-				Ok(match self.engine.duplicate_layers(&parsed).await {
-					Ok(outcome) => tool_ok_json(&outcome),
-					Err(err) => tool_error(err),
-				})
-			}
-			"move_layers" => {
-				let parsed: MoveLayers = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for move_layers: {e}")))?;
-				Ok(match self.engine.move_layers(&parsed).await {
-					Ok(outcome) => tool_ok_json(&outcome),
-					Err(err) => tool_error(err),
-				})
-			}
-			"apply_document_batch" => {
-				let parsed: BatchDocumentOps = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for apply_document_batch: {e}")))?;
-				Ok(match self.engine.apply_document_batch(&parsed).await {
-					Ok(outcome) => tool_ok_json(&outcome),
-					Err(err) => tool_error(err),
-				})
-			}
-			"undo" => Ok(match self.engine.undo().await {
-				Ok(snapshot) => tool_ok_json(&snapshot),
-				Err(err) => tool_error(err),
-			}),
-			"redo" => Ok(match self.engine.redo().await {
-				Ok(snapshot) => tool_ok_json(&snapshot),
-				Err(err) => tool_error(err),
-			}),
+			"read_document" => map_engine_result(self.backend.read_document().await),
+			"read_layers" => map_engine_result(self.backend.read_layers(args).await),
+			"read_paths" => map_engine_result(self.backend.read_paths(args).await),
+			"read_layer_parameters" => map_engine_result(self.backend.read_layer_parameters(args).await),
+			"create_shapes" => map_engine_result(self.backend.create_shapes(args).await),
+			"edit_layers" => map_engine_result(self.backend.edit_layers(args).await),
+			"edit_layer_parameters" => map_engine_result(self.backend.edit_layer_parameters(args).await),
+			"add_procedural_modifier" => map_engine_result(self.backend.add_procedural_modifier(args).await),
+			"group_layers" => map_engine_result(self.backend.group_layers(args).await),
+			"boolean_layers" => map_engine_result(self.backend.boolean_layers(args).await),
+			"delete_layers" => map_engine_result(self.backend.delete_layers(args).await),
+			"duplicate_layers" => map_engine_result(self.backend.duplicate_layers(args).await),
+			"move_layers" => map_engine_result(self.backend.move_layers(args).await),
+			"apply_document_batch" => map_engine_result(self.backend.apply_document_batch(args).await),
+			"undo" => map_engine_result(self.backend.undo().await),
+			"redo" => map_engine_result(self.backend.redo().await),
 			"select_layers" => {
 				let parsed: SelectLayersArgs = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for select_layers: {e}")))?;
-				Ok(match self.engine.select_layers(parsed.layer_ids).await {
-					Ok(snapshot) => tool_ok_json(&snapshot),
-					Err(err) => tool_error(err),
-				})
+				map_engine_result(self.backend.select_layers(parsed.layer_ids).await)
 			}
 			"pointer_drag" => {
 				let parsed: PointerDragArgs = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for pointer_drag: {e}")))?;
-				Ok(match self.engine.pointer_drag(parsed.tool, parsed.from, parsed.to).await {
-					Ok(snapshot) => tool_ok_json(&snapshot),
-					Err(err) => tool_error(err),
-				})
+				map_engine_result(self.backend.pointer_drag(parsed.tool, parsed.from, parsed.to).await)
 			}
 			"export_png" => {
-				let parsed: ExportPngArgs = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for export_png: {e}")))?;
-				let include_image = parsed.include_image.unwrap_or(parsed.path.is_none());
-				Ok(match self.engine.export_png(parsed.path, parsed.options).await {
+				let has_path = args.get("path").is_some_and(|v| !v.is_null());
+				let include_image = args.get("includeImage").and_then(Value::as_bool).unwrap_or(!has_path);
+				match self.backend.export_png(args).await {
 					Ok(exported) => {
 						let metadata = json!({
 							"path": exported.path,
@@ -367,13 +261,14 @@ impl McpServer {
 								"mimeType": "image/png"
 							}));
 						}
-						json!({
+						Ok(json!({
 							"content": content,
 							"isError": false
-						})
+						}))
 					}
-					Err(err) => tool_error(err),
-				})
+					Err(err) if err.is_invalid_params => Err((-32602, err.message)),
+					Err(err) => Ok(tool_error(err.to_tool_message())),
+				}
 			}
 			other => Err((-32601, format!("Unknown tool: {other}"))),
 		}

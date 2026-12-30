@@ -26,6 +26,7 @@ pub use wgpu_executor::WgpuSurface;
 mod handle_desktop_wrapper_message;
 mod intercept_editor_message;
 mod intercept_frontend_message;
+pub mod mcp_ipc;
 mod message_dispatcher;
 pub mod messages;
 pub(crate) mod utils;

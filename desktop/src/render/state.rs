@@ -330,6 +330,10 @@ impl RenderState {
 		self.bind_group = Some(bind_group);
 	}
 
+	pub(crate) fn viewport_texture(&self) -> Option<&Texture> {
+		self.viewport_texture.as_ref()
+	}
+
 	pub(crate) fn surface_configuration(&self) -> &wgpu::SurfaceConfiguration {
 		&self.config
 	}

@@ -352,3 +352,26 @@ JSONL
 - `python3 tools/graphite-mcp/tests/e2e_mcp.py`：通过（2.54 s）。
 - `python3 tools/graphite-mcp/examples/generate_animation_sample.py --output ../aojiao7-output`：通过（5.32 s），产出 `animation_sword_sample.graphite`（18,495 字节）、全局与 6 组部件 PNG 预览及 `manifest.json`；人工目视核查 `01_initial_draft.png`、`03_refined_final.png`、`part_sword.png`、`part_arm.png`、`part_glow.png` 与 `part_hilt_wrap.png`，护手布尔镂空、程序化缠带、渐变剑身、半透明剑光与袖口手臂层次清晰无裁切或花屏。
 
+## 2026-12-30 · 第十步，桌面端 egui 本地 IPC 与 `graphite-mcp` 实时同画布协作（AOJIAO-10）
+
+基于 `develop`（`d486fe04b`）完成 AOJIAO-10，打通 `graphite-mcp` 与运行中 `desktop`（`egui`）编辑器的本地 Unix Domain Socket IPC 实时协作，全程对 `editor/` 与 `document/format/` 零侵入。[MCP 后端抽象](tools/graphite-mcp/src/backend.rs) · [桌面 IPC 监听](desktop/src/mcp_ipc.rs) · [桌面 Wrapper 调度](desktop/wrapper/src/mcp_ipc.rs) · [桌面事件循环接入](desktop/src/app.rs) · [4 步集成验收测试](tools/graphite-mcp/tests/e2e_desktop_ipc.py) · [MCP 文档](tools/graphite-mcp/README.md)
+
+- **`graphite-mcp` 异步后端抽象与双模式接入**：
+  - 抽离覆盖全部 22 个 MCP 工具的异步 `EngineBackend` trait，提供默认进程内 `HeadlessBackend` 与基于 Unix Domain Socket 的 `DesktopIpcBackend`（通过 `--connect <socket-or-discovery-json>` 与可选 `--token` 切换）。
+  - 结构化 `EngineError` 端到端透传 `SelectionError::Busy` 与 `SelectionError::StaleDocument` 错误码，客户端可清晰区分“画师正在拖动”与“拖动已提交导致版本过期”。
+- **`desktop/`（`egui`）薄 IPC 监听与主线程调度**：
+  - 新增 `--mcp-ipc [SOCKET_PATH]`、`--mcp-ipc-discovery <JSON_PATH>`、`--mcp-ipc-token <TOKEN>` 与 `--no-single-instance` 启动参数；socket 与发现文件 `{ pid, socketPath, token }` 均以 `0600` 权限创建并在退出时自动清理，支持 bearer token 校验与换行分隔 JSON 帧协议。
+  - tokio 监听协程收到请求后经 `AppEventScheduler`（`mpsc` + `EventLoopProxy::wake_up()`）唤醒 winit 主事件循环，在桌面主线程串行执行所有 `Editor` 读写与状态机等待（打开文档、`geometryPending` 结算、原子保存、PNG 导出与帧呈现），立即触发正常 `egui`/`wgpu` 重绘，并保持视口逻辑偏移换算准确。
+  - 在桌面呈现路径新增呈现计数与基于 `wgpu_executor.download_region` 的视口纹理 GPU 像素回读，用于真实校验桌面窗口已呈现的画布画面。
+
+### 验证结果
+
+- `cargo test --locked -j 4 -p graphite-mcp`：4 项单元测试全部通过（含新增 `desktop_ipc_client_preserves_busy_and_stale_document_errors`）。
+- `cargo test --locked -j 4 -p graphite-desktop --no-default-features --features ui_egui --lib`：30 项桌面单元测试全部通过。
+- `python3 tools/graphite-mcp/tests/e2e_mcp.py`：通过（3.87 s，无头 22 工具端到端零回归）。
+- `python3 tools/graphite-mcp/tests/e2e_desktop_ipc.py`：通过（2.48 s），以 18 层 `animation_sword_sample.graphite` 完整跑通 4 步桌面 egui 实时同画布验收：
+  1. 在桌面窗口打开短剑、选中 `blade`，确认 `hilt_core` 初始填色 `#3c2e68` 与桌面呈现视口像素一致；使用路径工具拖动剑尖并保持指针按下（`txStatus=Modified`）。
+  2. 拖动中经 IPC 修改 `hilt_core` 返回 `Busy`；释放指针提交拖动后用旧 `revision` + 新 `requestId` 发送修改返回 `StaleDocument`；两次拒绝均未改色且新增 0 条撤销记录（`historyLen=93` 不变）。
+  3. 读新版本并等待 `geometryPending` 清除、记录移动后剑尖坐标 `[28.0, -276.0]`；用新版本与新 `requestId` 改色为 `#ff3366`，等待桌面呈现后 GPU 像素回读确认 `hilt_core` 未遮挡内部像素变为 `#ff3366`，且剑尖坐标与 `selectedLayerIds` 保持不变。
+  4. 用原始 `requestId` 重放返回 `replayed: true`；桌面执行 1 次撤销恢复拖动后版本与 `#3c2e68` 呈现像素；再经 MCP `redo` 确认 `#ff3366` 在同一桌面窗口重新出现。
+

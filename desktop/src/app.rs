@@ -22,14 +22,22 @@ use crate::dirs;
 use crate::event::{AppEvent, AppEventScheduler};
 use crate::frame_clock::{FrameClock, FrameTick};
 use crate::input::{InputState, PressHold};
+use crate::mcp_ipc::{self, McpIpcConfig, McpIpcHandle, McpIpcRequest};
 use crate::persist;
 use crate::preferences;
 use crate::render::{RenderError, RenderState, ViewportBounds};
 use crate::spawner::TokioSpawner;
 use crate::ui::{InputEvent, Ui, UiBackend, UiCommand};
 use crate::window::Window;
-use crate::wrapper::messages::{DataTransfer, DesktopFrontendMessage, DesktopWrapperMessage, FrontendMessage, IngestAction, InputMessage};
+use crate::wrapper::mcp_ipc::{IpcDispatchOutcome, IpcError};
+use crate::wrapper::messages::{DataTransfer, DesktopFrontendMessage, DesktopWrapperMessage, FrontendMessage, IngestAction, InputMessage, SaveFileDialogContext};
 use crate::wrapper::{DesktopWrapper, FolderStore, MmapResourceStorage, WgpuContext, WgpuExecutor, WgpuFeatures};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use glam::{DVec2, UVec2};
+use std::collections::VecDeque;
+use std::io::Write as _;
+use tokio::sync::oneshot;
 
 mod frame_pacer;
 use frame_pacer::FramePacer;
@@ -67,8 +75,44 @@ pub(crate) struct App {
 	ui_startup_buffer: Vec<Vec<FrontendMessage>>,
 	preferences: preferences::DesktopPreferences,
 	launch_documents: Option<Vec<PathBuf>>,
+	async_runtime_handle: tokio::runtime::Handle,
+	mcp_ipc_handle: Option<McpIpcHandle>,
+	pending_mcp_requests: VecDeque<McpIpcRequest>,
+	active_mcp_ipc: Option<PendingMcpIpc>,
+	viewport_frames_bound: u64,
+	window_frames_presented: u64,
+	viewport_logical_offset: DVec2,
 	exiting: bool,
 	exit_reason: ExitReason,
+}
+
+struct PendingMcpIpc {
+	kind: PendingMcpKind,
+	reply: oneshot::Sender<Result<serde_json::Value, IpcError>>,
+}
+
+enum PendingMcpKind {
+	WaitOpen {
+		previous: Option<crate::wrapper::messages::DocumentId>,
+	},
+	WaitSnapshot,
+	WaitOutcome {
+		outcome: serde_json::Value,
+	},
+	WaitSave {
+		path: PathBuf,
+		saved_bytes: Option<usize>,
+	},
+	WaitExportPng {
+		path: Option<PathBuf>,
+		png_bytes: Option<Vec<u8>>,
+	},
+	WaitPresented {
+		expected_revision: String,
+		min_viewport_frame: u64,
+		min_presented_frame: u64,
+		sample_document_point: Option<DVec2>,
+	},
 }
 
 impl App {
@@ -83,6 +127,7 @@ impl App {
 		app_event_scheduler: AppEventScheduler,
 		preferences: preferences::DesktopPreferences,
 		launch_documents: Vec<PathBuf>,
+		mcp_ipc_config: Option<McpIpcConfig>,
 	) -> Self {
 		let ctrlc_app_event_scheduler = app_event_scheduler.clone();
 		ctrlc::set_handler(move || {
@@ -98,6 +143,15 @@ impl App {
 			.enable_all()
 			.build()
 			.expect("failed to construct tokio runtime");
+		let async_runtime_handle = async_runtime.handle().clone();
+
+		let mcp_ipc_handle = mcp_ipc_config.and_then(|config| match mcp_ipc::start(&async_runtime_handle, config, app_event_scheduler.clone()) {
+			Ok(handle) => Some(handle),
+			Err(err) => {
+				tracing::error!("Failed to start MCP IPC listener: {err}");
+				None
+			}
+		});
 
 		let resource_storage = MmapResourceStorage::new(dirs::app_resources_dir()).expect("Failed to initialize on-disk resource storage");
 
@@ -180,6 +234,13 @@ impl App {
 			ui_startup_buffer: Vec::new(),
 			preferences,
 			launch_documents: Some(launch_documents),
+			async_runtime_handle,
+			mcp_ipc_handle,
+			pending_mcp_requests: VecDeque::new(),
+			active_mcp_ipc: None,
+			viewport_frames_bound: 0,
+			window_frames_presented: 0,
+			viewport_logical_offset: DVec2::ZERO,
 			exiting: false,
 			exit_reason: ExitReason::Shutdown,
 		}
@@ -187,6 +248,7 @@ impl App {
 
 	pub(crate) fn run(mut self, mut event_loop: EventLoop) -> ExitReason {
 		event_loop.run_on_demand_ext().unwrap().run_app_on_demand(&mut self).unwrap();
+		drop(self.mcp_ipc_handle.take());
 		self.exit_reason
 	}
 
@@ -373,6 +435,9 @@ impl App {
 				filters,
 				context,
 			} => {
+				if self.try_intercept_mcp_save_dialog(&context) {
+					return;
+				}
 				let app_event_scheduler = self.app_event_scheduler.clone();
 				let (dialog, owner) = self.file_dialog();
 				let _ = thread::spawn(move || {
@@ -413,6 +478,7 @@ impl App {
 			}
 			DesktopFrontendMessage::UpdateViewportPhysicalBounds { x, y, width, height } => {
 				self.input_state.set_viewport_info(x, y, width, height, self.window_scale);
+				self.viewport_logical_offset = DVec2::new(x / self.window_scale, y / self.window_scale);
 
 				if let Some(render_state) = &mut self.render_state {
 					render_state.set_viewport_bounds(ViewportBounds { x, y, width, height });
@@ -554,6 +620,357 @@ impl App {
 	fn dispatch_desktop_wrapper_message(&mut self, message: DesktopWrapperMessage) {
 		let responses = self.desktop_wrapper.dispatch(message);
 		self.handle_desktop_frontend_messages(responses);
+		self.poll_active_mcp_ipc();
+	}
+
+	fn try_intercept_mcp_save_dialog(&mut self, context: &SaveFileDialogContext) -> bool {
+		match (&mut self.active_mcp_ipc, context) {
+			(
+				Some(PendingMcpIpc {
+					kind: PendingMcpKind::WaitSave { path, saved_bytes },
+					..
+				}),
+				SaveFileDialogContext::Document { content, .. },
+			) => {
+				let target_path = path.clone();
+				match write_file_atomically(&target_path, content) {
+					Ok(()) => {
+						*saved_bytes = Some(content.len());
+						let followups = self.desktop_wrapper.finish_ipc_save(Ok(target_path));
+						self.handle_desktop_frontend_messages(followups);
+					}
+					Err(error) => {
+						let err_msg = format!("Failed to write {}: {error}", target_path.display());
+						let followups = self.desktop_wrapper.finish_ipc_save(Err(err_msg.clone()));
+						self.handle_desktop_frontend_messages(followups);
+						if let Some(pending) = self.active_mcp_ipc.take() {
+							let _ = pending.reply.send(Err(IpcError::new("IoError", err_msg)));
+						}
+					}
+				}
+				true
+			}
+			(
+				Some(PendingMcpIpc {
+					kind: PendingMcpKind::WaitExportPng { path, png_bytes },
+					..
+				}),
+				SaveFileDialogContext::File { content },
+			) => {
+				let write_err = path
+					.as_ref()
+					.and_then(|dest| write_file_atomically(dest, content).err().map(|error| format!("Failed to write {}: {error}", dest.display())));
+				if let Some(err_msg) = write_err {
+					if let Some(pending) = self.active_mcp_ipc.take() {
+						let _ = pending.reply.send(Err(IpcError::new("IoError", err_msg)));
+					}
+					return true;
+				}
+				*png_bytes = Some(content.clone());
+				true
+			}
+			_ => false,
+		}
+	}
+
+	fn enqueue_mcp_ipc_request(&mut self, request: McpIpcRequest) {
+		self.pending_mcp_requests.push_back(request);
+		self.drain_mcp_ipc_queue();
+	}
+
+	fn drain_mcp_ipc_queue(&mut self) {
+		while self.active_mcp_ipc.is_none() {
+			let Some(req) = self.pending_mcp_requests.pop_front() else {
+				break;
+			};
+			self.start_mcp_ipc_request(req);
+		}
+	}
+
+	fn start_mcp_ipc_request(&mut self, req: McpIpcRequest) {
+		// Handle desktop-presentation / pixel-readback helper directly on the desktop host.
+		if req.method == "desktop_wait_presented" {
+			#[derive(serde::Deserialize)]
+			#[serde(rename_all = "camelCase", deny_unknown_fields)]
+			struct Args {
+				revision: Option<String>,
+				#[serde(default)]
+				require_fresh_frame: bool,
+				#[serde(default)]
+				sample_document_point: Option<[f64; 2]>,
+			}
+			let args: Args = match serde_json::from_value(req.params) {
+				Ok(a) => a,
+				Err(e) => {
+					let _ = req.reply.send(Err(IpcError::invalid_params(format!("Invalid arguments for desktop_wait_presented: {e}"))));
+					return;
+				}
+			};
+			let expected_revision = match args.revision {
+				Some(rev) => rev,
+				None => match self.desktop_wrapper.active_document_state() {
+					Some(state) => state.revision,
+					None => {
+						let _ = req.reply.send(Err(IpcError::new("NoDocument", "No active document")));
+						return;
+					}
+				},
+			};
+			let min_viewport_frame = if args.require_fresh_frame {
+				self.viewport_frames_bound + 1
+			} else {
+				self.viewport_frames_bound.max(1)
+			};
+			let min_presented_frame = if args.require_fresh_frame {
+				self.window_frames_presented + 1
+			} else {
+				self.window_frames_presented.max(1)
+			};
+			self.active_mcp_ipc = Some(PendingMcpIpc {
+				kind: PendingMcpKind::WaitPresented {
+					expected_revision,
+					min_viewport_frame,
+					min_presented_frame,
+					sample_document_point: args.sample_document_point.map(DVec2::from),
+				},
+				reply: req.reply,
+			});
+			self.kick_desktop_render();
+			self.poll_active_mcp_ipc();
+			return;
+		}
+
+		let dispatched = self.desktop_wrapper.dispatch_ipc(&req.method, req.params, self.viewport_logical_offset);
+		self.handle_desktop_frontend_messages(dispatched.frontend_messages);
+		match dispatched.outcome {
+			Ok(IpcDispatchOutcome::Immediate(value)) => {
+				let _ = req.reply.send(Ok(value));
+			}
+			Ok(IpcDispatchOutcome::WaitOpen { previous }) => {
+				self.active_mcp_ipc = Some(PendingMcpIpc {
+					kind: PendingMcpKind::WaitOpen { previous },
+					reply: req.reply,
+				});
+				self.kick_desktop_render();
+				self.poll_active_mcp_ipc();
+			}
+			Ok(IpcDispatchOutcome::WaitSnapshot) => {
+				self.active_mcp_ipc = Some(PendingMcpIpc {
+					kind: PendingMcpKind::WaitSnapshot,
+					reply: req.reply,
+				});
+				self.kick_desktop_render();
+				self.poll_active_mcp_ipc();
+			}
+			Ok(IpcDispatchOutcome::WaitOutcome(outcome)) => {
+				let outcome_val = match serde_json::to_value(outcome) {
+					Ok(v) => v,
+					Err(e) => {
+						let _ = req.reply.send(Err(IpcError::new("InternalError", e.to_string())));
+						return;
+					}
+				};
+				self.active_mcp_ipc = Some(PendingMcpIpc {
+					kind: PendingMcpKind::WaitOutcome { outcome: outcome_val },
+					reply: req.reply,
+				});
+				self.kick_desktop_render();
+				self.poll_active_mcp_ipc();
+			}
+			Ok(IpcDispatchOutcome::WaitSave { path }) => {
+				self.active_mcp_ipc = Some(PendingMcpIpc {
+					kind: PendingMcpKind::WaitSave { path, saved_bytes: None },
+					reply: req.reply,
+				});
+				self.poll_active_mcp_ipc();
+			}
+			Ok(IpcDispatchOutcome::WaitExportPng { path }) => {
+				self.active_mcp_ipc = Some(PendingMcpIpc {
+					kind: PendingMcpKind::WaitExportPng { path, png_bytes: None },
+					reply: req.reply,
+				});
+				let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
+				self.poll_active_mcp_ipc();
+			}
+			Err(err) => {
+				let _ = req.reply.send(Err(err));
+			}
+		}
+	}
+
+	fn kick_desktop_render(&mut self) {
+		self.frame_pacer.request_runtime_update();
+		let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
+		if let Some(window) = &self.window {
+			window.request_redraw();
+		}
+	}
+
+	fn poll_active_mcp_ipc(&mut self) {
+		let Some(mut pending) = self.active_mcp_ipc.take() else {
+			self.drain_mcp_ipc_queue();
+			return;
+		};
+
+		let state = self.desktop_wrapper.active_document_state();
+		match &mut pending.kind {
+			PendingMcpKind::WaitOpen { previous } => {
+				if state.as_ref().is_some_and(|s| Some(s.document_id) != *previous && s.storage_ready) {
+					pending.kind = PendingMcpKind::WaitSnapshot;
+					self.active_mcp_ipc = Some(pending);
+					self.kick_desktop_render();
+					self.poll_active_mcp_ipc();
+					return;
+				}
+				let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
+				self.active_mcp_ipc = Some(pending);
+			}
+			PendingMcpKind::WaitSnapshot => {
+				if state.as_ref().is_some_and(|s| !s.geometry_pending) {
+					let result = self
+						.desktop_wrapper
+						.ipc_document_snapshot()
+						.and_then(|snap| serde_json::to_value(snap).map_err(|e| IpcError::new("InternalError", e.to_string())));
+					let _ = pending.reply.send(result);
+					self.kick_desktop_render();
+					self.drain_mcp_ipc_queue();
+				} else {
+					let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
+					self.active_mcp_ipc = Some(pending);
+				}
+			}
+			PendingMcpKind::WaitOutcome { outcome } => {
+				if state.as_ref().is_some_and(|s| !s.geometry_pending) {
+					let result = self.desktop_wrapper.ipc_document_snapshot().map(|snap| {
+						let mut out = outcome.clone();
+						if let Some(obj) = out.as_object_mut() {
+							obj.insert("documentId".into(), serde_json::Value::String(snap.document_id));
+							obj.insert("revision".into(), serde_json::Value::String(snap.revision));
+							obj.insert("geometryPending".into(), serde_json::Value::Bool(snap.geometry_pending));
+						}
+						out
+					});
+					let _ = pending.reply.send(result);
+					self.kick_desktop_render();
+					self.drain_mcp_ipc_queue();
+				} else {
+					let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
+					self.active_mcp_ipc = Some(pending);
+				}
+			}
+			PendingMcpKind::WaitSave { path, saved_bytes } => {
+				if let Some(byte_length) = *saved_bytes {
+					let result = self.desktop_wrapper.ipc_document_snapshot().map(|snap| {
+						serde_json::json!({
+							"path": path.to_string_lossy(),
+							"byteLength": byte_length,
+							"documentId": snap.document_id,
+							"revision": snap.revision,
+						})
+					});
+					let _ = pending.reply.send(result);
+					self.drain_mcp_ipc_queue();
+				} else {
+					self.active_mcp_ipc = Some(pending);
+				}
+			}
+			PendingMcpKind::WaitExportPng { path, png_bytes } => {
+				if let Some(bytes) = png_bytes.take() {
+					let dims = png_dimensions(&bytes);
+					let result = self.desktop_wrapper.ipc_document_snapshot().map(|snap| {
+						serde_json::json!({
+							"pngBase64": BASE64_STANDARD.encode(&bytes),
+							"path": path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+							"width": dims.map(|(w, _)| w),
+							"height": dims.map(|(_, h)| h),
+							"documentId": snap.document_id,
+							"revision": snap.revision,
+						})
+					});
+					let _ = pending.reply.send(result);
+					self.drain_mcp_ipc_queue();
+				} else {
+					let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
+					self.active_mcp_ipc = Some(pending);
+				}
+			}
+			PendingMcpKind::WaitPresented {
+				expected_revision,
+				min_viewport_frame,
+				min_presented_frame,
+				sample_document_point,
+			} => {
+				let rev_ready = state.as_ref().is_some_and(|s| !s.geometry_pending && s.revision == *expected_revision);
+				let frame_ready = self.viewport_frames_bound >= *min_viewport_frame && self.window_frames_presented >= *min_presented_frame;
+				let viewport_texture = self.render_state.as_ref().and_then(RenderState::viewport_texture).cloned();
+
+				if rev_ready && frame_ready && let Some(texture) = viewport_texture {
+					let pixel_info = if let Some(doc_pt) = *sample_document_point {
+						match self.sample_viewport_pixel_at_document_point(&texture, doc_pt) {
+							Ok(info) => Some(info),
+							Err(err) => {
+								let _ = pending.reply.send(Err(err));
+								self.drain_mcp_ipc_queue();
+								return;
+							}
+						}
+					} else {
+						None
+					};
+					let state = state.unwrap();
+					let _ = pending.reply.send(Ok(serde_json::json!({
+						"documentId": state.document_id.0.to_string(),
+						"revision": state.revision,
+						"viewportFramesBound": self.viewport_frames_bound,
+						"windowFramesPresented": self.window_frames_presented,
+						"viewportSize": [texture.width(), texture.height()],
+						"pixel": pixel_info,
+					})));
+					self.drain_mcp_ipc_queue();
+				} else {
+					if !rev_ready || self.viewport_frames_bound < *min_viewport_frame {
+						let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
+					}
+					if let Some(window) = &self.window {
+						window.request_redraw();
+					}
+					self.active_mcp_ipc = Some(pending);
+				}
+			}
+		}
+	}
+
+	fn sample_viewport_pixel_at_document_point(&self, texture: &crate::wrapper::Texture, doc_point: DVec2) -> Result<serde_json::Value, IpcError> {
+		let viewport_pt = self.desktop_wrapper.document_point_to_viewport(doc_point)?;
+		let px = (viewport_pt.x * self.window_scale).round() as i64;
+		let py = (viewport_pt.y * self.window_scale).round() as i64;
+		let width = texture.width();
+		let height = texture.height();
+		if px < 0 || py < 0 || px >= width as i64 || py >= height as i64 {
+			return Err(IpcError::new(
+				"OutOfViewport",
+				format!(
+					"Document point ({:.2}, {:.2}) maps to viewport physical pixel ({px}, {py}) outside {}x{}",
+					doc_point.x, doc_point.y, width, height
+				),
+			));
+		}
+		let download = self.wgpu_executor.download_region(texture.clone(), UVec2::new(px as u32, py as u32), UVec2::new(1, 1));
+		let image = self
+			.async_runtime_handle
+			.block_on(download)
+			.map_err(|e| IpcError::new("ReadbackError", format!("Failed to read presented viewport texture: {e:?}")))?;
+		let (rgba, _, _) = image.to_flat_u8();
+		if rgba.len() < 4 {
+			return Err(IpcError::new("ReadbackError", "Downloaded viewport pixel buffer is empty"));
+		}
+		let [r, g, b, a] = [rgba[0], rgba[1], rgba[2], rgba[3]];
+		Ok(serde_json::json!({
+			"viewportLogical": [viewport_pt.x, viewport_pt.y],
+			"viewportPhysical": [px, py],
+			"rgba": [r, g, b, a],
+			"hex": format!("#{r:02x}{g:02x}{b:02x}"),
+		}))
 	}
 
 	fn send_or_queue_ui_message(&mut self, message: Vec<FrontendMessage>) {
@@ -578,13 +995,19 @@ impl App {
 				self.dispatch_input(released);
 			}
 			AppEvent::DesktopWrapperMessage(message) => self.dispatch_desktop_wrapper_message(message),
+			AppEvent::McpIpcRequest(request) => self.enqueue_mcp_ipc_request(request),
 			AppEvent::ViewportTexture { texture, updated } => {
 				self.frame_pacer.runtime_answered(updated, texture.is_some());
 				if let Some(texture) = texture
 					&& let Some(render_state) = self.render_state.as_mut()
 				{
 					render_state.bind_viewport_texture(texture);
+					self.viewport_frames_bound = self.viewport_frames_bound.wrapping_add(1);
+					if let Some(window) = &self.window {
+						window.request_redraw();
+					}
 				}
+				self.poll_active_mcp_ipc();
 			}
 			AppEvent::BeginFrame => {
 				// The system's own loop doesn't wake the app at the last frame's deadline, so it's checked here
@@ -838,7 +1261,9 @@ impl ApplicationHandler for App {
 					}
 
 					match render_state.render(window) {
-						Ok(_) => {}
+						Ok(_) => {
+							self.window_frames_presented = self.window_frames_presented.wrapping_add(1);
+						}
 						Err(RenderError::OutdatedUITextureError) => {
 							self.ui.send(UiCommand::Refresh);
 						}
@@ -848,6 +1273,7 @@ impl ApplicationHandler for App {
 						Err(other) => tracing::error!("Render error: {:?}", other),
 					}
 					self.frame_pacer.drawn();
+					self.poll_active_mcp_ipc();
 				}
 			}
 			WindowEvent::DragEntered { id, position } => {
@@ -995,4 +1421,33 @@ fn print_graphics_info(event_loop: &dyn ActiveEventLoop, window: &Window, render
 	}
 
 	println!("{}", lines.join("\n"));
+}
+
+fn write_file_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+	if let Some(parent) = path.parent()
+		&& !parent.as_os_str().is_empty()
+	{
+		std::fs::create_dir_all(parent)?;
+	}
+	let mut staging = path.as_os_str().to_owned();
+	let stamp = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+	staging.push(format!(".{}.{}.writing", std::process::id(), stamp));
+	let mut file = std::fs::File::create_new(&staging)?;
+	let written = file.write_all(bytes);
+	drop(file);
+	let result = written.and_then(|()| std::fs::rename(&staging, path));
+	if result.is_err() {
+		let _ = std::fs::remove_file(staging);
+	}
+	result
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+	const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+	if bytes.len() < 24 || &bytes[..8] != PNG_SIGNATURE {
+		return None;
+	}
+	let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+	let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+	Some((width, height))
 }
