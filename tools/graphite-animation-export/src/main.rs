@@ -1,5 +1,6 @@
 //! Graphite evaluates the saved layers once. Only B3 vector data crosses the runtime boundary.
 mod artwork;
+mod project;
 mod skin;
 
 use animation_asset::{Asset, AssetCodec, Attachment, Binary, Clip, Definition, Instance, Joint, MeshCache, Morph, Parameter, Slot, Socket, SurfaceSocket, Transform, VERSION};
@@ -12,11 +13,12 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Compile a layered .graphite project and a JSON animation manifest into a G2DA binary.
+/// Export embedded animation or supply a legacy JSON manifest between PROJECT and OUTPUT.
 #[derive(Parser)]
+#[command(allow_missing_positional = true)]
 struct Args {
 	project: PathBuf,
-	manifest: PathBuf,
+	manifest: Option<PathBuf>,
 	output: PathBuf,
 }
 
@@ -116,31 +118,43 @@ impl Source {
 }
 
 impl Manifest {
-	fn encode(self, art: &Artwork) -> Result<Vec<u8>> {
+	fn build(self, art: &Artwork) -> Result<Asset> {
 		let definitions = self.definitions.into_iter().map(|source| source.build(art)).collect::<Result<_>>()?;
-		let player = Player::compile(Asset {
+		Ok(Asset {
 			version: VERSION,
 			ticks_per_second: self.ticks_per_second,
 			root: self.root,
 			definitions,
-		})?;
-		let bytes = Binary::encode(player.asset())?;
-		// Validate the delivered precision too. Distinct scalar keys can coincide after f32 conversion.
-		Player::compile(Binary::decode(&bytes)?)?;
-		Ok(bytes)
+		})
 	}
+}
+
+fn encode(asset: Asset) -> Result<Vec<u8>> {
+	let player = Player::compile(asset)?;
+	let bytes = Binary::encode(player.asset())?;
+	// Validate the delivered precision too. Distinct scalar keys can coincide after f32 conversion.
+	Player::compile(Binary::decode(&bytes)?)?;
+	Ok(bytes)
 }
 
 async fn run() -> Result<()> {
 	let args = Args::parse();
-	if let Ok(output) = args.output.canonicalize()
-		&& (output == args.project.canonicalize()? || output == args.manifest.canonicalize()?)
-	{
-		return Err("output must be different from the project and manifest".into());
+	if let Ok(output) = args.output.canonicalize() {
+		for input in std::iter::once(&args.project).chain(&args.manifest) {
+			if output == input.canonicalize()? {
+				return Err("output must be different from the project and manifest".into());
+			}
+		}
 	}
-	let manifest: Manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
-	let artwork = Artwork::open(&args.project).await?;
-	let bytes = manifest.encode(&artwork)?;
+	let mut doc = graphene_cli::open_document(&args.project, true).await?;
+	let asset = if let Some(path) = args.manifest {
+		let manifest: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
+		manifest.build(&Artwork::evaluate(doc).await?)?
+	} else {
+		let animation = std::mem::take(&mut doc.animation);
+		project::build(&animation, doc).await?
+	};
+	let bytes = encode(asset)?;
 	let directory = args.output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
 	std::fs::create_dir_all(directory)?;
 	let mut staging = tempfile::NamedTempFile::new_in(directory)?;
