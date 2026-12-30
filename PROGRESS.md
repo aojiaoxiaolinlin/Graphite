@@ -332,3 +332,23 @@ JSONL
 
 下一轮以共享元件、时间轴创作和 Bevy 接入为主线。已合入的独立播放器提供取样对照，编辑器导出与游戏画面的一致性留给下一轮验证。[近期路线与并行分工](ROADMAP-NEXT.md) · [动画创作设计](node-graph/rfcs/2d-animation.md) · [运行时使用说明](animation-runtime/README.md)
 
+## 2026-12-30 · 第九步，AI 角色/道具分层出图闭环测试与动画友好 `.graphite` 样例（AOJIAO-7）
+
+基于 `develop`（`fdec20af`）完成 AOJIAO-7，通过标准 stdio JSON-RPC 2.0 驱动 `graphite-mcp` 跑通面向动画管线的 AI 角色/道具分层出图与质量验收闭环，并沉淀可复现出图剧本、标准图层命名约定文档与 `.graphite` 样例夹具供轨道 B4 直接消费。[动画分层命名约定](tools/graphite-mcp/examples/ANIMATION_LAYER_CONVENTIONS.md) · [MCP 自动出图与验收脚本](tools/graphite-mcp/examples/generate_animation_sample.py) · [标准样例工程](tools/graphite-mcp/examples/animation_sword_sample.graphite) · [MCP 文档](tools/graphite-mcp/README.md)
+
+- **标准动画友好分层 `.graphite` 样例（18 层、3 大语义分组）**：
+  - `glow` 组：`flame`（四色标线性渐变 + `Screen` 混合 + `opacity: 0.88`）与 `glow_aura`（径向渐变 + `Screen` 混合）；
+  - `sword` 组：`guard`（`Boolean Operation` 布尔减法镂空菱形护手 + 金色线性渐变）、`blade_fuller`、`blade`（三色标金属线性渐变 + 贝塞尔剑尖精修）、`hilt_wrap`（原生 `Repeat Array` 程序化缠带）、`hilt_core` 与 `pommel`（径向渐变剑首）；
+  - `arm` 组：`smear`（独立手绘夸张挥剑替换帧，半透明 `Screen` 渐变弧）与 `sleeve` 子组（`sleeve_cuff`、`sleeve_cloth`、`forearm`）。
+- **多轮增量修改与协议安全闭环**：
+  - 单事务 `apply_document_batch`（`clientId` / `$ref`）原子起稿并校验 `requestId` 幂等重放；
+  - 第一轮增量精修通过 `edit_layer_parameters` 动态调整 `hilt_wrap` 的 `Repeat Array` 参数（`Count: 5 → 7`，`Direction: [0, 96] → [0, 108]`），并验证旧 `revision` 写冲突保护与画师选区保持；
+  - 第二轮增量精修通过 `edit_layers` 拉长 `blade` 剑尖并调整两侧三次贝塞尔刃线，同时调优 `flame` 渐变色标与透明度，随后验证单步 `undo`/`redo` 像素逐字节一致；
+  - 导出全局图（`435×494`）与 6 组局部裁剪预览（`arm`、`sleeve`、`smear`、`sword`、`glow`、`hilt_wrap`），内置纯标准库 PNG 解码器自动校验尺寸、非空 Alpha 覆盖率与色阶丰富度，并验证 `.graphite` 保存重开后全部 18 层树形结构、程序化参数、渐变/透明度/混合模式、路径锚点与渲染 PNG 逐字节一致。
+
+### 验证结果
+
+- `cargo test --locked -j 4 -p graphite-mcp`：3 项单元测试全部通过。
+- `python3 tools/graphite-mcp/tests/e2e_mcp.py`：通过（2.54 s）。
+- `python3 tools/graphite-mcp/examples/generate_animation_sample.py --output ../aojiao7-output`：通过（5.32 s），产出 `animation_sword_sample.graphite`（18,495 字节）、全局与 6 组部件 PNG 预览及 `manifest.json`；人工目视核查 `01_initial_draft.png`、`03_refined_final.png`、`part_sword.png`、`part_arm.png`、`part_glow.png` 与 `part_hilt_wrap.png`，护手布尔镂空、程序化缠带、渐变剑身、半透明剑光与袖口手臂层次清晰无裁切或花屏。
+
