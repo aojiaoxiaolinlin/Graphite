@@ -4230,6 +4230,9 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 				.input_from_connector(&InputConnector::node_at_index(*node_id, index), network_path)
 				.is_some_and(|stored_input| match stored_input {
 					NodeInput::Value { tagged_value, .. } => match &**tagged_value {
+						// Extend is polymorphic. A symbol's empty Graphic[] base selects its graphical
+						// overload, even though the catalog lists String[] as the first overload.
+						TaggedValue::TypeDefault(ty) if reference == DefinitionIdentifier::ProtoNode(graphene_std::graphic::extend::IDENTIFIER) && *ty == list!(graphene_std::Graphic) => false,
 						TaggedValue::TypeDefault(stored_type) if matches!(stored_type, Type::List(_)) && !tagged_value.is_no_paint() => {
 							!matches!(definition_input, NodeInput::Value { tagged_value, .. } if matches!(&**tagged_value, TaggedValue::TypeDefault(definition_type) if definition_type == stored_type))
 						}

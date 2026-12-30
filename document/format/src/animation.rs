@@ -8,7 +8,7 @@ pub use time::{FrameRate, Tick, TimeError, Timebase};
 use crate::{Error, Gdd, Layout};
 use document_graph_storage::{AttributeDelta, RegistryDelta, Value};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 /// Project animation schema, independent of both the GDD container and the G2DA delivery format.
@@ -27,6 +27,9 @@ pub struct ClipId(pub u64);
 pub struct Definition {
 	pub name: String,
 	pub origin: [f64; 2],
+	/// Editable source group in the document network. Metadata-only definitions predate this binding.
+	#[serde(default, rename = "layerId", skip_serializing_if = "Option::is_none")]
+	pub layer_id: Option<u64>,
 }
 
 /// Scale about the definition's origin, rotate, then translate into the parent space.
@@ -55,6 +58,15 @@ pub struct Instance {
 	pub clip_id: Option<ClipId>,
 	#[serde(default)]
 	pub transform: LocalTransform,
+	/// The layer carrying this placement, independent of the public instance ID.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub layer_id: Option<u64>,
+	/// None for scene placements. A placement inside a definition adds an edge to the reference graph.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub parent_definition_id: Option<DefinitionId>,
+	/// Instance-local multiplier applied to the whole group after evaluating its contents.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub opacity: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
@@ -104,6 +116,14 @@ pub enum AnimationError {
 	MissingClip(InstanceId, ClipId),
 	#[error("Clip {1:?} does not belong to the definition of instance {0:?}")]
 	WrongOwner(InstanceId, ClipId),
+	#[error("Instance {0:?} references missing parent definition {1:?}")]
+	MissingParent(InstanceId, DefinitionId),
+	#[error("Invalid or multiply bound symbol layer {0}")]
+	InvalidLayer(u64),
+	#[error("Invalid opacity for instance {0:?}")]
+	InvalidOpacity(InstanceId),
+	#[error("Symbol reference cycle: {0}")]
+	ReferenceCycle(String),
 }
 
 impl Animation {
@@ -128,14 +148,64 @@ impl Animation {
 				return Err(AnimationError::ClipOwner(id, clip.definition_id));
 			}
 		}
+		let mut edges = BTreeMap::<DefinitionId, Vec<DefinitionId>>::new();
+		let mut layers = BTreeSet::new();
+		for layer in self.definitions.values().filter_map(|d| d.layer_id).chain(self.instances.values().filter_map(|i| i.layer_id)) {
+			if layer == 0 || layer == u64::MAX || !layers.insert(layer) {
+				return Err(AnimationError::InvalidLayer(layer));
+			}
+		}
 		for (&id, instance) in &self.instances {
 			if !self.definitions.contains_key(&instance.definition_id) {
 				return Err(AnimationError::MissingDefinition(id, instance.definition_id));
+			}
+			if instance.opacity.is_some_and(|opacity| !(0.0..=1.0).contains(&opacity)) {
+				return Err(AnimationError::InvalidOpacity(id));
+			}
+			if let Some(parent) = instance.parent_definition_id {
+				if !self.definitions.contains_key(&parent) {
+					return Err(AnimationError::MissingParent(id, parent));
+				}
+				edges.entry(parent).or_default().push(instance.definition_id);
 			}
 			if let Some(clip_id) = instance.clip_id {
 				let clip = self.clips.get(&clip_id).ok_or(AnimationError::MissingClip(id, clip_id))?;
 				if clip.definition_id != instance.definition_id {
 					return Err(AnimationError::WrongOwner(id, clip_id));
+				}
+			}
+		}
+		self.validate_references(&edges)
+	}
+
+	/// Walk iteratively so a deep project cannot exhaust the call stack. A repeated child only
+	/// closes a cycle when it occurs on the active path, not in a previously visited branch.
+	fn validate_references(&self, edges: &BTreeMap<DefinitionId, Vec<DefinitionId>>) -> Result<(), AnimationError> {
+		let mut finished = BTreeSet::new();
+		let mut active = BTreeMap::new();
+		let mut path = Vec::new();
+		for &root in edges.keys() {
+			let mut stack = vec![(root, false)];
+			while let Some((id, leaving)) = stack.pop() {
+				if leaving {
+					path.pop();
+					active.remove(&id);
+					finished.insert(id);
+					continue;
+				}
+				if finished.contains(&id) {
+					continue;
+				}
+				if let Some(&start) = active.get(&id) {
+					path.push(id);
+					let chain = path[start..].iter().map(|id| format!("{} [{}]", self.definitions[id].name, id.0)).collect::<Vec<_>>();
+					return Err(AnimationError::ReferenceCycle(chain.join(" -> ")));
+				}
+				active.insert(id, path.len());
+				path.push(id);
+				stack.push((id, true));
+				if let Some(children) = edges.get(&id) {
+					stack.extend(children.iter().rev().map(|&child| (child, false)));
 				}
 			}
 		}
@@ -151,11 +221,17 @@ impl Animation {
 		self.timebase.hash(state);
 		for (id, definition) in &self.definitions {
 			(id, &definition.name, definition.origin.map(f64::to_bits)).hash(state);
+			if let Some(layer) = definition.layer_id {
+				layer.hash(state);
+			}
 		}
 		for (id, instance) in &self.instances {
 			let transform = instance.transform;
 			(id, instance.definition_id, instance.clip_id).hash(state);
 			(transform.translation.map(f64::to_bits), transform.rotation.to_bits(), transform.scale.map(f64::to_bits)).hash(state);
+			if instance.layer_id.is_some() || instance.parent_definition_id.is_some() || instance.opacity.is_some() {
+				(instance.layer_id, instance.parent_definition_id, instance.opacity.map(f64::to_bits)).hash(state);
+			}
 		}
 		self.clips.hash(state);
 	}
@@ -191,6 +267,31 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn migration_reports_only_the_closed_part_of_a_nested_reference_chain() {
+		let mut value = serde_json::json!({
+			"version": VERSION, "ticksPerSecond": 24000, "fps": {"p":24, "q":1}, "clips": {},
+			"definitions": {
+				"1": {"name":"Scene", "origin":[0, 0]},
+				"2": {"name":"Hand", "origin":[0, 0]},
+				"3": {"name":"Sword", "origin":[0, 120]},
+				"4": {"name":"Glow", "origin":[0, 0]}
+			},
+			"instances": {
+				"11": {"parentDefinitionId":1, "definitionId":2},
+				"12": {"parentDefinitionId":2, "definitionId":3},
+				"13": {"parentDefinitionId":3, "definitionId":4},
+				"14": {"parentDefinitionId":1, "definitionId":3}
+			}
+		});
+		Animation::migrate(Some(value.clone())).unwrap();
+		for (target, expected) in [(2, "Hand [2] -> Sword [3] -> Glow [4] -> Hand [2]"), (4, "Glow [4] -> Glow [4]")] {
+			value["instances"]["15"] = serde_json::json!({"parentDefinitionId":4, "definitionId":target});
+			let error = Animation::migrate(Some(value.clone())).unwrap_err();
+			assert!(matches!(error, AnimationError::ReferenceCycle(chain) if chain == expected));
+		}
+	}
+
+	#[test]
 	fn stable_ids_and_optional_clip_references() {
 		let mut animation = Animation::default();
 		let sword = DefinitionId(u64::MAX);
@@ -203,6 +304,9 @@ mod tests {
 				definition_id: sword,
 				clip_id: None,
 				transform: LocalTransform::default(),
+				layer_id: None,
+				parent_definition_id: None,
+				opacity: None,
 			},
 		);
 		assert!(matches!(animation.validate(), Err(AnimationError::MissingDefinition(..))));
@@ -211,6 +315,7 @@ mod tests {
 			Definition {
 				name: "Sword".into(),
 				origin: [0., 1.],
+				layer_id: None,
 			},
 		);
 		let stored = serde_json::to_value(&animation).unwrap();
@@ -229,7 +334,14 @@ mod tests {
 			},
 		);
 		assert!(matches!(animation.validate(), Err(AnimationError::ClipOwner(..))));
-		animation.definitions.insert(hand, Definition { name: "Hand".into(), origin: [0.; 2] });
+		animation.definitions.insert(
+			hand,
+			Definition {
+				name: "Hand".into(),
+				origin: [0.; 2],
+				layer_id: None,
+			},
+		);
 		assert!(matches!(animation.validate(), Err(AnimationError::WrongOwner(..))));
 	}
 }
