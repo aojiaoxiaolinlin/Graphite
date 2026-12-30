@@ -2,6 +2,8 @@
 mod fixture;
 #[path = "project/geometry.rs"]
 mod geometry;
+#[path = "project/sleeve.rs"]
+mod sleeve;
 
 use animation_asset::{AssetCodec, Binary, Value};
 use animation_player::{Frame, Player};
@@ -159,12 +161,16 @@ fn public_ids(studio: &Studio, player: &Player, swing: &Swing) {
 
 #[test]
 fn edited_swing_matches_the_reopened_editor() {
+	run_editor_test(edited_swing);
+}
+
+fn run_editor_test<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
 	// The unoptimized editor and its graph evaluator exceed libtest's 2 MiB stack.
 	std::thread::Builder::new()
 		.stack_size(8 * 1024 * 1024)
-		.spawn(|| {
+		.spawn(move || {
 			let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-			runtime.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(90), edited_swing()).await.unwrap() });
+			runtime.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(90), test()).await.unwrap() });
 		})
 		.unwrap()
 		.join()

@@ -26,6 +26,7 @@ fn channel(track: &doc::Channel) -> asset::Channel {
 		Target::Joint { joint, property: p } => (joint.clone(), property(*p)),
 		Target::Instance { instance, property: p } => (placement_joint(*instance), property(*p)),
 		Target::Parameter { instance, name } => (instance.0.to_string(), name.clone()),
+		Target::Morph { slot, name } => (slot.clone(), name.clone()),
 	};
 	asset::Channel {
 		sampler,

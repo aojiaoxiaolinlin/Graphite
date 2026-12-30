@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 mod hash;
+mod skin;
+pub use skin::*;
 #[cfg(test)]
 mod tests;
 mod validate;
@@ -65,7 +67,7 @@ pub struct Joint {
 	pub rest: LocalTransform,
 }
 
-#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Slot {
 	pub id: String,
@@ -73,6 +75,9 @@ pub struct Slot {
 	pub default_attachment: Option<String>,
 	/// Attachment name to editable layer ID. A null layer represents a logical drawing.
 	pub attachments: BTreeMap<String, Option<u64>>,
+	/// Keyed by attachment, since a replacement drawing can have entirely different topology.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub deformations: BTreeMap<String, Deformation>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -152,6 +157,7 @@ pub enum Target {
 	Joint { joint: String, property: Property },
 	Instance { instance: InstanceId, property: Property },
 	Parameter { instance: InstanceId, name: String },
+	Morph { slot: String, name: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Hash, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -233,6 +239,8 @@ pub enum TimelineError {
 	Mapping(ClipId, InstanceId),
 	#[error("Invalid marker {1} in {0:?}")]
 	Marker(ClipId, String),
+	#[error("Invalid {kind} for attachment '{attachment}'")]
+	Deformation { attachment: String, kind: &'static str },
 }
 
 impl TimelineError {

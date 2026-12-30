@@ -6,7 +6,7 @@ use crate::artwork::Artwork;
 use crate::procedural_bake::{DiagnosticReport, ProceduralBakeReport, SharedGeometryPool, analyze_animation, analyze_network};
 use animation_asset as asset;
 use animation_player::DVec2;
-use document_format::animation::{Animation, DefinitionId, InstanceId, LocalTransform, Parameter, ParameterValue, Target};
+use document_format::animation::{Animation, DefinitionId, Deformation, InstanceId, LocalTransform, Parameter, ParameterValue, Target};
 use graph_craft::document::{NodeId, NodeInput};
 use graphene_cli::OpenedDocument;
 use graphene_std::Graphic;
@@ -38,6 +38,7 @@ pub async fn build(animation: &Animation, doc: OpenedDocument) -> Result<asset::
 }
 
 pub async fn build_with_report(animation: &Animation, mut doc: OpenedDocument) -> Result<(asset::Asset, ProceduralBakeReport)> {
+	animation.validate()?;
 	if animation.definitions.is_empty() {
 		return Err("no embedded definitions, supply a JSON animation manifest for a layered drawing".into());
 	}
@@ -121,6 +122,9 @@ pub async fn build_with_report(animation: &Animation, mut doc: OpenedDocument) -
 		};
 		place(animation, parent, id)?;
 	}
+	for output in definitions.values_mut() {
+		crate::skin::include_placement_joints(output);
+	}
 	timeline::populate(animation, &mut definitions, &mut scene, &hidden)?;
 	let mut definitions: Vec<_> = definitions.into_values().collect();
 	let root = if scene.instances.is_empty() {
@@ -164,10 +168,13 @@ fn definition(animation: &Animation, id: DefinitionId, art: &Artwork, geometry_p
 	let rig = &definition.rig;
 	let mut output = empty_definition(id.0.to_string());
 	output.parameters = rig.parameters.iter().map(|(name, &p)| parameter(name.clone(), p, p.default_value())).collect();
+	// Skin rows and inverse binds address the original joint order, including terminal joints.
+	let skinned = rig.slots.iter().flat_map(|slot| slot.deformations.values()).any(|binding| binding.skin.is_some());
 	for joint in &rig.joints {
 		// The editor represents the sword tip as a terminal joint. Publish the same
 		// transform as a socket unless other joints or slots need it as a joint.
 		if joint.id == "tip"
+			&& !skinned
 			&& let Some(parent) = &joint.parent
 			&& !rig.joints.iter().any(|j| j.parent.as_ref() == Some(&joint.id))
 			&& !rig.slots.iter().any(|s| s.joint.as_ref() == Some(&joint.id))
@@ -194,8 +201,10 @@ fn definition(animation: &Animation, id: DefinitionId, art: &Artwork, geometry_p
 	for slot in &rig.slots {
 		let mut attachments = Vec::new();
 		for (name, &layer) in &slot.attachments {
-			let consumer = format!("def:{}/slot:{}/att:{name}", id.0, slot.id);
-			let drawing = attachment(art, definition.layer_id, layer, name, &consumer, geometry_pool, diagnostics).map_err(|e| format!("slot '{}' attachment '{name}': {e}", slot.id))?;
+			let mut drawing = attachment(art, definition.layer_id, layer, name, slot.deformations.get(name), diagnostics).map_err(|e| format!("slot '{}' attachment '{name}': {e}", slot.id))?;
+			if layer.is_some() {
+				geometry_pool.register(layer, format!("def:{}/slot:{}/att:{name}", id.0, slot.id), &mut drawing);
+			}
 			attachments.push(drawing);
 		}
 		output.slots.push(asset::Slot {
@@ -210,8 +219,8 @@ fn definition(animation: &Animation, id: DefinitionId, art: &Artwork, geometry_p
 		&& let Some(layer) = definition.layer_id
 	{
 		let name = layer.to_string();
-		let consumer = format!("def:{}/layer:{layer}", id.0);
-		let drawing = attachment(art, Some(layer), Some(layer), &name, &consumer, geometry_pool, diagnostics)?;
+		let mut drawing = attachment(art, Some(layer), Some(layer), &name, None, diagnostics)?;
+		geometry_pool.register(Some(layer), format!("def:{}/layer:{layer}", id.0), &mut drawing);
 		output.slots.push(asset::Slot {
 			id: format!("layer/{layer}"),
 			joint: None,
@@ -223,15 +232,7 @@ fn definition(animation: &Animation, id: DefinitionId, art: &Artwork, geometry_p
 	Ok(output)
 }
 
-fn attachment(
-	art: &Artwork,
-	source: Option<u64>,
-	layer: Option<u64>,
-	name: &str,
-	consumer: &str,
-	geometry_pool: &mut SharedGeometryPool,
-	diagnostics: &mut DiagnosticReport,
-) -> Result<asset::Attachment> {
+fn attachment(art: &Artwork, source: Option<u64>, layer: Option<u64>, name: &str, binding: Option<&Deformation>, diagnostics: &mut DiagnosticReport) -> Result<asset::Attachment> {
 	let mut drawing = asset::Attachment {
 		id: name.into(),
 		points: Vec::new(),
@@ -244,7 +245,10 @@ fn attachment(
 	if let Some(layer) = layer {
 		let source = source.ok_or_else(|| format!("attachment layer {layer} has no source group"))?;
 		art.extract_id_with_diagnostics(source, layer, &mut drawing, Some(diagnostics))?;
-		geometry_pool.register(Some(layer), consumer, &mut drawing);
+	}
+	// Bind original pool indices before shared geometry compaction remaps the drawing.
+	if let Some(binding) = binding {
+		crate::skin::bind_attachment(binding, &mut drawing)?;
 	}
 	Ok(drawing)
 }

@@ -34,10 +34,72 @@ fn optional_v1_fields_round_trip_and_hidden_exposures_must_be_explicit() {
 	let output = Value::from(delta.value.unwrap());
 	assert_eq!(output["clips"]["2"], input["clips"]["2"]);
 	assert!(output["definitions"]["2"].get("rig").is_none());
+	assert!(output["definitions"]["1"]["rig"]["slots"][0].get("deformations").is_none());
 	assert!(output["instances"]["1"].get("overrides").is_none());
 	assert_eq!(Animation::migrate(Some(output)).unwrap(), animation);
 	input["clips"]["1"]["exposures"][0].as_object_mut().unwrap().remove("attachment");
 	assert!(matches!(Animation::migrate(Some(input)), Err(AnimationError::Invalid(_))));
+}
+
+fn bound() -> Value {
+	let mut input = project();
+	input["definitions"]["1"]["rig"]["slots"][0]["deformations"] = json!({"b": {
+		"pointCount": 2,
+		"skin": {
+			"inverseBind": [[1,0,0,1,-10,0],[1,0,0,1,0,0]],
+			"weights": [[{"joint":0,"weight":1}], [{"joint":0,"weight":0.75},{"joint":1,"weight":0.25}]]
+		},
+		"morphs":[{"name":"fold","offsets":[{"point":1,"delta":[2,-3]}]}]
+	}});
+	input["clips"]["1"]["channels"][0]["target"] = json!({"kind":"morph","slot":"art","name":"fold"});
+	input
+}
+
+#[test]
+fn skin_survives_v1_json_and_attribute_storage_and_changes_the_revision() {
+	let animation = Animation::migrate(Some(bound())).unwrap();
+	let json = serde_json::to_vec(&animation).unwrap();
+	assert_eq!(Animation::migrate(Some(serde_json::from_slice(&json).unwrap())).unwrap(), animation);
+	let delta = animation.attribute_delta().unwrap();
+	assert_eq!(Animation::migrate(Some(delta.value.unwrap().into())).unwrap(), animation);
+	let revision = |animation: &Animation| {
+		let mut state = std::collections::hash_map::DefaultHasher::new();
+		animation.hash_into(&mut state);
+		state.finish()
+	};
+	let mut changed = animation.clone();
+	let rig = &mut changed.definitions.get_mut(&DefinitionId(1)).unwrap().rig;
+	rig.slots[0].deformations.get_mut("b").unwrap().morphs[0].offsets[0].delta[0] += 1.;
+	assert_ne!(revision(&animation), revision(&changed));
+}
+
+#[test]
+fn reject_mismatched_skins_morphs_and_nonfinite_bindings() {
+	for (path, invalid) in [
+		("/pointCount", json!(1)),
+		("/skin/inverseBind", json!([])),
+		("/skin/inverseBind/1", json!([1, 2, 2, 4, 0, 0])),
+		("/skin/weights/0", json!([])),
+		("/skin/weights/1/0/weight", json!(0.74)),
+		("/skin/weights/1/0/joint", json!(1)),
+		("/skin/weights/1/0/joint", json!(2)),
+		("/skin/weights/1", json!([{"joint":0,"weight":-1},{"joint":1,"weight":2}])),
+		("/morphs/0/name", json!("missing")),
+		("/morphs/0/offsets/0/point", json!(2)),
+		("/morphs/0/offsets", json!([{"point":1,"delta":[2,1]},{"point":1,"delta":[3,1]}])),
+	] {
+		let mut input = bound();
+		*input["definitions"]["1"]["rig"]["slots"][0]["deformations"]["b"].pointer_mut(path).unwrap() = invalid;
+		assert!(Animation::migrate(Some(input)).is_err(), "accepted {path}");
+	}
+	let mut animation = Animation::migrate(Some(bound())).unwrap();
+	let rig = &mut animation.definitions.get_mut(&DefinitionId(1)).unwrap().rig;
+	let data = rig.slots[0].deformations.get_mut("b").unwrap();
+	data.skin.as_mut().unwrap().weights[0][0].weight = f64::NAN;
+	assert!(data.validate("b", 2).is_err());
+	data.skin.as_mut().unwrap().weights[0][0].weight = 1.;
+	data.morphs[0].offsets[0].delta[1] = f64::INFINITY;
+	assert!(animation.attribute_delta().is_err());
 }
 
 #[test]

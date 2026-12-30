@@ -58,7 +58,7 @@ impl Studio {
 		studio
 	}
 
-	async fn settle(&mut self) {
+	pub(super) async fn settle(&mut self) {
 		loop {
 			if let Ok(snapshot) = self.editor.document_snapshot() {
 				if snapshot.geometry_pending {
@@ -106,7 +106,7 @@ impl Studio {
 		assert_eq!(&before, self.editor.read_timeline().unwrap().animation);
 	}
 
-	fn request<T: serde::de::DeserializeOwned>(&self, mut body: Value) -> T {
+	pub(super) fn request<T: serde::de::DeserializeOwned>(&self, mut body: Value) -> T {
 		let snapshot = self.editor.document_snapshot().unwrap();
 		body["documentId"] = json!(snapshot.document_id);
 		body["revision"] = json!(snapshot.revision);
