@@ -1,6 +1,6 @@
 # `graphite-mcp` — Graphite Standard MCP Server
 
-`graphite-mcp` is a standalone stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that exposes Graphite's headless native vector engine over JSON-RPC 2.0. It enables multimodal AI models and coding agents to create, inspect, refine, preview, undo/redo, and save native `.graphite` vector projects without altering the artist's selection or modifying `editor/` core internals.
+`graphite-mcp` is a standalone stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that exposes Graphite's headless native vector engine over JSON-RPC 2.0. AI models and coding agents can create, inspect, refine, preview and save native `.graphite` projects, undo or redo edits, and target layers by ID while preserving the artist's selection.
 
 ## Building
 
@@ -65,7 +65,10 @@ Or in project-level `.mcp.json`:
 
 ## Available MCP Tools
 
+The server advertises 22 tools and their input schemas through `tools/list`. Each row lists the top-level arguments for one tool. A trailing `?` marks an optional argument. [Tool definitions](src/schema.rs) · [Discovery and editing tests](tests/e2e_mcp.py)
+
 ### Session Lifecycle
+
 | Tool | Key Arguments | Description |
 | --- | --- | --- |
 | `new_document` | `name?` | Create a new blank `.graphite` document in the active session and return `DocumentSnapshot`. |
@@ -73,33 +76,39 @@ Or in project-level `.mcp.json`:
 | `save_document` | `path` | Save the active document atomically to a local `.graphite` file. |
 
 ### Non-Intrusive Inspection (Zero Selection Mutation)
+
 | Tool | Key Arguments | Description |
 | --- | --- | --- |
-| `read_document` | _(none)_ | Return `documentId`, `revision`, `geometryPending`, `selectedLayerIds`, and full layer tree (`kind`, `depth`, `panelIndex`, `parentId`, `childIds`, `documentBounds`, `viewportBounds`, `fill`, `stroke`, `canSetFill`/`canSetStroke`/`canTransform`/`canEditPath`). |
+| `read_document` | _(none)_ | Return `documentId`, `revision`, `geometryPending`, `selectedLayerIds` and the full `layers` array in layer-panel order. |
 | `read_layers` | `documentId?`, `revision?`, `layerIds?` | Read all layers or a subset by ID with optional version assertion. |
 | `read_paths` | `documentId`, `revision`, `layerIds` | Read native path anchors (`id`, `position`) and segments (`id`, `startId`, `endId`, `beginsPath`, `controls`) in document coordinates. |
-| `read_layer_parameters` | `documentId`, `revision`, `layerIds` | Read structured procedural and parametric node parameters (`index`, `name`, `valueType`, `value`, `editable`, `reason`) along each target layer's horizontal chain. |
+| `read_layer_parameters` | `documentId`, `revision`, `layerIds` | Return each layer's nodes with `nodeId`, `name`, `reference`, `editable` and parameters. Each parameter includes `index`, `name`, `valueType`, `value`, `editable` and an optional `reason`. |
+
+Each layer includes hierarchy fields (`kind`, `depth`, `panelIndex`, `parentId`, `childIds`), bounds (`documentBounds`, `viewportBounds`), styles (`fill`, `stroke`, `opacity`, `blendMode`) and `proceduralNodes`. Check `canSetFill`, `canSetStroke`, `canSetOpacity`, `canSetBlendMode`, `canTransform`, `canEditPath`, `canEditParameters` and `canAddModifier` before editing. Wait for `geometryPending` to clear before using bounds to position artwork. [Document snapshots](../../editor/src/selection/document.rs)
 
 ### Document Mutations, Batching & Idempotency
-All write tools enforce optimistic concurrency via `documentId` + `revision` (rejecting stale revisions safely without modifying state) and support optional `requestId` for idempotent retries within the session.
+
+The following tools check `documentId` and `revision` before editing. Supply a `requestId` to retry the same operation idempotently within the session.
 
 | Tool | Key Arguments | Description |
 | --- | --- | --- |
-| `create_shapes` | `documentId`, `revision`, `shapes`, `parentId?`, `artboardId?`, `selectCreated?`, `requestId?` | Batch-create named rectangles, circles, ellipses, and cubic/quadratic/line paths in one undo step. |
+| `create_shapes` | `documentId`, `revision`, `shapes`, `parentId?`, `artboardId?`, `selectCreated?`, `requestId?` | Batch-create named rectangles, circles, ellipses and cubic/quadratic/line paths in one undo step. Choose at most one of `parentId` and `artboardId`. Set `selectCreated` to `false` to preserve selection (default `true`). |
 | `edit_layers` | `documentId`, `revision`, `edits`, `requestId?` | Cross-selection per-layer fill (solid/linear/radial gradient), stroke, `opacity`, `blendMode`, document-space transform, path anchors/segments, `insertAnchors` (`splitSegment` / `appendAnchor`), and `removeAnchors` (`bridge`) in one undo step. |
-| `edit_layer_parameters` | `documentId`, `revision`, `edits`, `requestId?` | Edit structured procedural or parametric node parameters (`layerId`, `node`, `parameters`) in one undo step. |
-| `add_procedural_modifier` | `documentId`, `revision`, `layerId`, `modifier`, `requestId?` | Attach a native procedural modifier (`repeatArray` or `repeatRadial`) to a layer in one undo step. |
+| `edit_layer_parameters` | `documentId`, `revision`, `edits`, `requestId?` | Each edit takes `layerId` and a `parameters` array of `{name, value}` pairs. Use `nodeId` or `node` to disambiguate parameters with the same name. |
+| `add_procedural_modifier` | `documentId`, `revision`, `layerId`, `modifier`, `requestId?` | Set `modifier.type` to `repeatArray` or `repeatRadial`. Arrays accept an optional total `direction` or per-step `spacing` and an optional `angle`. Radial repeats accept optional `startAngle` and `radius`. Both default to `count = 5`. |
 | `group_layers` | `documentId`, `revision`, `layerIds`, `name`, `clientId?`, `requestId?` | Group sibling layers into a named group in one undo step without changing selection. |
 | `boolean_layers` | `documentId`, `revision`, `layerIds`, `operation`, `name`, `clientId?`, `requestId?` | Combine two or more sibling vector layers via a native `Boolean Operation` (`union`, `subtract`, `subtractFront`, `subtractBack`, `intersect`, `difference`) into a named layer. |
 | `delete_layers` | `documentId`, `revision`, `layerIds`, `requestId?` | Delete layers or groups by ID in one undo step. |
-| `duplicate_layers` | `documentId`, `revision`, `items` (`layerId`, `name?`, `offset?`, `clientId?`), `requestId?` | Duplicate layers with optional rename and document-space offset. |
-| `move_layers` | `documentId`, `revision`, `layerIds`, `parentId`, `insertIndex?`, `preserveVisualTransform?`, `requestId?` | Reorder Z-order or reparent across groups/artboards/root with visual transform compensation. |
+| `duplicate_layers` | `documentId`, `revision`, `items`, `requestId?` | Each item takes `layerId` and optional `name`, document-space `offset` and `clientId`. |
+| `move_layers` | `documentId`, `revision`, `layerIds`, `parentId?`, `insertIndex?`, `preserveVisualTransform?`, `requestId?` | Reorder or reparent layers. Use `null` for the document root. Visual transform compensation defaults to `true`. |
 | `apply_document_batch` | `documentId`, `revision`, `operations`, `requestId?` | Execute multiple ops (`createShapes`, `editLayers`, `editLayerParameters`, `addProceduralModifier`, `groupLayers`, `booleanLayers`, `deleteLayers`, `duplicateLayers`, `moveLayers`) in a single atomic transaction & single undo step, with `clientId` / `$ref` in-batch references and automatic rollback on failure. |
 
 ### History, Visual Preview & Interaction Helpers
+
 | Tool | Key Arguments | Description |
 | --- | --- | --- |
-| `undo` / `redo` | _(none)_ | Step backward/forward one document transaction and return `DocumentSnapshot`. |
+| `undo` | _(none)_ | Undo one document transaction and return `DocumentSnapshot`. |
+| `redo` | _(none)_ | Reapply one undone transaction and return `DocumentSnapshot`. |
 | `export_png` | `path?`, `includeImage?`, `artboardId?`, `layerIds?`, `bounds?`, `padding?`, `scaleFactor?` | Export full document, artboard, cropped layer bounds, or explicit document rectangle to PNG. Returns JSON metadata (`width`, `height`, `byteLength`, `path`, `documentId`, `revision`) and optionally an inline MCP `image` (`image/png`, base64) content block for multimodal visual inspection. |
 | `select_layers` | `layerIds` | Update editor layer selection (e.g., to test artist selection preservation). |
 | `pointer_drag` | `tool`, `from`, `to` | Simulate an interactive pointer drag gesture (`select`, `path`, `rectangle`, `ellipse`, `freehand`) in document coordinates. |
@@ -141,8 +150,17 @@ Currently `graphite-mcp` embeds `HeadlessEngine` in-process, which is ideal for 
 2. **Thin IPC Listener in `desktop/` Host**:
    - When `desktop` starts with `--mcp-ipc` (or user-enabled in Settings), spawn a lightweight tokio listener on the local socket using newline-delimited JSON frames (reusing the exact same `serde` request/response types from `graphite_editor::selection`).
    - Incoming requests are pushed onto an `mpsc` channel and drained on the `desktop` main/event loop (waking the winit event loop via `EventLoopProxy::send_event`), so all `Editor` mutations execute strictly on the desktop's owning thread and immediately trigger normal `egui` / `wgpu` canvas redraws.
-   - Because AOJIAO-1's document-level operations (`readDocument`, `editLayers`, `applyDocumentBatch`, etc.) never mutate the artist's selection and enforce `documentId` + `revision` optimistic locking, an artist dragging a handle in `desktop` automatically invalidates stale AI writes cleanly (`SelectionError::Busy` during active pointer drag, `SelectionError::StaleDocument` after commit).
+   - Propagate `SelectionError::Busy` during the artist's active edit and `SelectionError::StaleDocument` after a conflicting commit. Preserve the distinction in the IPC response so a client can wait for the drag to finish and then read the new revision.
 
 3. **Security & Discovery**:
    - Bind socket with `0600` permissions (current user only) and optionally require a per-session bearer token written to `$XDG_RUNTIME_DIR/graphite-desktop.json` alongside `{ pid, socketPath, token }`.
    - Zero changes required to `editor/` core graph/UI logic or upstream rebase surface.
+
+### Desktop IPC acceptance tests
+
+The existing stdio suite exercises `HeadlessEngine`. The proposed desktop integration suite will connect an MCP client to a running egui editor and observe the document and presented canvas in that window. [Headless regression suite](tests/e2e_mcp.py) · [Layered sword fixture](examples/animation_sword_sample.graphite)
+
+1. Open the sword in the desktop editor, select `blade` and record the document ID, revision and `hilt_core` fill via `read_document`. Drag the blade tip with the Path tool in the desktop window. Hold the pointer down with the edit transaction active.
+2. Send an `edit_layers` request to recolor `hilt_core` over IPC during the drag. Expect `Busy`. Release the pointer to commit the drag, then send the edit with the original revision and a fresh request ID. Expect `StaleDocument`. Verify the two rejected requests left the fill intact and added zero undo steps.
+3. Read the new revision and selection, wait for `geometryPending` to clear and record the moved tip with `read_paths`. Apply the color change using the new revision and a fresh `requestId`. Wait for the desktop window to present that revision. An unobstructed interior pixel of `hilt_core` should show the requested color. Verify the tip position and selected layer IDs still match the post-drag snapshot.
+4. Replay the successful request with its original `requestId`. Verify `replayed: true` and that one desktop undo restores the post-drag picture and revision. Redo through MCP and verify the color change appears again in the same window.
