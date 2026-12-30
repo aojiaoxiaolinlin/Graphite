@@ -31,6 +31,7 @@ mod procedural;
 #[cfg(test)]
 mod procedural_tests;
 mod symbols;
+pub mod timeline;
 mod transform;
 pub use create::{CreateShapes, PathSegment, Shape, ShapeGeometry};
 pub use document::{DocumentLayer, DocumentSnapshot, ExportPngOptions, LayerKind, ReadLayers, ReadPaths, WriteOutcome};

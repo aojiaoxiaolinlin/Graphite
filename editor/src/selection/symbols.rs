@@ -203,6 +203,7 @@ impl SymbolOperation {
 						name,
 						origin: *origin,
 						layer_id: Some(layer.to_node().0),
+						rig: Default::default(),
 					},
 				);
 				// Keep a stable output even when the topmost child is reordered or replaced.
@@ -247,6 +248,7 @@ impl SymbolOperation {
 					layer_id: Some(node.0),
 					parent_definition_id: owner(&sources, network, parent),
 					opacity: *opacity,
+					overrides: Default::default(),
 				};
 				let mut next = animation.clone();
 				next.instances.insert(id, instance);
@@ -328,9 +330,13 @@ fn local_node(network: &NodeNetworkInterface, layer: LayerNodeIdentifier, proto:
 		.ok_or_else(|| SelectionError::InvalidSymbol(format!("No editable local control on instance layer {}", layer_id(layer))))
 }
 
-fn local_matrix(transform: LocalTransform, origin: [f64; 2]) -> Result<DAffine2, SelectionError> {
+pub(super) fn placement_matrix(transform: LocalTransform, origin: [f64; 2]) -> DAffine2 {
 	let origin = DVec2::from(origin);
-	let matrix = DAffine2::from_scale_angle_translation(transform.scale.into(), transform.rotation, DVec2::from(transform.translation) + origin) * DAffine2::from_translation(-origin);
+	DAffine2::from_scale_angle_translation(transform.scale.into(), transform.rotation, DVec2::from(transform.translation) + origin) * DAffine2::from_translation(-origin)
+}
+
+fn local_matrix(transform: LocalTransform, origin: [f64; 2]) -> Result<DAffine2, SelectionError> {
+	let matrix = placement_matrix(transform, origin);
 	transform::invertible(matrix).then_some(matrix).ok_or(SelectionError::InvalidTransform)
 }
 

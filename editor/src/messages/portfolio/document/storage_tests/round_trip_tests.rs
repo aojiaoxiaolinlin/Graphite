@@ -3,6 +3,8 @@
 //! assert the reopened document matches. Exercises the full persistence pipeline (conversion,
 //! postcard codecs, hot-op retirement, file layout, replay-on-open).
 
+mod timeline;
+
 use crate::messages::resource_storage::ResourcesHandle;
 use document_container::backends::memory::MemoryBackend;
 use document_container::{AnyContainer, AsyncContainer};
