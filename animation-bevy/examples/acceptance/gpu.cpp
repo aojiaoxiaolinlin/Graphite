@@ -1,0 +1,124 @@
+// Replay the Bevy mesh capture through desktop OpenGL on a headless EGL surface.
+// No window system, VSYNC, disk access or pixel readback in the timed region.
+#define GL_GLEXT_PROTOTYPES
+#include <EGL/egl.h>
+#include <GL/gl.h>
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+constexpr int width = 1536, height = 576, frames = 5, warmup = 60, runs = 360;
+using Buffer = std::vector<unsigned char>;
+struct Mesh {
+	Buffer vertices, indices;
+};
+using Frame = std::vector<Mesh>;
+
+static void check(bool ok, const char* message) {
+	if (!ok) throw std::runtime_error(message);
+}
+
+static Buffer read_buffer(std::ifstream& input) {
+	uint32_t bytes;
+	input.read(reinterpret_cast<char*>(&bytes), sizeof(bytes));
+	check(bytes <= 1024 * 1024, "unexpected buffer size in swing capture");
+	Buffer data(bytes);
+	if (bytes) input.read(reinterpret_cast<char*>(data.data()), bytes);
+	return data;
+}
+
+static void replay(const char* file, int actors) {
+	std::ifstream input(file, std::ios::binary);
+	input.exceptions(std::ios::badbit | std::ios::failbit);
+	std::array<Frame, frames> cycle;
+	std::printf("GPU x%d VBO+IBO B/frame:", actors);
+	for (auto& frame : cycle) {
+		size_t bytes = 0;
+		for (;;) {
+			auto vertices = read_buffer(input);
+			if (vertices.empty()) break;
+			auto indices = read_buffer(input);
+			check(vertices.size() % 40 == 0 && !indices.empty() && indices.size() % 12 == 0, "invalid packed Bevy mesh");
+			bytes += vertices.size() + indices.size();
+			frame.push_back({std::move(vertices), std::move(indices)});
+		}
+		check(!frame.empty(), "missing visible meshes");
+		std::printf(" %zu", bytes);
+	}
+	std::puts("");
+
+	GLuint queries[runs];
+	glGenQueries(runs, queries);
+	for (int i = 0; i < warmup + runs; ++i) {
+		if (i >= warmup) glBeginQuery(GL_TIME_ELAPSED, queries[i - warmup]);
+		glClear(GL_COLOR_BUFFER_BIT);
+		for (const auto& mesh : cycle[i % frames]) {
+			glBufferData(GL_ARRAY_BUFFER, mesh.vertices.size(), mesh.vertices.data(), GL_STREAM_DRAW);
+			glBufferData(GL_ELEMENT_ARRAY_BUFFER, mesh.indices.size(), mesh.indices.data(), GL_STREAM_DRAW);
+			glDrawElements(GL_TRIANGLES, mesh.indices.size() / sizeof(uint32_t), GL_UNSIGNED_INT, nullptr);
+		}
+		if (i >= warmup) glEndQuery(GL_TIME_ELAPSED);
+	}
+	std::array<GLuint64, runs> times;
+	for (int i = 0; i < runs; ++i) glGetQueryObjectui64v(queries[i], GL_QUERY_RESULT, &times[i]);
+	glDeleteQueries(runs, queries);
+	check(glGetError() == GL_NO_ERROR, "OpenGL draw or timer query failed");
+	std::sort(times.begin(), times.end());
+	check(times[179] > 0, "no hardware timer results");
+	// Verify both character regions after the final draw, outside all queries.
+	for (int i = 0; i < actors; ++i) {
+		Buffer pixels(384 * height * 4);
+		glReadPixels(i * 960, 0, 384, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+		check(glGetError() == GL_NO_ERROR && std::any_of(pixels.begin(), pixels.end(), [](auto b) { return b != 0; }), "empty actor region");
+	}
+	std::printf("GPU x%d p50/p95 us: %.3f / %.3f\n", actors, times[179] / 1000., times[341] / 1000.);
+}
+
+int main(int argc, char** argv) try {
+	check(argc == 3, "expected mesh-1.bin and mesh-2.bin");
+	auto display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+	check(eglInitialize(display, nullptr, nullptr) && eglBindAPI(EGL_OPENGL_API), "EGL desktop OpenGL required");
+	EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+	                  EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+	EGLConfig config;
+	EGLint count;
+	check(eglChooseConfig(display, attrs, &config, 1, &count) && count, "no RGBA pbuffer");
+	EGLint size[] = {EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE};
+	auto surface = eglCreatePbufferSurface(display, config, size);
+	auto context = eglCreateContext(display, config, EGL_NO_CONTEXT, nullptr);
+	check(surface && context && eglMakeCurrent(display, surface, surface, context), "EGL context failed");
+	std::string renderer(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+	std::printf("%s, %s\n", renderer.c_str(), glGetString(GL_VERSION));
+	for (auto cpu : {"llvmpipe", "softpipe", "Software Rasterizer", "SwiftShader", "Microsoft Basic Render"}) {
+		check(renderer.find(cpu) == std::string::npos, "hardware GPU required for timing");
+	}
+	GLint bits = 0;
+	glGetQueryiv(GL_TIME_ELAPSED, GL_QUERY_COUNTER_BITS, &bits);
+	check(bits > 0, "GL_TIME_ELAPSED unavailable");
+	glViewport(0, 0, width, height);
+	glOrtho(-20., 140., 30., -30., -1., 1.); // 9.6 px per design unit
+	GLuint buffers[2];
+	glGenBuffers(2, buffers);
+	glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glVertexPointer(3, GL_FLOAT, 40, nullptr);
+	glColorPointer(4, GL_FLOAT, 40, reinterpret_cast<void*>(24));
+	replay(argv[1], 1);
+	replay(argv[2], 2);
+	glDeleteBuffers(2, buffers);
+	eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroyContext(display, context);
+	eglDestroySurface(display, surface);
+	eglTerminate(display);
+} catch (const std::exception& error) {
+	std::fprintf(stderr, "%s\n", error.what());
+	return 1;
+}

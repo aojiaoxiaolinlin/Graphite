@@ -385,3 +385,53 @@ JSONL
 
 在仓库根目录构建 `native-driver` 后运行 `python3 editor/examples/native-driver/timeline.py`。脚本把样例绑定到短剑原画，核对第 11、12、13、14、20 帧的袖口与剑光、双角色风力及独立时钟、共享剑身改色、单实例偏移、换画撤销和 GDD / JSON 重开。Rust 测试另覆盖播放头逐帧推进、亚刻度取样和 24000/1001 fps 帧边界。[原生回归](editor/examples/native-driver/timeline.py) · [编辑器测试](editor/src/messages/portfolio/document/storage_tests/round_trip_tests/timeline.rs)
 
+## 2026-12-31 · 双角色共享挥剑工程跨端验收（AOJIAO-19）
+
+基于 `develop@107d9050d6`。编辑器通过文档操作创建两名角色共用的剑，平移剑身一个设计单位并改为 `#ff9933`，只将左侧实例的剑光偏移从 1000 改为 0。保存、重开后，用同一工程输出编辑器 f64 姿势和 G2DA v1。袖口含双骨骼权重和 74 顶点、72 三角形缓存，`smear` 用手绘工具的变宽轮廓算法从五个压感样本生成。五条缠带由阵列烘焙，护手由两个矩形相减得到。两名角色共用剑的定义和几何。[工程构造](tools/graphite-animation-export/tests/project/acceptance.rs) · [跨端断言](animation-bevy/examples/acceptance/main.rs)
+
+### 同源姿势与屏幕误差
+
+24,000 tick/s、24 fps。`11000 / 12000 / 13000 / 14000 / 20000` × 两实例 × `wind = 0 / 1 / 2` 共 **30 组姿势、312 条可见轮廓**。定义和实例路径、片段局部时间、附件及其前后顺序与 Bevy 表面 Z 顺序一致。
+
+- 袖口为 `sleeve / smear / smear / sleeve / sleeve`。左侧剑光为 `3000 / 4000 / 5000 / 0 / 0`，右侧为 `4000 / 5000 / 0 / 1000 / 1000`。
+- 12000 时左右风力分别为 1、2，火焰转角为 0.25、0.5 rad。单独将左侧火焰时钟推至 18000 后，左侧转为 0.125 rad，两把剑尖与右侧姿势保持原值。`(11000, 14000]` 场景查询命中一次 `sword_pass@12000`，Bevy 每个独立播放实体各收到一次，反复预览 12000 追加 0 次。
+- 编辑器输出变形曲线，测试按重开后的逆绑定、权重和 f64 关节矩阵独立计算缓存三角形有向面积。90° 的 12 组无翻转，Player 与 Bevy 全部复用。120° 的 6 组每组翻转 2 个三角形，各触发一次 `FlippedOrDegenerate`，Bevy 经 Lyon 重细分。另 12 组是压感换画。
+
+| 两端对比 | 剑尖最大误差 px | 可见轮廓最大误差 px |
+| --- | ---: | ---: |
+| 编辑器 ↔ G2DA Player | 0.000000405312 | 0.000005410455 |
+| 编辑器 ↔ Bevy | 0.000030219539 | 0.231487991149 |
+| G2DA Player ↔ Bevy | 0.000030250457 | 0.231491667976 |
+
+固定 9.6 px/设计单位，剑尖比较编辑器关节、Player 挂点和 Bevy 追踪器的世界坐标。袖口取编辑器变形后的控制点，刚性附件取原画几何和重开后的插槽矩阵。每段 864 等分，取采样点到另一侧最近线段距离的双向最大值，两项均严格小于 0.5 px。Bevy 使用实际 f32 网格中仅属于一个三角形的边。120° 袖口有一次自交，先校验编辑器与 Player 的完整路径，再独立求交并验证内环包含关系及同向绕行。按非零填充规则，绕数从 1 变到 2 的内环两侧均有填充，取外边界比较三端。[距离计算](tools/graphite-animation-export/tests/project/metric.rs) · [网格边界与自交处理](animation-bevy/examples/acceptance/outline.rs)
+
+### 性能与资源
+
+WSL2 Linux 6.18.58.1、i7-1355U、rustc 1.98.1、Bevy 0.20.1、RTX 2050、Mesa 25.2.8 D3D12 / OpenGL 4.6。两个探针均使用 release 构建。同一份 G2DA v1 为 **14,136 B**。从内存字节解码并编译，Player 为 **27.978 / 51.740 µs**，Bevy 的 `CompiledAnimation::from_binary_bytes` 为 **23.904 / 38.457 µs**。耗时依次为 p50 / p95，每项预热 60 次、计时 360 次。
+
+| 项目 | 单实例 | 双实例合计 |
+| --- | ---: | ---: |
+| Player 实例和入口名 B | 192 | 384 |
+| Player 含保留一帧 B | 7,152 | 14,368 |
+| Bevy 生成实体及追踪器 B | 6,222 | 7,004 |
+| Bevy 含姿势和网格 B | 46,790 | 84,997 |
+| Player 取样与释放 µs | 1.643 / 1.936 | 3.205 / 3.449 |
+| Bevy 插槽建网格 µs | 14.657 / 19.049 | 29.097 / 39.062 |
+| Bevy 设定时刻与整帧更新 µs | 31.581 / 50.816 | 57.993 / 98.981 |
+| GPU 离屏帧 µs | 6.144 / 7.168 | 7.168 / 9.216 |
+| 顶点和索引上传 B/帧（按五个时刻顺序） | 6000 / 4208 / 4208 / 4740 / 6000 | 12132 / 8416 / 8284 / 9480 / 12000 |
+
+- 性能采样按上列五个时刻循环，单实例使用左侧风力 1，双实例增加右侧风力 2。`Instant` 统计 CPU 侧墙钟时间，插槽建网格用预取样帧独立测量，含缓存路径和 Lyon 细分。整帧更新已包含取样、网格、ECS 和挂点同步。
+- 内存按 11000 时 Rust 分配器净存活字节计算，含容器容量，基线排除已加载的共享资产和空应用。Bevy 增量含 ECS 存储、追踪器和网格资源。两行分别为创建时和保留输出后的总增量。重新生成的 ID 长度会影响文件与分配大小。[运行时探针](animation-runtime/animation-bench/examples/swing.rs) · [内存与计时](animation-runtime/animation-bench/examples/support/mod.rs)
+- GPU 用 EGL 离屏回放 Bevy 的真实打包缓冲区，逐插槽全量上传，每顶点 40 B、每索引 4 B。`GL_TIME_ELAPSED` 覆盖 1536 × 576 清屏、缓冲区上传命令和索引绘制，计时后回读检查角色区域。采集范围截至离屏绘制，窗口呈现与 Bevy 渲染调度在测量范围外。[网格采集](animation-bevy/examples/acceptance/perf.rs) · [硬件计时](animation-bevy/examples/acceptance/gpu.cpp)
+
+### 复现与测试
+
+从仓库根目录执行。需要 Python 3、仓库 Rust 工具链、C++17 编译器、EGL 和桌面 OpenGL 开发库，GPU 驱动需支持兼容上下文和计时查询。脚本在 WSL2 选择 D3D12，按主工作区、运行时、Bevy 分别使用 `~/.cache/graphite-target`、`~/.cache/graphite-anim-target`、`~/.cache/graphite-bevy-target`，在临时目录传递工程导出结果与网格。[验收入口](animation-bevy/acceptance.py)
+
+```sh
+MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA python3 animation-bevy/acceptance.py
+```
+
+主工作区 `document-format`、`graphite-editor`、`graphite-animation-export` 共 1,421 项通过，原有 2 项单测和 5 项文档测试标为忽略。`animation-runtime` 42 项、`animation-bevy` 6 项通过，合计 **1,469 项通过，0 项失败**。`cargo tree` 核对运行时工作区的 Bevy 依赖数为 0。
+

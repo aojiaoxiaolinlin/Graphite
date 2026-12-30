@@ -1,7 +1,13 @@
+#[path = "project/acceptance.rs"]
+mod acceptance;
 #[path = "project/fixture.rs"]
 mod fixture;
 #[path = "project/geometry.rs"]
 mod geometry;
+#[path = "project/metric.rs"]
+mod metric;
+#[path = "project/reference.rs"]
+mod reference;
 #[path = "project/sleeve.rs"]
 mod sleeve;
 
@@ -13,13 +19,17 @@ use std::fs;
 use std::process::Command;
 
 fn export(bytes: &[u8]) -> Player {
+	Player::compile(Binary::decode(&export_binary(bytes)).unwrap()).unwrap()
+}
+
+fn export_binary(bytes: &[u8]) -> Vec<u8> {
 	let dir = tempfile::tempdir().unwrap();
 	let file = dir.path().join("swing.graphite");
 	let output = file.with_extension("g2da");
 	fs::write(&file, bytes).unwrap();
 	let run = Command::new(env!("CARGO_BIN_EXE_graphite-animation-export")).arg(&file).arg(&output).output().unwrap();
 	assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-	Player::compile(Binary::decode(&fs::read(output).unwrap()).unwrap()).unwrap()
+	fs::read(output).unwrap()
 }
 
 const LEGACY: &str = include_str!("../../../editor/src/messages/portfolio/document/storage_tests/fixtures/swing.graphite");

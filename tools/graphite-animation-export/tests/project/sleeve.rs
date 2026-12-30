@@ -13,19 +13,19 @@ fn edge(bottom: bool) -> CubicBez {
 	}
 }
 
-fn mesh() -> Value {
+pub(super) fn mesh(scale: f64) -> Value {
 	let mut vertices = Vec::new();
 	for side in [false, true] {
 		for i in 0..=36 {
 			let point = edge(side).eval(f64::from(i) / 36.);
-			vertices.push([point.x, point.y]);
+			vertices.push([point.x / scale, point.y / scale]);
 		}
 	}
 	let mut triangles = Vec::new();
 	for i in 0..36 {
 		triangles.extend([[i, i + 1, i + 37], [i + 37, i + 1, i + 38]]);
 	}
-	json!({"vertices": vertices, "triangles":[triangles], "scaleRange":[0.5,2], "poseRanges":[{"joint":0,"rotation":[-2.1,2.1]}]})
+	json!({"vertices": vertices, "triangles":[triangles], "scaleRange":[0.5 * scale,2. * scale], "poseRanges":[{"joint":0,"rotation":[-2.1,2.1]}]})
 }
 
 async fn draw(studio: &mut Studio) -> (u64, u64, Value) {
@@ -55,7 +55,7 @@ async fn draw(studio: &mut Studio) -> (u64, u64, Value) {
 			"attachments":{"sleeve":created.refs["sleeve"].parse::<u64>().unwrap(),"smear":created.refs["smear"].parse::<u64>().unwrap()},
 			"deformations":{"sleeve":{"pointCount":8,
 				"skin":{"inverseBind":[[1,0,0,1,0,0],[1,0,0,1,10,0]],
-					"bend":{"joints":[1,0],"from":[-32,0],"to":[32,0],"smooth":true},"mesh":mesh()},
+					"bend":{"joints":[1,0],"from":[-32,0],"to":[32,0],"smooth":true},"mesh":mesh(1.)},
 				"morphs":[{"name":"crease","offsets":[{"point":0,"delta":[0,8]},{"point":4,"delta":[0,-6]}]}]}}
 		}]
 	});

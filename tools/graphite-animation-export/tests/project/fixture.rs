@@ -126,7 +126,7 @@ impl Studio {
 		self.settle().await;
 	}
 
-	async fn group(&mut self, name: &str, drawings: &[&str]) -> Group {
+	pub(super) async fn group(&mut self, name: &str, drawings: &[&str]) -> Group {
 		let shapes: Vec<_> = drawings
 			.iter()
 			.map(|&id| {
@@ -143,8 +143,13 @@ impl Studio {
 			})
 			.collect();
 		let refs: Vec<_> = drawings.iter().map(|name| format!("${name}")).collect();
-		let batch = self.request(json!({"operations":[{"op":"createShapes","shapes":shapes},
-			{"op":"groupLayers","clientId":"group","name":name,"layerIds":refs}]}));
+		self.create_group(json!([{"op":"createShapes","shapes":shapes},
+			{"op":"groupLayers","clientId":"group","name":name,"layerIds":refs}]))
+			.await
+	}
+
+	pub(super) async fn create_group(&mut self, operations: Value) -> Group {
+		let batch = self.request(json!({"operations":operations}));
 		let (_, result) = self.editor.apply_document_batch(&batch).unwrap();
 		self.settle().await;
 		let layer = result.refs["group"].clone();
@@ -165,14 +170,14 @@ impl Studio {
 	}
 }
 
-struct Group {
+pub(super) struct Group {
 	id: u64,
 	layer: String,
 	layers: std::collections::HashMap<String, String>,
 }
 
 impl Group {
-	fn drawing(&self, name: &str) -> u64 {
+	pub(super) fn drawing(&self, name: &str) -> u64 {
 		self.layers[name].parse().unwrap()
 	}
 }
@@ -188,6 +193,10 @@ pub async fn swing(studio: &mut Studio) -> Swing {
 	let hero = studio.group("character", &["sleeve", "smear"]).await;
 	let hand = studio.group("hand", &["glove"]).await;
 	let sword = studio.group("sword", &["steel", "fire"]).await;
+	bind(studio, hero, hand, sword, 2).await
+}
+
+pub(super) async fn bind(studio: &mut Studio, hero: Group, hand: Group, sword: Group, sword_paths: usize) -> Swing {
 	let glow = studio.group("glow", &["lit"]).await;
 	let light = studio.place(&glow, Some(&sword), 0.).await;
 	let weapon = studio.place(&sword, Some(&hand), 0.).await;
@@ -200,7 +209,7 @@ pub async fn swing(studio: &mut Studio) -> Swing {
 		let placed = super::pose(&static_frame, id, &[grip, weapon]);
 		assert_eq!(placed.definition, sword.id.to_string());
 		assert_eq!(placed.slots().len(), 1);
-		assert_eq!(placed.slots()[0].paths.len(), 2);
+		assert_eq!(placed.slots()[0].paths.len(), sword_paths);
 	}
 	studio
 		.timeline(json!([
