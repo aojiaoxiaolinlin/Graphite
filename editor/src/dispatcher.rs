@@ -23,7 +23,7 @@ pub struct Dispatcher {
 
 #[derive(Debug)]
 pub struct DispatcherMessageHandlers {
-	animation_message_handler: AnimationMessageHandler,
+	pub(crate) animation_message_handler: AnimationMessageHandler,
 	app_window_message_handler: AppWindowMessageHandler,
 	pub(crate) future_message_handler: FutureMessageHandler,
 	broadcast_message_handler: BroadcastMessageHandler,
@@ -307,10 +307,14 @@ impl Dispatcher {
 							current_tool: &self.message_handlers.tool_message_handler.tool_state.tool_data.active_tool_type,
 							tool_edit_target: &self.message_handlers.tool_message_handler.edit_target,
 							tools: &self.message_handlers.tool_message_handler,
-							timing_information: self
-								.message_handlers
-								.animation_message_handler
-								.timing_information(self.message_handlers.portfolio_message_handler.active_document_id),
+							timing_information: self.message_handlers.animation_message_handler.timing_information(
+								self.message_handlers.portfolio_message_handler.active_document_id,
+								self.message_handlers
+									.portfolio_message_handler
+									.active_document()
+									.map(|document| document.animation.timebase)
+									.unwrap_or_default(),
+							),
 							animation: &self.message_handlers.animation_message_handler,
 							viewport: &self.message_handlers.viewport_message_handler,
 							resource_storage: &self.message_handlers.resource_storage_message_handler,

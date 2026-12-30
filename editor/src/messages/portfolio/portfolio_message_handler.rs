@@ -1474,7 +1474,7 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 					document_id,
 					physical_resolution,
 					scale,
-					animation.timing_information(Some(document_id)),
+					animation.timing_information(Some(document_id), document.animation.timebase),
 					node_to_inspect,
 					ignore_hash,
 					pointer_position,

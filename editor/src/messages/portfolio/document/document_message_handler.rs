@@ -958,6 +958,31 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				self.adopt_document_attributes(responses);
 				responses.add(PortfolioMessage::UpdateOpenDocumentsList);
 			}
+			DocumentMessage::SetAnimationTimebase { timebase } => {
+				if self.animation.timebase == timebase {
+					return;
+				}
+				// Like any other edit, one made while a step in the history is previewed goes on from that step
+				self.continue_from_history_preview(document_id, viewport, &resource_storage.resources_mut(), responses);
+				self.stage_edits_outside_transaction(&resource_storage.resources_mut());
+
+				self.end_storage_interaction();
+				self.animation.timebase = timebase;
+				if let Some(gdd) = self.history.storage_mut() {
+					if let Err(error) = gdd.stage_animation(&self.animation) {
+						log::error!("Storing animation timebase failed: {error}");
+						return;
+					}
+					gdd.name_interaction("Set Animation Timebase");
+					self.end_storage_interaction();
+					self.history.clear_redo();
+					self.adopt_document_attributes(responses);
+				}
+
+				responses.add(PortfolioMessage::UpdateOpenDocumentsList);
+				responses.add(PortfolioMessage::SubmitActiveGraphRender);
+				responses.add(PortfolioMessage::UpdateDocumentWidgets);
+			}
 			DocumentMessage::SetRulerOrigin { origin } => {
 				if self.ruler_origin != origin {
 					self.ruler_origin = origin;

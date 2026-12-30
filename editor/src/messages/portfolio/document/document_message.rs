@@ -307,6 +307,10 @@ pub enum DocumentMessage {
 		deltas: Vec<document_graph_storage::AttributeDelta>,
 		action: String,
 	},
+	/// Updates the document's animation timebase (`ticksPerSecond` and rational `fps = p/q`).
+	SetAnimationTimebase {
+		timebase: document_format::animation::Timebase,
+	},
 	CancelTransaction,
 	AbortTransaction,
 	RepeatedAbortTransaction {
