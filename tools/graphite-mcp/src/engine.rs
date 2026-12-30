@@ -12,8 +12,8 @@ use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPoin
 use graphite_editor::messages::prelude::*;
 use graphite_editor::node_graph_executor::NodeRuntime;
 use graphite_editor::selection::{
-	BatchDocumentOps, CreateShapes, DeleteLayers, DocumentSnapshot, DuplicateLayers, EditLayers, ExportPngOptions, GroupLayers, LayerPath, MoveLayers, ReadLayers, ReadPaths, SelectionError,
-	WriteOutcome,
+	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DocumentSnapshot, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers,
+	LayerParameters, LayerPath, MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, SelectionError, WriteOutcome,
 };
 use graphite_editor::task::{Spawn, Task};
 use serde::{Deserialize, Serialize};
@@ -288,6 +288,28 @@ impl HeadlessEngine {
 	pub async fn group_layers(&mut self, request: &GroupLayers) -> EngineResult<WriteOutcome> {
 		self.ensure_active_document()?;
 		let (messages, outcome) = self.editor.group_layers(request).map_err(|e| e.to_string())?;
+		self.settle_outcome(messages, outcome).await
+	}
+
+	pub async fn boolean_layers(&mut self, request: &BooleanLayers) -> EngineResult<WriteOutcome> {
+		self.ensure_active_document()?;
+		let (messages, outcome) = self.editor.boolean_layers(request).map_err(|e| e.to_string())?;
+		self.settle_outcome(messages, outcome).await
+	}
+
+	pub fn read_layer_parameters(&self, request: &ReadLayerParameters) -> EngineResult<Vec<LayerParameters>> {
+		self.editor.read_layer_parameters(request).map_err(|e| e.to_string())
+	}
+
+	pub async fn edit_layer_parameters(&mut self, request: &EditLayerParameters) -> EngineResult<WriteOutcome> {
+		self.ensure_active_document()?;
+		let (messages, outcome) = self.editor.edit_layer_parameters(request).map_err(|e| e.to_string())?;
+		self.settle_outcome(messages, outcome).await
+	}
+
+	pub async fn add_procedural_modifier(&mut self, request: &AddProceduralModifier) -> EngineResult<WriteOutcome> {
+		self.ensure_active_document()?;
+		let (messages, outcome) = self.editor.add_procedural_modifier(request).map_err(|e| e.to_string())?;
 		self.settle_outcome(messages, outcome).await
 	}
 

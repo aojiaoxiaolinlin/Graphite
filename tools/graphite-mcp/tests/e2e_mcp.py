@@ -122,9 +122,13 @@ def run_e2e(binary: Path, output: Path):
             "read_document",
             "read_layers",
             "read_paths",
+            "read_layer_parameters",
             "create_shapes",
             "edit_layers",
+            "edit_layer_parameters",
+            "add_procedural_modifier",
             "group_layers",
+            "boolean_layers",
             "delete_layers",
             "duplicate_layers",
             "move_layers",
@@ -399,6 +403,119 @@ def run_e2e(binary: Path, output: Path):
         reopened_png_path = output / "06_reopened.png"
         client.call_tool("export_png", {"path": str(reopened_png_path)})
         assert reopened_png_path.read_bytes() == refined_png, "Reopened .graphite PNG differs from saved state"
+
+        # 6. Procedural RepeatArray hilt wraps + gradient + opacity/blendMode + boolean via MCP tools
+        proc_doc, _ = client.call_tool("new_document", {"name": "MCP Procedural Sword"})
+        proc_batch, _ = client.call_tool(
+            "apply_document_batch",
+            {
+                **version(proc_doc),
+                "requestId": "mcp-proc-init",
+                "operations": [
+                    {
+                        "op": "createShapes",
+                        "shapes": [
+                            {
+                                "clientId": "blade",
+                                "name": "GradientBlade",
+                                "fill": {
+                                    "gradientType": "linear",
+                                    "start": [0, -140],
+                                    "end": [0, 40],
+                                    "stops": [
+                                        {"position": 0.0, "color": "#f0fbff"},
+                                        {"position": 1.0, "color": "#2f5785"},
+                                    ],
+                                },
+                                "opacity": 0.9,
+                                "blendMode": "Multiply",
+                                "geometry": {"type": "rectangle", "center": [0, -50], "size": [36, 180]},
+                            },
+                            {
+                                "clientId": "wrap",
+                                "name": "HiltWrap",
+                                "fill": "#d4af37",
+                                "geometry": {"type": "rectangle", "center": [0, 60], "size": [42, 12]},
+                            },
+                            {
+                                "clientId": "ringA",
+                                "name": "RingA",
+                                "fill": "#e0a93a",
+                                "geometry": {"type": "circle", "center": [0, 180], "radius": 24},
+                            },
+                            {
+                                "clientId": "ringB",
+                                "name": "RingB",
+                                "fill": "#ffffff",
+                                "geometry": {"type": "circle", "center": [10, 180], "radius": 14},
+                            },
+                        ],
+                    },
+                    {
+                        "op": "addProceduralModifier",
+                        "layerId": "$wrap",
+                        "modifier": {"type": "repeatArray", "spacing": [0, 22], "angle": 0, "count": 5},
+                    },
+                    {
+                        "op": "booleanLayers",
+                        "clientId": "pommel",
+                        "layerIds": ["$ringA", "$ringB"],
+                        "operation": "subtract",
+                        "name": "Pommel",
+                    },
+                ],
+            },
+        )
+        wrap_id = proc_batch["refs"]["wrap"]
+        proc_snap1, _ = client.call_tool("read_document")
+        proc_png1_path = output / "07_proc_wraps5.png"
+        client.call_tool("export_png", {"path": str(proc_png1_path)})
+        proc_png1 = proc_png1_path.read_bytes()
+
+        params_list, _ = client.call_tool("read_layer_parameters", {**version(proc_snap1), "layerIds": [wrap_id]})
+        repeat_node = next(n for n in params_list[0]["nodes"] if "repeat" in n["reference"].lower() or n["name"] == "Repeat Array")
+        assert next(p for p in repeat_node["parameters"] if p["name"].lower() == "count")["value"] == 5
+
+        client.call_tool(
+            "edit_layer_parameters",
+            {
+                **version(proc_snap1),
+                "requestId": "mcp-tune-wraps",
+                "edits": [
+                    {
+                        "layerId": wrap_id,
+                        "node": "Repeat Array",
+                        "parameters": [
+                            {"name": "Count", "value": 8},
+                            {"name": "Direction", "value": [0.0, 112.0]},
+                        ],
+                    }
+                ],
+            },
+        )
+        proc_png2_path = output / "08_proc_wraps8.png"
+        client.call_tool("export_png", {"path": str(proc_png2_path)})
+        proc_png2 = proc_png2_path.read_bytes()
+        assert proc_png2 != proc_png1
+
+        # Undo restores exact wraps=5 PNG; redo restores exact wraps=8 PNG.
+        client.call_tool("undo")
+        proc_undo_path = output / "09_proc_undo.png"
+        client.call_tool("export_png", {"path": str(proc_undo_path)})
+        assert proc_undo_path.read_bytes() == proc_png1
+
+        client.call_tool("redo")
+        proc_project = output / "mcp_procedural_sword.graphite"
+        client.call_tool("save_document", {"path": str(proc_project)})
+        reopened_proc, _ = client.call_tool("open_document", {"path": str(proc_project)})
+        proc_reopen_png = output / "10_proc_reopened.png"
+        client.call_tool("export_png", {"path": str(proc_reopen_png)})
+        assert proc_reopen_png.read_bytes() == proc_png2
+
+        reopened_wrap = next(l for l in reopened_proc["layers"] if l["name"] == "HiltWrap")
+        reopened_params, _ = client.call_tool("read_layer_parameters", {**version(reopened_proc), "layerIds": [reopened_wrap["id"]]})
+        reopened_repeat = next(n for n in reopened_params[0]["nodes"] if "repeat" in n["reference"].lower() or n["name"] == "Repeat Array")
+        assert next(p for p in reopened_repeat["parameters"] if p["name"].lower() == "count")["value"] == 8
 
         elapsed = perf_counter() - t0
         print(

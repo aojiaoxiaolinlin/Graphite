@@ -87,7 +87,7 @@ async fn reshape_blade_and_recolor_guard_without_overwriting_the_artists_curve()
 	assert_eq!(reshaped.segments[0].controls, [DVec2::new(109., 44.), DVec2::new(123., 60.)]);
 	assert_eq!(reshaped.segments[1], blade.segments[1]);
 	let after = editor.editor.selection_snapshot().unwrap();
-	assert_eq!(after.layers[0].fill, LayerFill::Solid("#ffbe54".into()));
+	assert_eq!(after.layers[0].fill, LayerFill::Solid { color: "#ffbe54".into() });
 	assert_eq!(after.layers[0].stroke.as_ref().unwrap().width, Some(5.));
 	assert_eq!(editor.editor.edit_selected_layers(&request).unwrap_err(), SelectionError::StaleDocument);
 	editor.handle_message(DocumentMessage::Undo).await;

@@ -1,7 +1,7 @@
 //! Read and edit the same Path-node geometry used by the Path tool. Coordinates at the API boundary
 //! are absolute document positions. The graph stores anchor deltas and anchor-relative controls.
 
-use super::{Access, SelectionError, StrokeEdit, editable_node, layer_id, parse_color, plan_style, selected_targets, transform};
+use super::{Access, FillSpec, SelectionError, StrokeEdit, editable_node, layer_id, plan_style, selected_targets, transform, validate_fill_spec};
 use crate::application::Editor;
 use crate::messages::portfolio::document::utility_types::document_metadata::LayerNodeIdentifier;
 use crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface;
@@ -64,7 +64,7 @@ pub struct LayerEdits {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LayerEdit {
 	pub layer_id: String,
-	pub fill: Option<String>,
+	pub fill: Option<FillSpec>,
 	pub stroke: Option<StrokeEdit>,
 	#[serde(default)]
 	pub anchors: Vec<PathAnchor>,
@@ -525,10 +525,10 @@ impl Editor {
 		let targets = selected_targets(network, request.edits.iter().map(|edit| &edit.layer_id), Access::Edit)?;
 		let mut messages = Vec::new();
 		for (layer, edit) in targets.iter().copied().zip(&request.edits) {
-			let color = edit.fill.as_deref().map(parse_color).transpose()?;
-			plan_style(layer, color, edit.stroke.as_ref(), network, &mut messages)?;
+			let fill = edit.fill.as_ref().map(validate_fill_spec).transpose()?;
+			plan_style(layer, fill.as_ref(), edit.stroke.as_ref(), network, &mut messages)?;
 			if edit.anchors.is_empty() && edit.segments.is_empty() && edit.insert_anchors.is_empty() && edit.remove_anchors.is_empty() {
-				if color.is_none() && edit.stroke.is_none() {
+				if fill.is_none() && edit.stroke.is_none() {
 					return Err(SelectionError::EmptyLayerEdit(edit.layer_id.clone()));
 				}
 				continue;

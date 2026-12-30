@@ -45,10 +45,10 @@ async fn create_native_layers_in_panel_order_with_one_undo_step() {
 	assert_eq!(layers[0].document_bounds, Some([[88., 168.], [112., 192.]]));
 	assert_eq!(layers[1].document_bounds, Some([[50., 165.], [150., 195.]]));
 	assert_eq!(layers[1].stroke.as_ref().unwrap().width, Some(4.));
-	assert_eq!(layers[1].stroke.as_ref().unwrap().paint, LayerFill::Solid("#291734".into()));
-	assert_eq!(layers[2].fill, LayerFill::Solid("#a5dbf380".into()));
+	assert_eq!(layers[1].stroke.as_ref().unwrap().paint, LayerFill::Solid { color: "#291734".into() });
+	assert_eq!(layers[2].fill, LayerFill::Solid { color: "#a5dbf380".into() });
 	assert_eq!(layers[3].document_bounds, Some([[86., 180.], [114., 260.]]));
-	assert_eq!(layers[3].fill, LayerFill::Solid("#000000".into()));
+	assert_eq!(layers[3].fill, LayerFill::Solid { color: "#000000".into() });
 	let network = &editor.active_document().network_interface;
 	let ids = network.selected_nodes().selected_layers(network.document_metadata()).collect::<Vec<_>>();
 	assert!(graph_modification_utils::get_circle_id(ids[0], network).is_some());

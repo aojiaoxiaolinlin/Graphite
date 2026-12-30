@@ -20,6 +20,38 @@ fn vec2_schema() -> Value {
 	})
 }
 
+fn fill_spec_schema() -> Value {
+	json!({
+		"description": "CSS sRGB hex color (#rrggbb or #rrggbbaa) or a structured linear/radial gradient",
+		"oneOf": [
+			{ "type": "string", "description": "Solid CSS sRGB hex color (#rrggbb or #rrggbbaa)" },
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["stops"],
+				"properties": {
+					"gradientType": { "type": "string", "enum": ["linear", "radial"], "default": "linear" },
+					"start": vec2_schema(),
+					"end": vec2_schema(),
+					"stops": {
+						"type": "array",
+						"minItems": 2,
+						"items": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": ["position", "color"],
+							"properties": {
+								"position": { "type": "number", "minimum": 0, "maximum": 1 },
+								"color": { "type": "string", "description": "CSS sRGB hex color (#rrggbb or #rrggbbaa)" }
+							}
+						}
+					}
+				}
+			}
+		]
+	})
+}
+
 fn stroke_edit_schema() -> Value {
 	json!({
 		"type": "object",
@@ -53,8 +85,10 @@ fn shape_schema() -> Value {
 		"properties": {
 			"clientId": { "type": "string", "description": "Optional temporary reference ID for $ref in apply_document_batch" },
 			"name": { "type": "string", "description": "Nonempty display name for the new layer" },
-			"fill": { "type": "string", "description": "Optional CSS sRGB hex fill color (#rrggbb or #rrggbbaa)" },
+			"fill": fill_spec_schema(),
 			"stroke": stroke_edit_schema(),
+			"opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Optional layer opacity in 0.0..=1.0" },
+			"blendMode": { "type": "string", "description": "Optional blend mode (e.g. Normal, Multiply, Screen, Overlay, Add, Darken, Lighten, Difference, etc.)" },
 			"geometry": {
 				"type": "object",
 				"required": ["type"],
@@ -93,8 +127,10 @@ fn layer_edit_schema() -> Value {
 		"required": ["layerId"],
 		"properties": {
 			"layerId": { "type": "string", "description": "Layer ID (or $clientId inside apply_document_batch)" },
-			"fill": { "type": "string", "description": "CSS sRGB hex color (#rrggbb or #rrggbbaa)" },
+			"fill": fill_spec_schema(),
 			"stroke": stroke_edit_schema(),
+			"opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Layer opacity in 0.0..=1.0" },
+			"blendMode": { "type": "string", "description": "Blend mode (e.g. Normal, Multiply, Screen, Overlay, Add, Darken, Lighten, Difference, etc.)" },
 			"transform": transform_schema(),
 			"anchors": {
 				"type": "array",
@@ -229,6 +265,20 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 			}),
 		},
 		ToolDefinition {
+			name: "read_layer_parameters",
+			description: "Read structured procedural and parametric node parameters (name, type, current value, nodeId, editability) along each target layer's horizontal chain without altering selection.",
+			input_schema: json!({
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["documentId", "revision", "layerIds"],
+				"properties": {
+					"documentId": { "type": "string" },
+					"revision": { "type": "string" },
+					"layerIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+				}
+			}),
+		},
+		ToolDefinition {
 			name: "create_shapes",
 			description: "Create a batch of named vector shapes (rectangle, circle, ellipse, bezier path) in one undo step. Supports requestId idempotency and optional parentId/artboardId.",
 			input_schema: json!({
@@ -248,7 +298,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 		},
 		ToolDefinition {
 			name: "edit_layers",
-			description: "Edit fill, stroke, document-space transform, and path anchors/segments/insertAnchors/removeAnchors across arbitrary layers by ID in one undo step without altering selection. Supports optimistic locking (documentId+revision) and requestId idempotency.",
+			description: "Edit fill (solid hex or linear/radial gradient), stroke, opacity, blendMode, document-space transform, and path anchors/segments/insertAnchors/removeAnchors across arbitrary layers by ID in one undo step without altering selection. Supports optimistic locking (documentId+revision) and requestId idempotency.",
 			input_schema: json!({
 				"type": "object",
 				"additionalProperties": false,
@@ -258,6 +308,75 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 					"revision": { "type": "string" },
 					"requestId": { "type": "string" },
 					"edits": { "type": "array", "minItems": 1, "items": layer_edit_schema() }
+				}
+			}),
+		},
+		ToolDefinition {
+			name: "edit_layer_parameters",
+			description: "Modify exposed parameters on parametric shape nodes (Rectangle/Circle/Ellipse) or procedural modifier nodes (e.g. Repeat Array Count/Direction/Angle) in one undo step with optimistic locking and requestId idempotency.",
+			input_schema: json!({
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["documentId", "revision", "edits"],
+				"properties": {
+					"documentId": { "type": "string" },
+					"revision": { "type": "string" },
+					"requestId": { "type": "string" },
+					"edits": {
+						"type": "array",
+						"minItems": 1,
+						"items": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": ["layerId", "parameters"],
+							"properties": {
+								"layerId": { "type": "string" },
+								"nodeId": { "type": "string", "description": "Optional target node ID from read_layer_parameters" },
+								"node": { "type": "string", "description": "Optional target node display name or reference (e.g. 'Repeat Array', 'Rectangle')" },
+								"parameters": {
+									"type": "array",
+									"minItems": 1,
+									"items": {
+										"type": "object",
+										"additionalProperties": false,
+										"required": ["name", "value"],
+										"properties": {
+											"name": { "type": "string" },
+											"value": {}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}),
+		},
+		ToolDefinition {
+			name: "add_procedural_modifier",
+			description: "Attach a native procedural repeat modifier (repeatArray or repeatRadial) onto a layer's node chain in one undo step. The generated node persists in .graphite and its parameters can be adjusted later via edit_layer_parameters.",
+			input_schema: json!({
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["documentId", "revision", "layerId", "modifier"],
+				"properties": {
+					"documentId": { "type": "string" },
+					"revision": { "type": "string" },
+					"requestId": { "type": "string" },
+					"layerId": { "type": "string" },
+					"modifier": {
+						"type": "object",
+						"required": ["type"],
+						"properties": {
+							"type": { "type": "string", "enum": ["repeatArray", "repeatRadial"] },
+							"direction": vec2_schema(),
+							"spacing": vec2_schema(),
+							"angle": { "type": "number" },
+							"startAngle": { "type": "number" },
+							"radius": { "type": "number" },
+							"count": { "type": "integer", "minimum": 1, "default": 5 }
+						}
+					}
 				}
 			}),
 		},
@@ -274,6 +393,24 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 					"requestId": { "type": "string" },
 					"clientId": { "type": "string" },
 					"layerIds": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+					"name": { "type": "string" }
+				}
+			}),
+		},
+		ToolDefinition {
+			name: "boolean_layers",
+			description: "Combine two or more sibling vector layers using a native Boolean Operation (union, subtract, subtractBack, intersect, difference) and name the resulting layer in one undo step.",
+			input_schema: json!({
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["documentId", "revision", "layerIds", "operation", "name"],
+				"properties": {
+					"documentId": { "type": "string" },
+					"revision": { "type": "string" },
+					"requestId": { "type": "string" },
+					"clientId": { "type": "string" },
+					"layerIds": { "type": "array", "minItems": 2, "items": { "type": "string" } },
+					"operation": { "type": "string", "enum": ["union", "subtract", "subtractFront", "subtractBack", "intersect", "difference"] },
 					"name": { "type": "string" }
 				}
 			}),
@@ -342,7 +479,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 		},
 		ToolDefinition {
 			name: "apply_document_batch",
-			description: "Execute multiple document operations (createShapes, editLayers, groupLayers, deleteLayers, duplicateLayers, moveLayers) atomically in a single transaction and single undo step. Supports clientId / $ref in-batch references and requestId idempotency.",
+			description: "Execute multiple document operations (createShapes, editLayers, groupLayers, booleanLayers, editLayerParameters, addProceduralModifier, deleteLayers, duplicateLayers, moveLayers) atomically in a single transaction and single undo step. Supports clientId / $ref in-batch references and requestId idempotency.",
 			input_schema: json!({
 				"type": "object",
 				"additionalProperties": false,
@@ -360,7 +497,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 							"properties": {
 								"op": {
 									"type": "string",
-									"enum": ["createShapes", "editLayers", "groupLayers", "deleteLayers", "duplicateLayers", "moveLayers"]
+									"enum": ["createShapes", "editLayers", "groupLayers", "booleanLayers", "editLayerParameters", "addProceduralModifier", "deleteLayers", "duplicateLayers", "moveLayers"]
 								}
 							}
 						}

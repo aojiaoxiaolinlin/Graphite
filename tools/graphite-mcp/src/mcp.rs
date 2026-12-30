@@ -6,7 +6,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use glam::DVec2;
 use graphite_editor::selection::{
-	BatchDocumentOps, CreateShapes, DeleteLayers, DuplicateLayers, EditLayers, ExportPngOptions, GroupLayers, MoveLayers, ReadLayers, ReadPaths,
+	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers, MoveLayers,
+	ReadLayerParameters, ReadLayers, ReadPaths,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -242,6 +243,13 @@ impl McpServer {
 					Err(err) => tool_error(err),
 				})
 			}
+			"read_layer_parameters" => {
+				let parsed: ReadLayerParameters = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for read_layer_parameters: {e}")))?;
+				Ok(match self.engine.read_layer_parameters(&parsed) {
+					Ok(params) => tool_ok_json(&params),
+					Err(err) => tool_error(err),
+				})
+			}
 			"create_shapes" => {
 				let parsed: CreateShapes = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for create_shapes: {e}")))?;
 				Ok(match self.engine.create_shapes(&parsed).await {
@@ -256,9 +264,30 @@ impl McpServer {
 					Err(err) => tool_error(err),
 				})
 			}
+			"edit_layer_parameters" => {
+				let parsed: EditLayerParameters = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for edit_layer_parameters: {e}")))?;
+				Ok(match self.engine.edit_layer_parameters(&parsed).await {
+					Ok(outcome) => tool_ok_json(&outcome),
+					Err(err) => tool_error(err),
+				})
+			}
+			"add_procedural_modifier" => {
+				let parsed: AddProceduralModifier = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for add_procedural_modifier: {e}")))?;
+				Ok(match self.engine.add_procedural_modifier(&parsed).await {
+					Ok(outcome) => tool_ok_json(&outcome),
+					Err(err) => tool_error(err),
+				})
+			}
 			"group_layers" => {
 				let parsed: GroupLayers = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for group_layers: {e}")))?;
 				Ok(match self.engine.group_layers(&parsed).await {
+					Ok(outcome) => tool_ok_json(&outcome),
+					Err(err) => tool_error(err),
+				})
+			}
+			"boolean_layers" => {
+				let parsed: BooleanLayers = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for boolean_layers: {e}")))?;
+				Ok(match self.engine.boolean_layers(&parsed).await {
 					Ok(outcome) => tool_ok_json(&outcome),
 					Err(err) => tool_error(err),
 				})
