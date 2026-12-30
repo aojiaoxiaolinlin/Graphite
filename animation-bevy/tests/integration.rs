@@ -1,0 +1,629 @@
+use animation_asset::{Asset, AssetCodec, Binary, Precision, Value};
+use animation_bevy::{
+	AnimationBevyConfig, AnimationBevyPlugin, AnimationMarkerEvent, AnimationMeshSlots, AnimationPlayer2d, AnimationPoseState, AnimationSlotSurface,
+	AnimationSocketTracker, CompiledAnimation, RetessellationReason, SlotMeshMode,
+};
+use bevy::MinimalPlugins;
+use bevy::app::App;
+use bevy::asset::{AssetPlugin, Assets};
+use bevy::color::Color;
+use bevy::ecs::message::Messages;
+use bevy::mesh::{Indices, Mesh, VertexAttributeValues};
+use bevy::transform::components::Transform;
+use serde_json::json;
+use std::f64::consts::FRAC_PI_2;
+use std::sync::Arc;
+
+const SWING_JSON: &[u8] = include_bytes!("../../animation-runtime/samples/swing.json");
+
+fn headless_app() -> App {
+	let mut app = App::new();
+	app.add_plugins((MinimalPlugins, AssetPlugin::default(), AnimationBevyPlugin));
+	app
+}
+
+fn load_swing_asset(app: &mut App, binary: bool) -> bevy::asset::Handle<CompiledAnimation> {
+	let compiled = if binary {
+		let parsed = animation_asset::Json::decode(SWING_JSON).unwrap();
+		let g2da = Binary::encode_with_precision(&parsed, Precision::F64).unwrap();
+		CompiledAnimation::from_bytes(&g2da).unwrap()
+	} else {
+		CompiledAnimation::from_bytes(SWING_JSON).unwrap()
+	};
+	app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(compiled)
+}
+
+fn drain_markers(app: &mut App) -> Vec<AnimationMarkerEvent> {
+	let mut messages = app.world_mut().resource_mut::<Messages<AnimationMarkerEvent>>();
+	messages.drain().collect()
+}
+
+fn assert_valid_bevy_mesh(mesh: &Mesh) -> (usize, usize) {
+	let positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION).expect("mesh must have positions") {
+		VertexAttributeValues::Float32x3(v) => v,
+		other => panic!("unexpected position attribute format: {other:?}"),
+	};
+	assert!(!positions.is_empty(), "mesh must have non-empty vertices");
+	for pos in positions {
+		assert!(pos.iter().all(|c| c.is_finite()), "non-finite vertex position: {pos:?}");
+	}
+	let Some(Indices::U32(indices)) = mesh.indices() else {
+		panic!("mesh must have u32 triangle indices");
+	};
+	assert!(!indices.is_empty(), "mesh must have non-empty triangle indices");
+	assert_eq!(indices.len() % 3, 0, "triangle list indices must be a multiple of 3");
+	for &idx in indices {
+		assert!((idx as usize) < positions.len(), "triangle index {idx} out of bounds for {} vertices", positions.len());
+	}
+	(positions.len(), indices.len() / 3)
+}
+
+#[test]
+fn dual_entities_share_compiled_swing_asset_and_sync_tip_socket_across_rfc_frames() {
+	for use_binary in [false, true] {
+		let mut app = headless_app();
+		let shared_handle = load_swing_asset(&mut app, use_binary);
+
+		// Spawn two characters sharing the exact same CompiledAnimation handle.
+		let actor_a = app
+			.world_mut()
+			.spawn((
+				AnimationPlayer2d::new(shared_handle.clone(), "swing").with_tick(11000.0).with_paused(true),
+				AnimationPoseState::default(),
+				AnimationMeshSlots::default(),
+			))
+			.id();
+		let actor_b = app
+			.world_mut()
+			.spawn((
+				AnimationPlayer2d::new(shared_handle.clone(), "swing").with_tick(20000.0).with_paused(true),
+				AnimationPoseState::default(),
+				AnimationMeshSlots::default(),
+				Transform::from_xyz(100.0, 50.0, 0.0),
+			))
+			.id();
+
+		let tip_a = app
+			.world_mut()
+			.spawn((AnimationSocketTracker::transform(actor_a, ["sword"], "tip"), Transform::default()))
+			.id();
+		let tip_b = app
+			.world_mut()
+			.spawn((AnimationSocketTracker::transform(actor_b, ["sword"], "tip"), Transform::default()))
+			.id();
+
+		// Confirm both entities reference the exact same underlying Arc<Player>.
+		{
+			let assets = app.world().resource::<Assets<CompiledAnimation>>();
+			let player_a = assets.get(&app.world().get::<AnimationPlayer2d>(actor_a).unwrap().asset).unwrap().player_arc();
+			let player_b = assets.get(&app.world().get::<AnimationPlayer2d>(actor_b).unwrap().asset).unwrap().player_arc();
+			assert!(Arc::ptr_eq(&player_a, &player_b));
+		}
+
+		let rows = [
+			(11000.0, -1.0 / 12.0, "sleeve", "lit", 4000.0),
+			(12000.0, 0.0, "smear", "lit", 5000.0),
+			(13000.0, 1.0 / 12.0, "smear", "steel", 0.0),
+			(14000.0, 1.0 / 6.0, "sleeve", "steel", 1000.0),
+			(20000.0, 2.0 / 3.0, "sleeve", "steel", 1000.0),
+		];
+
+		for (i, &(tick_a, angle_a, arm_art_a, blade_art_a, glow_a)) in rows.iter().enumerate() {
+			let (tick_b, angle_b, arm_art_b, blade_art_b, glow_b) = rows[rows.len() - 1 - i];
+			app.world_mut().get_mut::<AnimationPlayer2d>(actor_a).unwrap().seek_tick(tick_a);
+			app.world_mut().get_mut::<AnimationPlayer2d>(actor_b).unwrap().seek_tick(tick_b);
+			app.update();
+
+			// Verify actor A
+			let state_a = app.world().get::<AnimationPoseState>(actor_a).unwrap();
+			assert!(state_a.last_error.is_none());
+			assert!((state_a.root().unwrap().transforms["arm"].local.rotation - angle_a).abs() < 1e-12);
+			assert_eq!(state_a.slot(&[], "armArt").unwrap().attachment.as_deref(), Some(arm_art_a));
+			let sword_a = state_a.pose(&["sword"]).unwrap();
+			assert_eq!(sword_a.tick, glow_a);
+			assert_eq!(state_a.slot(&["sword"], "bladeArt").unwrap().attachment.as_deref(), Some(blade_art_a));
+
+			let expected_tip_a_x = (2.0 + 16.0 * angle_a.cos()) as f32;
+			let expected_tip_a_y = (3.0 + 16.0 * angle_a.sin()) as f32;
+			let tf_a = app.world().get::<Transform>(tip_a).unwrap();
+			assert!((tf_a.translation.x - expected_tip_a_x).abs() < 1e-4, "tip_a.x mismatch: {}", tf_a.translation.x);
+			assert!((tf_a.translation.y - expected_tip_a_y).abs() < 1e-4, "tip_a.y mismatch: {}", tf_a.translation.y);
+
+			// Verify actor B (simultaneously at a different frame AND translated by (100, 50))
+			let state_b = app.world().get::<AnimationPoseState>(actor_b).unwrap();
+			assert!(state_b.last_error.is_none());
+			assert!((state_b.root().unwrap().transforms["arm"].local.rotation - angle_b).abs() < 1e-12);
+			assert_eq!(state_b.slot(&[], "armArt").unwrap().attachment.as_deref(), Some(arm_art_b));
+			let sword_b = state_b.pose(&["sword"]).unwrap();
+			assert_eq!(sword_b.tick, glow_b);
+			assert_eq!(state_b.slot(&["sword"], "bladeArt").unwrap().attachment.as_deref(), Some(blade_art_b));
+
+			let expected_tip_b_x = 100.0 + (2.0 + 16.0 * angle_b.cos()) as f32;
+			let expected_tip_b_y = 50.0 + (3.0 + 16.0 * angle_b.sin()) as f32;
+			let tf_b = app.world().get::<Transform>(tip_b).unwrap();
+			assert!((tf_b.translation.x - expected_tip_b_x).abs() < 1e-4, "tip_b.x mismatch: {}", tf_b.translation.x);
+			assert!((tf_b.translation.y - expected_tip_b_y).abs() < 1e-4, "tip_b.y mismatch: {}", tf_b.translation.y);
+		}
+	}
+}
+
+#[test]
+fn independent_wind_parameters_and_flame_clock_do_not_bleed_across_entities() {
+	let mut app = headless_app();
+	let shared_handle = load_swing_asset(&mut app, false);
+
+	let actor_a = app
+		.world_mut()
+		.spawn((
+			AnimationPlayer2d::new(shared_handle.clone(), "swing")
+				.with_tick(12000.0)
+				.with_paused(true)
+				.with_parameter("wind", Value::Scalar(1.0)),
+			AnimationPoseState::default(),
+		))
+		.id();
+	let actor_b = app
+		.world_mut()
+		.spawn((
+			AnimationPlayer2d::new(shared_handle.clone(), "swing")
+				.with_tick(12000.0)
+				.with_paused(true)
+				.with_parameter("wind", Value::Scalar(2.0)),
+			AnimationPoseState::default(),
+		))
+		.id();
+
+	let tip_a = app
+		.world_mut()
+		.spawn((AnimationSocketTracker::transform(actor_a, ["sword"], "tip"), Transform::default()))
+		.id();
+	let tip_b = app
+		.world_mut()
+		.spawn((AnimationSocketTracker::transform(actor_b, ["sword"], "tip"), Transform::default()))
+		.id();
+
+	app.update();
+
+	// At frame 12 (tick 12000): wind = 1 -> flame = 0.25 rad; wind = 2 -> flame = 0.5 rad.
+	let flame_a = app.world().get::<AnimationPoseState>(actor_a).unwrap().pose(&["sword"]).unwrap().transforms["flame"].local.rotation;
+	let flame_b = app.world().get::<AnimationPoseState>(actor_b).unwrap().pose(&["sword"]).unwrap().transforms["flame"].local.rotation;
+	assert!((flame_a - 0.25).abs() < 1e-12);
+	assert!((flame_b - 0.5).abs() < 1e-12);
+
+	let initial_tip_a = *app.world().get::<Transform>(tip_a).unwrap();
+	let initial_tip_b = *app.world().get::<Transform>(tip_b).unwrap();
+	let initial_state_a = app.world().get::<AnimationPoseState>(actor_a).unwrap().clone();
+
+	// Freeze actor B's main time at 12000 and independently drive its flame clock.
+	for (flame_tick, expected_angle_b) in [(0.0, 0.0), (6000.0, 0.25), (12000.0, 0.5), (18000.0, 0.25)] {
+		app.world_mut().get_mut::<AnimationPlayer2d>(actor_b).unwrap().set_clock("flame", Some(flame_tick));
+		app.update();
+
+		let b_sword = app.world().get::<AnimationPoseState>(actor_b).unwrap().pose(&["sword"]).unwrap();
+		assert!(
+			(b_sword.transforms["flame"].local.rotation - expected_angle_b).abs() < 1e-12,
+			"expected flame angle {expected_angle_b}, got {}",
+			b_sword.transforms["flame"].local.rotation
+		);
+		// Sword tip stays completely stationary on both actors.
+		assert_eq!(*app.world().get::<Transform>(tip_b).unwrap(), initial_tip_b);
+		assert_eq!(*app.world().get::<Transform>(tip_a).unwrap(), initial_tip_a);
+		// Actor A is completely unaffected.
+		let state_a = app.world().get::<AnimationPoseState>(actor_a).unwrap();
+		assert_eq!(state_a.poses, initial_state_a.poses);
+	}
+}
+
+#[test]
+fn marker_events_fire_once_across_11000_to_14000_and_never_repeat_at_12000() {
+	let mut app = headless_app();
+	let shared_handle = load_swing_asset(&mut app, false);
+
+	let actor = app
+		.world_mut()
+		.spawn((
+			AnimationPlayer2d::new(shared_handle, "swing").with_tick(11000.0).with_paused(true),
+			AnimationPoseState::default(),
+		))
+		.id();
+
+	// Initial update at 11000 emits no markers.
+	app.update();
+	assert!(drain_markers(&mut app).is_empty());
+
+	// Advance from 11000 to 14000 in steps: sword_pass at 12000 must fire exactly once.
+	let mut collected = Vec::new();
+	for _ in 0..3 {
+		app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap().advance_ticks(1000.0);
+		app.update();
+		collected.extend(drain_markers(&mut app));
+	}
+	assert_eq!(
+		collected,
+		vec![AnimationMarkerEvent {
+			entity: actor,
+			clip: "swing".into(),
+			name: "sword_pass".into(),
+			tick: 12000,
+		}]
+	);
+
+	// Seek directly to 12000 and repeatedly update 20 times: must not emit duplicate events.
+	app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap().seek_tick(12000.0);
+	for _ in 0..20 {
+		app.update();
+		assert!(drain_markers(&mut app).is_empty(), "repeated updates at 12000 must not re-fire sword_pass");
+	}
+}
+
+fn geometry_fixture() -> Asset {
+	let fixed = json!([{"joint": 0, "weight": 1}]);
+	let mixed = json!([{"joint": 0, "weight": 0.5}, {"joint": 1, "weight": 0.5}]);
+	let mut weights = vec![fixed.clone(); 10];
+	weights[1] = mixed.clone();
+	let art = json!({
+		"id": "ink",
+		"points": [[0,0],[2,0],[3,1],[2,2],[1,3],[0,3],[0,2],[0.5,0.5],[0.5,1],[1,0.5]],
+		"paths": [{
+			"fillRule": "even_odd",
+			"fill": [0, 40, 60, 255],
+			"stroke": {"width": 0.25, "color": [1, 2, 3, 255]},
+			"contours": [
+				{
+					"start": 0,
+					"closed": true,
+					"winding": "clockwise",
+					"segments": [
+						{"type": "line", "to": 1},
+						{"type": "quadratic", "control": 2, "to": 3},
+						{"type": "cubic", "control1": 4, "control2": 5, "to": 6}
+					]
+				},
+				{
+					"start": 7,
+					"closed": true,
+					"winding": "counterclockwise",
+					"segments": [
+						{"type": "line", "to": 8},
+						{"type": "line", "to": 9}
+					]
+				}
+			]
+		}],
+		"surfaceSockets": [
+			{"id": "line", "path": 0, "contour": 0, "segment": 0, "t": 0.5},
+			{"id": "quad", "path": 0, "contour": 0, "segment": 1, "t": 0.5},
+			{"id": "cubic", "path": 0, "contour": 0, "segment": 2, "t": 0.5}
+		],
+		"morphs": [{"name": "move", "offsets": [{"point": 1, "delta": [2, 0]}]}],
+		"skin": {
+			"inverseBind": [[1,0,0,1,0,0], [1,0,0,1,-2,0]],
+			"weights": weights
+		},
+		"mesh": {
+			"vertices": [[0,0],[2,0],[2,2],[0,2],[0.5,0.5],[0.5,1],[1,0.5]],
+			"triangles": [[[0,6,1],[0,4,6],[0,5,4],[0,3,5],[3,2,5],[1,6,2],[6,5,2]]],
+			"weights": [fixed, mixed, fixed, fixed, fixed, fixed, fixed],
+			"poseRanges": [{"joint": 1, "rotation": [0, 1.6]}],
+			"scaleRange": [0.5, 2]
+		}
+	});
+	let value = json!({
+		"version": 1,
+		"ticksPerSecond": 24,
+		"root": "test",
+		"definitions": [{
+			"id": "test",
+			"parameters": [{"name": "angle", "type": "scalar", "default": FRAC_PI_2}],
+			"joints": [
+				{"id": "arm", "rest": {"translation": [4, 1]}},
+				{"id": "hand", "parent": "arm", "rest": {"translation": [2, 0]}}
+			],
+			"sockets": [{"id": "tip", "joint": "hand", "local": {"translation": [1, 0]}}],
+			"slots": [{
+				"id": "slot",
+				"joint": "hand",
+				"defaultAttachment": "ink",
+				"attachments": [
+					art,
+					{
+						"id": "swap",
+						"points": [[0,0],[2,0],[2,1],[0,1]],
+						"paths": [{
+							"fill": [200, 80, 40, 255],
+							"contours": [{
+								"start": 0,
+								"closed": true,
+								"winding": "clockwise",
+								"segments": [
+									{"type": "line", "to": 1},
+									{"type": "line", "to": 2},
+									{"type": "line", "to": 3}
+								]
+							}]
+						}]
+					}
+				]
+			}],
+			"clips": [{
+				"name": "draw",
+				"duration": 10,
+				"samplers": [{"input": "time", "interpolation": "linear", "keys": [0, 10], "values": [0, 1]}],
+				"channels": [
+					{"sampler": 0, "target": "slot", "property": "move"},
+					{"parameter": "angle", "target": "hand", "property": "rotation"}
+				],
+				"exposures": [
+					{"slot": "slot", "start": 4, "end": 5, "attachment": "swap"},
+					{"slot": "slot", "start": 5, "end": 6, "attachment": null}
+				]
+			}]
+		}]
+	});
+	animation_asset::Json::decode(&serde_json::to_vec(&value).unwrap()).unwrap()
+}
+
+/// Two-bone skinned sleeve fixture whose pose range covers [-2.1, 2.1] rad:
+/// - At 90° (1.57 rad), all cached mesh triangles preserve orientation -> `ReusedCache`.
+/// - At 120° (2.094 rad, still inside pose range!), the inner crease triangle flips -> `Retessellated(FlippedOrDegenerate)`.
+fn bent_sleeve_flip_fixture() -> Asset {
+	let w_arm = json!([{"joint": 0, "weight": 1.0}]);
+	let w_mid = json!([{"joint": 0, "weight": 0.5}, {"joint": 1, "weight": 0.5}]);
+	let w_hand = json!([{"joint": 1, "weight": 1.0}]);
+
+	// Rest strip along X in [-1.1, 1.1] x [-1.0, 1.0], with joint 0 ("arm") and joint 1 ("hand") pivoted at (0, 0).
+	// Triangle [1, 3, 4] preserves rest orientation at 90° and flips orientation at 120°.
+	let art = json!({
+		"id": "sleeve_bend",
+		"points": [[-1.1, -1.0], [0.0, -1.0], [1.1, -1.0], [1.1, 1.0], [0.0, 1.0], [-1.1, 1.0]],
+		"paths": [{
+			"fillRule": "non_zero",
+			"fill": [10, 120, 180, 255],
+			"stroke": {"width": 0.1, "color": [255, 255, 255, 255]},
+			"contours": [{
+				"start": 0,
+				"closed": true,
+				"winding": "clockwise",
+				"segments": [
+					{"type": "line", "to": 1},
+					{"type": "line", "to": 2},
+					{"type": "line", "to": 3},
+					{"type": "line", "to": 4},
+					{"type": "line", "to": 5}
+				]
+			}]
+		}],
+		"skin": {
+			"inverseBind": [[1,0,0,1,0,0], [1,0,0,1,0,0]],
+			"weights": [w_arm, w_mid, w_hand, w_hand, w_mid, w_arm]
+		},
+		"mesh": {
+			"vertices": [[-1.1, -1.0], [0.0, -1.0], [1.1, -1.0], [1.1, 1.0], [0.0, 1.0], [-1.1, 1.0]],
+			"triangles": [[[0, 1, 5], [1, 4, 5], [1, 2, 3], [1, 3, 4]]],
+			"weights": [w_arm, w_mid, w_hand, w_hand, w_mid, w_arm],
+			"poseRanges": [{"joint": 1, "rotation": [-2.2, 2.2]}],
+			"scaleRange": [0.5, 2.0]
+		}
+	});
+	let value = json!({
+		"version": 1,
+		"ticksPerSecond": 24,
+		"root": "rig",
+		"definitions": [{
+			"id": "rig",
+			"parameters": [{"name": "bend", "type": "scalar", "default": FRAC_PI_2}],
+			"joints": [
+				{"id": "arm"},
+				{"id": "hand", "parent": "arm"}
+			],
+			"slots": [{
+				"id": "sleeveSlot",
+				"joint": "arm",
+				"defaultAttachment": "sleeve_bend",
+				"attachments": [art]
+			}],
+			"clips": [{
+				"name": "bend_clip",
+				"duration": 10,
+				"channels": [
+					{"parameter": "bend", "target": "hand", "property": "rotation"}
+				]
+			}]
+		}]
+	});
+	animation_asset::Json::decode(&serde_json::to_vec(&value).unwrap()).unwrap()
+}
+
+#[test]
+fn path_attachment_reuses_cache_at_90_deg_and_retessellates_on_120_deg_pose_morph_scale_and_swap() {
+	let mut app = headless_app();
+	let g2da = Binary::encode_with_precision(&geometry_fixture(), Precision::F64).unwrap();
+	let compiled = CompiledAnimation::from_binary_bytes(&g2da).unwrap();
+	let handle = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(compiled);
+
+	let entity = app
+		.world_mut()
+		.spawn((
+			AnimationPlayer2d::new(handle, "draw").with_tick(0.0).with_paused(true),
+			AnimationPoseState::default(),
+			AnimationMeshSlots::default(),
+		))
+		.id();
+	let surface_tracker = app
+		.world_mut()
+		.spawn((AnimationSocketTracker::surface(entity, Vec::<String>::new(), "slot", "line"), Transform::default()))
+		.id();
+
+	// 1) 90° (default FRAC_PI_2), tick 0, scale 1.0 -> ReusedCache
+	app.update();
+	{
+		let slots = app.world().get::<AnimationMeshSlots>(entity).unwrap();
+		let binding = slots.get(&[], "slot").expect("slot binding created");
+		assert_eq!(binding.attachment.as_deref(), Some("ink"));
+		assert_eq!(binding.mesh_mode, SlotMeshMode::ReusedCache);
+		assert_eq!(binding.fill_color, Some(Color::srgba_u8(0, 40, 60, 255)));
+		assert_eq!(binding.stroke_color, Some(Color::srgba_u8(1, 2, 3, 255)));
+		assert!(binding.visible);
+		let mesh = app.world().resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
+		let (verts, tris) = assert_valid_bevy_mesh(mesh);
+		assert!(verts >= 7 && tris >= 7);
+	}
+
+	// 2) 120° (> 1.6 pose range) -> Retessellated(Pose) with valid Bevy Mesh
+	app.world_mut()
+		.get_mut::<AnimationPlayer2d>(entity)
+		.unwrap()
+		.set_parameter("angle", Value::Scalar(120_f64.to_radians()));
+	app.update();
+	{
+		let slots = app.world().get::<AnimationMeshSlots>(entity).unwrap();
+		let binding = slots.get(&[], "slot").unwrap();
+		assert_eq!(binding.mesh_mode, SlotMeshMode::Retessellated(Some(RetessellationReason::Pose)));
+		let mesh = app.world().resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
+		let (verts, tris) = assert_valid_bevy_mesh(mesh);
+		assert!(verts > 0 && tris > 0);
+	}
+
+	// 3) Return to 90° and activate morph at tick = 10 -> Retessellated(Morph) + surface socket synced
+	{
+		let mut player = app.world_mut().get_mut::<AnimationPlayer2d>(entity).unwrap();
+		player.set_parameter("angle", Value::Scalar(FRAC_PI_2));
+		player.seek_tick(10.0);
+	}
+	app.update();
+	{
+		let slots = app.world().get::<AnimationMeshSlots>(entity).unwrap();
+		let binding = slots.get(&[], "slot").unwrap();
+		assert_eq!(binding.mesh_mode, SlotMeshMode::Retessellated(Some(RetessellationReason::Morph)));
+		let mesh = app.world().resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
+		assert_valid_bevy_mesh(mesh);
+		let surface_tf = app.world().get::<Transform>(surface_tracker).unwrap();
+		assert!((surface_tf.translation.x - 5.5).abs() < 1e-4);
+		assert!((surface_tf.translation.y - 1.5).abs() < 1e-4);
+	}
+
+	// 4) Scale out of range at tick = 0, display_scale = 3.0 -> Retessellated(Scale)
+	{
+		let mut player = app.world_mut().get_mut::<AnimationPlayer2d>(entity).unwrap();
+		player.seek_tick(0.0);
+		player.set_display_scale(3.0);
+	}
+	app.update();
+	{
+		let binding = app.world().get::<AnimationMeshSlots>(entity).unwrap().get(&[], "slot").unwrap();
+		assert_eq!(binding.mesh_mode, SlotMeshMode::Retessellated(Some(RetessellationReason::Scale)));
+		let mesh = app.world().resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
+		assert_valid_bevy_mesh(mesh);
+	}
+
+	// 5) Swap attachment at tick = 4 ("swap") updates fill color & mesh, and tick = 5 (null) hides slot
+	{
+		let mut player = app.world_mut().get_mut::<AnimationPlayer2d>(entity).unwrap();
+		player.set_display_scale(1.0);
+		player.seek_tick(4.0);
+	}
+	app.update();
+	{
+		let binding = app.world().get::<AnimationMeshSlots>(entity).unwrap().get(&[], "slot").unwrap();
+		assert_eq!(binding.attachment.as_deref(), Some("swap"));
+		assert_eq!(binding.mesh_mode, SlotMeshMode::Retessellated(None));
+		assert_eq!(binding.fill_color, Some(Color::srgba_u8(200, 80, 40, 255)));
+		assert!(binding.visible);
+		let mesh = app.world().resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
+		assert_valid_bevy_mesh(mesh);
+	}
+
+	app.world_mut().get_mut::<AnimationPlayer2d>(entity).unwrap().seek_tick(5.0);
+	app.update();
+	{
+		let binding = app.world().get::<AnimationMeshSlots>(entity).unwrap().get(&[], "slot").unwrap();
+		assert_eq!(binding.attachment, None);
+		assert_eq!(binding.mesh_mode, SlotMeshMode::Empty);
+		assert!(!binding.visible);
+		assert_eq!(binding.triangle_count, 0);
+	}
+}
+
+#[test]
+fn sleeve_bend_reuses_cache_at_90_deg_and_recovers_from_120_deg_triangle_flip() {
+	let mut app = headless_app();
+	let compiled = CompiledAnimation::from_player(animation_player::Player::compile(bent_sleeve_flip_fixture()).unwrap());
+	let handle = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(compiled);
+
+	let entity = app
+		.world_mut()
+		.spawn((
+			AnimationPlayer2d::new(handle, "bend_clip")
+				.with_tick(0.0)
+				.with_paused(true)
+				.with_parameter("bend", Value::Scalar(FRAC_PI_2)),
+			AnimationPoseState::default(),
+			AnimationMeshSlots::default(),
+		))
+		.id();
+
+	// 90°: cached mesh stays valid and is reused directly.
+	app.update();
+	{
+		let binding = app.world().get::<AnimationMeshSlots>(entity).unwrap().get(&[], "sleeveSlot").unwrap();
+		assert_eq!(binding.mesh_mode, SlotMeshMode::ReusedCache);
+		let mesh = app.world().resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
+		assert_valid_bevy_mesh(mesh);
+	}
+
+	// 120°: still inside pose_ranges [-2.2, 2.2], but inner triangles flip orientation -> FlippedOrDegenerate fallback.
+	app.world_mut()
+		.get_mut::<AnimationPlayer2d>(entity)
+		.unwrap()
+		.set_parameter("bend", Value::Scalar(120_f64.to_radians()));
+	app.update();
+	{
+		let binding = app.world().get::<AnimationMeshSlots>(entity).unwrap().get(&[], "sleeveSlot").unwrap();
+		assert_eq!(binding.mesh_mode, SlotMeshMode::Retessellated(Some(RetessellationReason::FlippedOrDegenerate)));
+		let mesh = app.world().resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
+		let (verts, tris) = assert_valid_bevy_mesh(mesh);
+		assert!(verts > 0 && tris > 0);
+	}
+}
+
+#[test]
+fn slot_draw_order_assigns_monotonic_z_offsets_to_spawned_surfaces() {
+	let mut app = headless_app();
+	app.world_mut().resource_mut::<AnimationBevyConfig>().slot_z_step = 0.05;
+	let shared_handle = load_swing_asset(&mut app, false);
+
+	let entity = app
+		.world_mut()
+		.spawn((
+			AnimationPlayer2d::new(shared_handle, "swing").with_tick(12000.0).with_paused(true),
+			AnimationPoseState::default(),
+			AnimationMeshSlots::default(),
+		))
+		.id();
+
+	app.update();
+
+	let state = app.world().get::<AnimationPoseState>(entity).unwrap();
+	let ids: Vec<(&[String], &str, usize)> = state.slots.iter().map(|s| (s.pose_path.as_slice(), s.slot_id.as_str(), s.draw_order)).collect();
+	assert_eq!(
+		ids,
+		vec![
+			(&[][..], "armArt", 0),
+			(&["sword".to_owned()][..], "bladeArt", 1),
+			(&["sword".to_owned()][..], "flameArt", 2),
+		]
+	);
+
+	let mut surfaces: Vec<(usize, f32)> = app
+		.world_mut()
+		.query::<(&AnimationSlotSurface, &Transform)>()
+		.iter(app.world())
+		.filter(|(s, _)| s.source == entity)
+		.map(|(s, tf)| (s.draw_order, tf.translation.z))
+		.collect();
+	surfaces.sort_by_key(|(order, _)| *order);
+	assert_eq!(surfaces.len(), 3);
+	assert!((surfaces[0].1 - 0.0).abs() < 1e-6);
+	assert!((surfaces[1].1 - 0.05).abs() < 1e-6);
+	assert!((surfaces[2].1 - 0.10).abs() < 1e-6);
+}
