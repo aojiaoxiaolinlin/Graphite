@@ -37,6 +37,11 @@ pub struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
+	/// Visible poses in instance order, breadth first with the root first.
+	pub fn poses(&self) -> impl Iterator<Item = &Pose<'a>> {
+		self.poses.iter().flatten()
+	}
+
 	pub fn root(&self) -> &Pose<'a> {
 		self.poses[0].as_ref().unwrap()
 	}
@@ -54,6 +59,7 @@ impl<'a> Frame<'a> {
 
 #[derive(Debug, PartialEq)]
 pub struct Pose<'a> {
+	pub definition: &'a str,
 	pub tick: f64,
 	pub world: DAffine2,
 	clip: usize,
@@ -250,6 +256,7 @@ impl<'a> Pose<'a> {
 			})
 			.collect();
 		Self {
+			definition: &definition.id,
 			tick,
 			world: DAffine2::IDENTITY,
 			clip,
