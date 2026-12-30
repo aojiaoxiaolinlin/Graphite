@@ -1,0 +1,82 @@
+{
+	"network_interface": {
+		"network": {
+			"exports": [{ "Value": { "tagged_value": { "TypeDefault": { "List": { "Concrete": { "name": "graphic_types::artboard::Artboard" } } } }, "exposed": true } }],
+			"nodes": []
+		},
+		"network_metadata": {
+			"persistent_metadata": {
+				"node_metadata": [],
+				"previewing": "No",
+				"navigation_metadata": {
+					"node_graph_ptz": { "pan": [0, 0], "tilt": 0, "zoom": 1, "flip": false },
+					"node_graph_to_viewport": [1, 0, 0, 1, 0, 0]
+				}
+			}
+		}
+	},
+	"animation": {
+		"version": 1,
+		"ticksPerSecond": 24000,
+		"fps": { "p": 24, "q": 1 },
+		"definitions": {
+			"1": { "name": "character", "origin": [0, 0], "rig": {
+				"parameters": { "wind": { "type": "scalar", "default": 1, "range": [0, 2] } },
+				"joints": [ { "id": "arm", "rest": { "translation": [2, 3] } } ],
+				"slots": [ { "id": "armArt", "joint": "arm", "defaultAttachment": "sleeve", "attachments": { "sleeve": null, "smear": null, "redrawn": null } } ]
+			} },
+			"2": { "name": "hand", "origin": [0, 0], "rig": {
+				"parameters": { "tilt": { "type": "scalar", "default": 0 } }
+			} },
+			"3": { "name": "sword", "origin": [0, 0], "rig": {
+				"parameters": { "flameTilt": { "type": "scalar", "default": 0 } },
+				"joints": [
+					{ "id": "tip", "parent": "blade", "rest": { "translation": [5, 0] } },
+					{ "id": "blade", "rest": { "translation": [1, 0] } },
+					{ "id": "flame", "parent": "blade", "rest": { "translation": [4, 0] } }
+				],
+				"slots": [ { "id": "bladeArt", "joint": "blade", "defaultAttachment": "steel", "attachments": { "steel": null } } ]
+			} },
+			"4": { "name": "glow", "origin": [0, 0], "rig": {
+				"slots": [ { "id": "light", "attachments": { "lit": null } } ]
+			} }
+		},
+		"instances": {
+			"10": { "definitionId": 1, "clipId": 101 },
+			"11": { "definitionId": 1, "clipId": 101, "transform": { "translation": [100, 0] }, "overrides": { "parameters": { "wind": 2 } } },
+			"20": { "definitionId": 2, "parentDefinitionId": 1, "transform": { "translation": [10, 0] } },
+			"30": { "definitionId": 3, "parentDefinitionId": 2 },
+			"40": { "definitionId": 4, "parentDefinitionId": 3 }
+		},
+		"clips": {
+			"101": {
+				"name": "swing", "definitionId": 1, "duration": 24000,
+				"samplers": [
+					{ "keys": [0, 24000], "values": [-1, 1], "interpolation": "linear" },
+					{ "keys": [0, 12000, 24000], "values": [0, 0.25, 0], "interpolation": "linear", "timeChannel": "flame" }
+				],
+				"channels": [
+					{ "source": { "sampler": 0 }, "target": { "kind": "joint", "joint": "arm", "property": "rotation" } },
+					{ "source": { "sampler": 1 }, "target": { "kind": "parameter", "instance": 20, "name": "tilt" }, "scaleBy": "wind" }
+				],
+				"exposures": [ { "slot": "armArt", "start": 12000, "end": 14000, "attachment": "smear" } ],
+				"children": [ { "instance": 20, "clip": 102, "joint": "arm" } ],
+				"markers": [ { "time": 12000, "name": "sword_pass" } ]
+			},
+			"102": {
+				"name": "grip", "definitionId": 2, "duration": 24000,
+				"channels": [ { "source": { "parameter": "tilt" }, "target": { "kind": "parameter", "instance": 30, "name": "flameTilt" } } ],
+				"children": [ { "instance": 30, "clip": 103 } ]
+			},
+			"103": {
+				"name": "sword", "definitionId": 3, "duration": 24000,
+				"channels": [ { "source": { "parameter": "flameTilt" }, "target": { "kind": "joint", "joint": "flame", "property": "rotation" } } ],
+				"children": [ { "instance": 40, "clip": 104, "start": 8000, "offset": 1000, "rate": 1, "mode": "loop", "timeChannel": "glow" } ]
+			},
+			"104": {
+				"name": "glow", "definitionId": 4, "duration": 6000,
+				"exposures": [ { "slot": "light", "start": 4000, "end": 6000, "attachment": "lit" } ]
+			}
+		}
+	}
+}

@@ -375,3 +375,13 @@ JSONL
   3. 读新版本并等待 `geometryPending` 清除、记录移动后剑尖坐标 `[28.0, -276.0]`；用新版本与新 `requestId` 改色为 `#ff3366`，等待桌面呈现后 GPU 像素回读确认 `hilt_core` 未遮挡内部像素变为 `#ff3366`，且剑尖坐标与 `selectedLayerIds` 保持不变。
   4. 用原始 `requestId` 重放返回 `replayed: true`；桌面执行 1 次撤销恢复拖动后版本与 `#3c2e68` 呈现像素；再经 MCP `redo` 确认 `#ff3366` 在同一桌面窗口重新出现。
 
+## 2026-12-30 · 嵌套时间轴与曝光换画（AOJIAO-13）
+
+工程沿用动画契约 v1。定义的可选 `rig` 保存标量或布尔参数、关节和有序插槽。插槽把附件名映射到定义内的原画图层 ID，纯元数据样例可将图层 ID 留为 `null`。片段新增 `samplers`、`channels`、`exposures`、`children`、`markers`。实例的 `overrides` 记录参数与相对根实例的子路径偏移。空扩展在保存时省略，旧工程沿用原有修订哈希。[数据结构](document/format/src/animation/timeline.rs) · [双角色样例](editor/src/messages/portfolio/document/storage_tests/fixtures/swing.graphite)
+
+- `readTimeline` 返回 `documentId`、`revision` 和 `animation`。`editTimeline` 用同一版本提交 `operations` 数组，可组合 `setRig`、`putClip`、`bindInstance`、`setOverrides` 和 `redrawFrame`。`putClip` 按调用方提供的数值 ID 写入完整片段。`setOverrides` 仅替换传入的参数表或偏移列表。批次整体校验，一次撤销，支持 `requestId` 重放。[编辑接口](editor/src/selection/timeline.rs)
+- `redrawFrame` 接收 `clipId`、`slot`、局部 `tick` 和新 `attachment`。只替换该曝光与当前创作帧交集内的图层引用。曝光使用 `[start,end)`，空档显示默认附件，显式 `attachment: null` 隐藏。
+- `sampleTimeline` 以根 `instanceId` 和可选 `tick`、`looping`、`parameters`、`clocks` 取样。省略时间时读取当前文档播放头。按父级优先顺序返回局部帧、关节、世界矩阵、附件和图层 ID。宿主时钟仅对本次调用生效。`timelineMarkers` 用 `clipId` 和累计 `(from,to]` 独立查询标记，跨圈时先报终点，再报起点。[姿势求值](editor/src/selection/timeline/sample.rs)
+
+在仓库根目录构建 `native-driver` 后运行 `python3 editor/examples/native-driver/timeline.py`。脚本把样例绑定到短剑原画，核对第 11、12、13、14、20 帧的袖口与剑光、双角色风力及独立时钟、共享剑身改色、单实例偏移、换画撤销和 GDD / JSON 重开。Rust 测试另覆盖播放头逐帧推进、亚刻度取样和 24000/1001 fps 帧边界。[原生回归](editor/examples/native-driver/timeline.py) · [编辑器测试](editor/src/messages/portfolio/document/storage_tests/round_trip_tests/timeline.rs)
+
