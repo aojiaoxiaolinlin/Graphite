@@ -18,6 +18,9 @@ fn dagger_round_trip_samples_real_layers_sockets_and_loop_markers() {
 	let compile = || {
 		let run = export(Path::new("examples/swing.json"), &file);
 		assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+		let warnings = String::from_utf8_lossy(&run.stderr);
+		assert!(warnings.lines().any(|line| line.contains("'facet'") && line.contains("midpoint color")), "{warnings}");
+		assert!(warnings.lines().any(|line| line.contains("'halo'") && line.contains("blend mode to normal")), "{warnings}");
 		fs::read(&file).unwrap()
 	};
 	let bytes = compile();
