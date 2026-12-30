@@ -18,6 +18,7 @@
 
 mod compile;
 mod curve;
+mod geometry;
 mod markers;
 mod sample;
 
@@ -25,6 +26,7 @@ use animation_asset::{Asset, Tick, Transform};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+pub use geometry::{MeshFallback, MeshPose, SurfacePose};
 pub use glam::{DAffine2, DVec2};
 pub use markers::MarkerHit;
 pub use sample::{Frame, Instance, Layer, Pose, SlotPose, TransformPose};
@@ -125,8 +127,7 @@ struct SlotPlan {
 	attachments: Names,
 	default: Option<usize>,
 	weights: Names,
-	/// For each attachment, the slot weight driving each of its morphs.
-	morph_weights: Vec<Vec<usize>>,
+	drawings: Vec<geometry::DrawingPlan>,
 }
 
 #[derive(Debug)]
