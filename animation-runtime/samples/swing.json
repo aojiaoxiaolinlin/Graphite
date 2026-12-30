@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "ticksPerSecond": 24000,
+  "root": "character",
+  "definitions": [
+    {
+      "id": "character",
+      "parameters": [
+        { "name": "wind", "type": "scalar", "default": 1, "range": [0, 2] }
+      ],
+      "joints": [
+        { "id": "hand", "parent": "arm", "rest": { "translation": [10, 0] } },
+        { "id": "arm", "rest": { "translation": [2, 3] } }
+      ],
+      "slots": [
+        {
+          "id": "armArt", "joint": "arm", "defaultAttachment": "sleeve",
+          "attachments": [
+            { "id": "sleeve", "points": [[0, -1], [10, -1], [10, 1], [0, 1]] },
+            { "id": "smear", "points": [[0, 0], [11, -4], [10, 2]] }
+          ]
+        }
+      ],
+      "instances": [
+        { "id": "sword", "definition": "sword", "parent": "hand" }
+      ],
+      "clips": [
+        {
+          "name": "swing",
+          "duration": 24000,
+          "samplers": [
+            { "input": "time", "keys": [0, 24000], "values": [-1, 1], "interpolation": "linear" },
+            { "input": "time", "timeChannel": "flame", "keys": [0, 12000, 24000], "values": [0, 0.25, 0], "interpolation": "linear" }
+          ],
+          "channels": [
+            { "sampler": 0, "target": "arm", "property": "rotation" },
+            { "sampler": 1, "target": "sword", "property": "flameTilt", "scaleBy": "wind" }
+          ],
+          "exposures": [
+            { "slot": "armArt", "start": 12000, "end": 14000, "attachment": "smear" }
+          ],
+          "children": [
+            { "instance": "sword", "clip": "glow", "start": 8000, "offset": 1000, "rate": 1, "mode": "loop", "timeChannel": "glow" }
+          ],
+          "markers": [
+            { "time": 12000, "name": "sword_pass" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sword",
+      "parameters": [
+        { "name": "flameTilt", "type": "scalar", "default": 0 }
+      ],
+      "joints": [
+        { "id": "blade", "rest": { "translation": [1, 0] } },
+        { "id": "flame", "parent": "blade", "rest": { "translation": [4, 0] } }
+      ],
+      "sockets": [
+        { "id": "tip", "joint": "blade", "local": { "translation": [5, 0] } }
+      ],
+      "slots": [
+        {
+          "id": "bladeArt", "joint": "blade", "defaultAttachment": "steel",
+          "attachments": [
+            { "id": "steel", "points": [[0, -0.5], [5, 0], [0, 0.5]] },
+            { "id": "lit", "points": [[0, -1], [5, 0], [0, 1]] }
+          ]
+        },
+        {
+          "id": "flameArt", "joint": "flame", "defaultAttachment": "fire",
+          "attachments": [
+            { "id": "fire", "points": [[-1, 0], [0, -3], [1, 0]] }
+          ]
+        }
+      ],
+      "clips": [
+        {
+          "name": "glow",
+          "duration": 6000,
+          "channels": [
+            { "parameter": "flameTilt", "target": "flame", "property": "rotation" }
+          ],
+          "exposures": [
+            { "slot": "bladeArt", "start": 4000, "end": 6000, "attachment": "lit" }
+          ]
+        }
+      ]
+    }
+  ]
+}
