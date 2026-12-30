@@ -30,6 +30,7 @@ mod path;
 mod procedural;
 #[cfg(test)]
 mod procedural_tests;
+mod symbols;
 mod transform;
 pub use create::{CreateShapes, PathSegment, Shape, ShapeGeometry};
 pub use document::{DocumentLayer, DocumentSnapshot, ExportPngOptions, LayerKind, ReadLayers, ReadPaths, WriteOutcome};
@@ -43,6 +44,7 @@ pub use procedural::{
 	AddProceduralModifier, EditLayerParameters, LayerParameterEdit, LayerParameters, NodeParameterInfo, NodeParameters, ParameterType, ParameterUpdate, ParameterValue, ProceduralModifier,
 	ProceduralNodeSummary, ReadLayerParameters,
 };
+pub use symbols::{EditSymbol, SymbolDefinition, SymbolInstance, SymbolOperation, SymbolSnapshot};
 pub use transform::SelectionTransform;
 
 #[derive(Debug, Serialize)]
@@ -289,6 +291,8 @@ pub enum SelectionError {
 	InvalidBooleanLayers,
 	#[error("{0}")]
 	InvalidParameter(String),
+	#[error("{0}")]
+	InvalidSymbol(String),
 }
 
 fn layer_id(layer: LayerNodeIdentifier) -> String {

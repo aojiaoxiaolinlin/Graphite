@@ -2800,6 +2800,7 @@ impl DocumentMessageHandler {
 	/// session that never mounts one.
 	pub fn commit_storage_snapshot(&mut self, byte_store: &dyn graph_craft::application_io::resource::ResourceStorage) {
 		self.network_interface.settle_definitions();
+		self.refresh_symbol_bindings();
 		let deltas = self.network_interface.take_deltas();
 		self.auto_saved_contents = None;
 		let Some(storage) = self.history.storage_mut() else { return };

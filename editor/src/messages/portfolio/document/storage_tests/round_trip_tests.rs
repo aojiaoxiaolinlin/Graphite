@@ -140,6 +140,66 @@ async fn animation_sword_project_round_trips_ids_references_and_timebase() {
 }
 
 #[tokio::test]
+async fn shared_sword_layers_survive_both_project_formats_and_continue_to_share_edits() {
+	use crate::selection::{EditSymbol, WriteOutcome};
+	use serde_json::{Value, json};
+
+	async fn edit(editor: &mut EditorTestUtils, operation: Value) -> WriteOutcome {
+		let snapshot = editor.editor.read_symbols().unwrap();
+		let request = EditSymbol {
+			document_id: snapshot.document_id,
+			revision: snapshot.revision,
+			request_id: None,
+			operation: serde_json::from_value(operation).unwrap(),
+		};
+		let (_, outcome) = editor.editor.edit_symbol(&request).unwrap();
+		editor.eval_graph_until_finished().await.unwrap();
+		outcome
+	}
+
+	let mut editor = open_project(std::fs::read("../tools/graphite-mcp/examples/animation_sword_sample.graphite").unwrap());
+	editor.eval_graph_until_finished().await.unwrap();
+	let layers = editor.editor.document_snapshot().unwrap().layers;
+	let find = |name| layers.iter().find(|l| l.name == name).unwrap().id.clone();
+	let sword = find("sword");
+	let blade = find("blade");
+	let source = edit(&mut editor, json!({"op":"createDefinition", "layerId":sword, "origin":[0,120]})).await;
+	let id = &source.refs["definitionId"];
+	let left = edit(&mut editor, json!({"op":"placeInstance", "definitionId":id, "transform":{"translation":[-400,0]}})).await;
+	let right = edit(&mut editor, json!({"op":"placeInstance", "definitionId":id})).await;
+	let right_id = InstanceId(right.refs["instanceId"].parse().unwrap());
+	edit(
+		&mut editor,
+		json!({"op":"editInstance", "instanceId":right.refs["instanceId"], "transform":{"translation":[400,0]}, "opacity":0.4}),
+	)
+	.await;
+	let expected = editor.active_document().animation.clone();
+	assert_eq!(expected.instances[&right_id].opacity, Some(0.4));
+	editor.handle_message(DocumentMessage::Undo).await;
+	assert_eq!(editor.active_document().animation.instances[&right_id].opacity, None);
+	editor.handle_message(DocumentMessage::Redo).await;
+	assert_eq!(editor.active_document().animation, expected);
+	let archive = save_project(&mut editor);
+	for input in [legacy_copy(&archive).await, archive] {
+		let mut reopened = open_project(input);
+		reopened.eval_graph_until_finished().await.unwrap();
+		assert_eq!(reopened.active_document().animation, expected);
+		let placed = |editor: &EditorTestUtils| {
+			let snapshot = editor.editor.document_snapshot().unwrap();
+			[&left, &right].map(|outcome| {
+				let layer = snapshot.layers.iter().find(|l| l.id == outcome.created_layer_ids[0]).unwrap();
+				assert!(layer.child_ids.is_empty());
+				(layer.document_bounds.unwrap()[0], layer.opacity)
+			})
+		};
+		assert_eq!(placed(&reopened), [([-496., -252.], Some(1.)), ([304., -252.], Some(0.4))]);
+		let edit_blade = json!({"op":"editDefinition", "definitionId":id, "edits":[{"layerId":blade, "transform":{"translate":[0,-20]}}]});
+		edit(&mut reopened, edit_blade).await;
+		assert_eq!(placed(&reopened), [([-496., -272.], Some(1.)), ([304., -272.], Some(0.4))]);
+	}
+}
+
+#[tokio::test]
 async fn round_trip_drawn_shapes() {
 	let mut editor = EditorTestUtils::create();
 	editor.new_document().await;

@@ -35,6 +35,7 @@ pub struct EditLayers {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DocumentLayerEdit {
 	pub layer_id: String,
+	pub name: Option<String>,
 	pub fill: Option<FillSpec>,
 	pub stroke: Option<StrokeEdit>,
 	pub opacity: Option<f64>,
@@ -355,7 +356,7 @@ impl Editor {
 			return Ok((Vec::new(), self.write_outcome(record, true)?));
 		}
 		let (doc_id, document) = self.editable_document(&request.document_id, &request.revision)?;
-		let (messages, affected_layer_ids) = plan_delete_layers_messages(&request.layer_ids, &document.network_interface)?;
+		let (messages, affected_layer_ids) = plan_delete_layers_messages(&request.layer_ids, document)?;
 		let frontend = self.apply_selection_edits(messages);
 		let record = IdempotentRecord {
 			affected_layer_ids,
@@ -411,7 +412,7 @@ impl Editor {
 			request.parent_id.as_deref(),
 			request.insert_index,
 			request.preserve_visual_transform,
-			&document.network_interface,
+			document,
 			geometry_pending,
 		)?;
 		let frontend = self.apply_selection_edits(messages);
@@ -540,6 +541,7 @@ impl Editor {
 						for e in edits {
 							resolved_edits.push(DocumentLayerEdit {
 								layer_id: resolve_ref(&e.layer_id, &refs)?,
+								name: e.name.clone(),
 								fill: e.fill.clone(),
 								stroke: e.stroke.as_ref().map(|s| StrokeEdit {
 									color: s.color.clone(),
@@ -581,7 +583,7 @@ impl Editor {
 					}
 					DocumentOp::DeleteLayers { layer_ids } => {
 						let resolved_ids: Vec<String> = layer_ids.iter().map(|id| resolve_ref(id, &refs)).collect::<Result<_, _>>()?;
-						let (msgs, affected) = plan_delete_layers_messages(&resolved_ids, network)?;
+						let (msgs, affected) = plan_delete_layers_messages(&resolved_ids, document)?;
 						push_affected(affected);
 						msgs
 					}
@@ -613,7 +615,7 @@ impl Editor {
 					} => {
 						let resolved_ids: Vec<String> = layer_ids.iter().map(|id| resolve_ref(id, &refs)).collect::<Result<_, _>>()?;
 						let resolved_parent = resolve_opt_ref(parent_id.as_ref(), &refs)?;
-						let (msgs, affected) = plan_move_layers_messages(&resolved_ids, resolved_parent.as_deref(), *insert_index, *preserve_visual_transform, network, geometry_pending)?;
+						let (msgs, affected) = plan_move_layers_messages(&resolved_ids, resolved_parent.as_deref(), *insert_index, *preserve_visual_transform, document, geometry_pending)?;
 						push_affected(affected);
 						msgs
 					}
@@ -735,7 +737,7 @@ impl Editor {
 	}
 }
 
-fn plan_edit_layers_messages(
+pub(super) fn plan_edit_layers_messages(
 	edits: &[DocumentLayerEdit],
 	network: &NodeNetworkInterface,
 	geometry_pending: bool,
@@ -744,13 +746,23 @@ fn plan_edit_layers_messages(
 	let mut messages = Vec::new();
 	let mut affected = Vec::with_capacity(targets.len());
 	for (layer, edit) in targets.into_iter().zip(edits) {
+		if let Some(name) = &edit.name {
+			messages.push(
+				NodeGraphMessage::SetDisplayNameImpl {
+					node_id: layer.to_node(),
+					network_path: Vec::new(),
+					alias: name.trim().to_owned(),
+				}
+				.into(),
+			);
+		}
 		let fill = edit.fill.as_ref().map(validate_fill_spec).transpose()?;
 		let blend_mode = edit.blend_mode.as_deref().map(parse_blend_mode).transpose()?;
 		plan_style(layer, fill.as_ref(), edit.stroke.as_ref(), network, &mut messages)?;
 		plan_blending(layer, edit.opacity, blend_mode, network, &mut messages)?;
 
 		let has_path = !edit.anchors.is_empty() || !edit.segments.is_empty() || !edit.insert_anchors.is_empty() || !edit.remove_anchors.is_empty();
-		if fill.is_none() && edit.stroke.is_none() && edit.opacity.is_none() && blend_mode.is_none() && edit.transform.is_none() && !has_path {
+		if edit.name.is_none() && fill.is_none() && edit.stroke.is_none() && edit.opacity.is_none() && blend_mode.is_none() && edit.transform.is_none() && !has_path {
 			return Err(SelectionError::EmptyLayerEdit(edit.layer_id.clone()));
 		}
 
@@ -928,8 +940,10 @@ fn plan_boolean_layers_messages(
 	Ok((create_msgs, move_msgs, bool_id, refs))
 }
 
-fn plan_delete_layers_messages(layer_ids: &[String], network: &NodeNetworkInterface) -> Result<(Vec<Message>, Vec<String>), SelectionError> {
+fn plan_delete_layers_messages(layer_ids: &[String], document: &DocumentMessageHandler) -> Result<(Vec<Message>, Vec<String>), SelectionError> {
+	let network = &document.network_interface;
 	let targets = document_targets(network, layer_ids.iter(), Access::Edit)?;
+	document.validate_symbol_deletion(&targets)?;
 	let metadata = network.document_metadata();
 	let target_set: HashSet<_> = targets.iter().copied().collect();
 	// Only delete shallowest roots; deleting a parent deletes its children.
@@ -1060,9 +1074,10 @@ fn plan_move_layers_messages(
 	parent_id: Option<&str>,
 	insert_index: Option<usize>,
 	preserve_visual_transform: bool,
-	network: &NodeNetworkInterface,
+	document: &DocumentMessageHandler,
 	geometry_pending: bool,
 ) -> Result<(Vec<Message>, Vec<String>), SelectionError> {
+	let network = &document.network_interface;
 	let targets = document_targets(network, layer_ids.iter(), Access::Edit)?;
 	let metadata = network.document_metadata();
 	let parent = match parent_id {
@@ -1071,6 +1086,7 @@ fn plan_move_layers_messages(
 	};
 	let insert_index = insert_index.unwrap_or(0);
 	validate_move_destination(&targets, parent, insert_index, network)?;
+	document.validate_symbol_move(&targets, parent)?;
 
 	let needs_compensation = preserve_visual_transform && targets.iter().any(|l| l.parent(metadata) != Some(parent));
 	if needs_compensation && geometry_pending {

@@ -13,8 +13,8 @@ use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPoin
 use graphite_editor::messages::prelude::*;
 use graphite_editor::node_graph_executor::NodeRuntime;
 use graphite_editor::selection::{
-	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers, GroupSelection, LayerEdits,
-	MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, ReadSelectionPaths, SelectionEdit, SelectionError, SetSelectionFill, WriteOutcome,
+	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DuplicateLayers, EditLayerParameters, EditLayers, EditSymbol, ExportPngOptions, GroupLayers, GroupSelection,
+	LayerEdits, MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, ReadSelectionPaths, SelectionEdit, SelectionError, SetSelectionFill, WriteOutcome,
 };
 use graphite_editor::task::{Spawn, Task};
 use serde::Deserialize;
@@ -58,6 +58,8 @@ enum Command {
 	ReadSelection {},
 	ReadSelectionPaths(ReadSelectionPaths),
 	ReadDocument {},
+	ReadSymbols {},
+	EditSymbol(EditSymbol),
 	ReadLayers(ReadLayers),
 	ReadPaths(ReadPaths),
 	ReadLayerParameters(ReadLayerParameters),
@@ -209,12 +211,24 @@ impl Driver {
 		};
 		let messages = match command {
 			Command::NewDocument { name } => self.editor.handle_message(PortfolioMessage::NewDocumentWithName { name }),
-			Command::OpenDocument { path } => self.editor.handle_message(PortfolioMessage::OpenDocumentFile {
-				document_name: path.file_stem().map(|name| name.to_string_lossy().into_owned()),
-				document_path: None,
-				content: std::fs::read(path)?,
-				fresh_identity: true,
-			}),
+			Command::OpenDocument { path } => {
+				let document_name = path.file_stem().map(|name| name.to_string_lossy().into_owned());
+				let content = std::fs::read(path)?;
+				if content.trim_ascii_start().starts_with(b"{") {
+					self.editor.handle_message(PortfolioMessage::OpenLegacyDocumentFile {
+						document_name,
+						document_path: None,
+						document_serialized_content: String::from_utf8(content)?,
+					})
+				} else {
+					self.editor.handle_message(PortfolioMessage::OpenDocumentFile {
+						document_name,
+						document_path: None,
+						content,
+						fresh_identity: true,
+					})
+				}
+			}
 			Command::SaveDocument { path } => {
 				pending = Pending::Save(path);
 				self.editor.handle_message(DocumentMessage::SaveDocumentAs)
@@ -227,6 +241,12 @@ impl Driver {
 			Command::ReadSelection {} => return Ok(serde_json::to_value(self.editor.selection_snapshot()?)?),
 			Command::ReadSelectionPaths(request) => return Ok(serde_json::to_value(self.editor.read_selection_paths(&request)?)?),
 			Command::ReadDocument {} => return Ok(serde_json::to_value(self.editor.document_snapshot()?)?),
+			Command::ReadSymbols {} => return Ok(serde_json::to_value(self.editor.read_symbols()?)?),
+			Command::EditSymbol(request) => {
+				let (messages, outcome) = self.editor.edit_symbol(&request)?;
+				pending = Pending::Outcome(outcome);
+				messages
+			}
 			Command::ReadLayers(request) => return Ok(serde_json::to_value(self.editor.read_layers(&request)?)?),
 			Command::ReadPaths(request) => return Ok(serde_json::to_value(self.editor.read_paths(&request)?)?),
 			Command::ReadLayerParameters(request) => return Ok(serde_json::to_value(self.editor.read_layer_parameters(&request)?)?),
