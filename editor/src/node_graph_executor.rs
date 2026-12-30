@@ -576,12 +576,14 @@ impl NodeGraphExecutor {
 		// Calculate the bounding box of the region to be exported (artboard bounds always contribute).
 		// `AllArtwork` and `Selection` expand layer bounds by the rendered stroke width and effects reach so strokes
 		// and shadows drawn at render-time (without a `Solidify Stroke`) aren't clipped at the export canvas edge.
-		let bounds = match export_config.bounds {
-			ExportBounds::AllArtwork | ExportBounds::AllArtboards => document.network_interface.document_bounds_document_space_with_stroke_and_effects(true),
-			ExportBounds::Selection => document.network_interface.selected_bounds_document_space_with_stroke_and_effects(true, &[]),
-			ExportBounds::Artboard(id) => document.metadata().bounding_box_document(id),
-		}
-		.ok_or_else(|| "No bounding box".to_string())?;
+		let bounds = export_config
+			.custom_bounds
+			.or_else(|| match export_config.bounds {
+				ExportBounds::AllArtwork | ExportBounds::AllArtboards => document.network_interface.document_bounds_document_space_with_stroke_and_effects(true),
+				ExportBounds::Selection => document.network_interface.selected_bounds_document_space_with_stroke_and_effects(true, &[]),
+				ExportBounds::Artboard(id) => document.metadata().bounding_box_document(id),
+			})
+			.ok_or_else(|| "No bounding box".to_string())?;
 
 		// The render divides by the scale, so it can't be zero
 		let scale = export_config.scale_factor.max(f64::EPSILON);

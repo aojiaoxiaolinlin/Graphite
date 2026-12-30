@@ -1,9 +1,12 @@
-//! Synchronous selection commands for clients of the running web editor.
+//! Synchronous selection and document-level object commands for clients of the running web editor.
 
 use crate::{EDITOR, EDITOR_HAS_CRASHED, EDITOR_WRAPPER};
 use editor::application::Editor;
 use editor::messages::prelude::FrontendMessage;
-use editor::selection::{CreateShapes, LayerEdits, ReadSelectionPaths, SelectionEdit, SelectionError, SetSelectionFill};
+use editor::selection::{
+	BatchDocumentOps, CreateShapes, DeleteLayers, DuplicateLayers, EditLayers, GroupLayers, GroupSelection, LayerEdits, MoveLayers, ReadLayers, ReadPaths, ReadSelectionPaths, SelectionEdit,
+	SelectionError, SetSelectionFill, WriteOutcome,
+};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::*;
@@ -21,10 +24,42 @@ fn with_editor<T>(operation: impl FnOnce(&mut Editor) -> Result<T, SelectionErro
 	})
 }
 
+fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsError> {
+	Ok(value.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
+}
+
 #[wasm_bindgen(js_name = readSelection)]
 pub fn read_selection() -> Result<JsValue, JsError> {
 	let snapshot = with_editor(|editor| editor.selection_snapshot())?;
-	Ok(snapshot.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
+	to_js(&snapshot)
+}
+
+/// Read the full document layer tree without modifying the artist's selection.
+#[wasm_bindgen(js_name = readDocument)]
+pub fn read_document() -> Result<JsValue, JsError> {
+	let snapshot = with_editor(|editor| editor.document_snapshot())?;
+	to_js(&snapshot)
+}
+
+/// Read all document layers or a specific subset by ID, without modifying the artist's selection.
+#[wasm_bindgen(js_name = readLayers)]
+pub fn read_layers(request: JsValue) -> Result<JsValue, JsError> {
+	let request: ReadLayers = if request.is_undefined() || request.is_null() {
+		ReadLayers::default()
+	} else {
+		let Request::Valid(req): Request<ReadLayers> = serde_wasm_bindgen::from_value(request)?;
+		req
+	};
+	let snapshot = with_editor(|editor| editor.read_layers(&request))?;
+	to_js(&snapshot)
+}
+
+/// Return path anchors and segment controls in document coordinates for arbitrary layers by ID.
+#[wasm_bindgen(js_name = readPaths)]
+pub fn read_paths(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<ReadPaths> = serde_wasm_bindgen::from_value(request)?;
+	let paths = with_editor(|editor| editor.read_paths(&request))?;
+	to_js(&paths)
 }
 
 #[wasm_bindgen(js_name = setSelectionFill)]
@@ -48,12 +83,19 @@ pub fn create_shapes(request: JsValue) -> Result<JsValue, JsError> {
 	apply_edit(|editor| editor.create_shapes(&request))
 }
 
+/// Group selected sibling layers by ID and name the new group in one undo step.
+#[wasm_bindgen(js_name = groupSelection)]
+pub fn group_selection(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<GroupSelection> = serde_wasm_bindgen::from_value(request)?;
+	apply_edit(|editor| editor.group_selection(&request))
+}
+
 /// Return selected path anchors and segment controls in document coordinates.
 #[wasm_bindgen(js_name = readSelectionPaths)]
 pub fn read_selection_paths(request: JsValue) -> Result<JsValue, JsError> {
 	let Request::Valid(request): Request<ReadSelectionPaths> = serde_wasm_bindgen::from_value(request)?;
 	let paths = with_editor(|editor| editor.read_selection_paths(&request))?;
-	Ok(paths.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
+	to_js(&paths)
 }
 
 /// Apply a different set of path and paint edits to each targeted layer in one undo step.
@@ -70,6 +112,48 @@ pub fn edit_selection(request: JsValue) -> Result<JsValue, JsError> {
 	apply_edit(|editor| editor.edit_selection(&request))
 }
 
+/// Edit arbitrary layers by ID without modifying the artist's selection.
+#[wasm_bindgen(js_name = editLayers)]
+pub fn edit_layers(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<EditLayers> = serde_wasm_bindgen::from_value(request)?;
+	apply_document_edit(|editor| editor.edit_layers(&request))
+}
+
+/// Group sibling layers by ID without modifying the artist's selection.
+#[wasm_bindgen(js_name = groupLayers)]
+pub fn group_layers(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<GroupLayers> = serde_wasm_bindgen::from_value(request)?;
+	apply_document_edit(|editor| editor.group_layers(&request))
+}
+
+/// Delete layers by ID in one undo step.
+#[wasm_bindgen(js_name = deleteLayers)]
+pub fn delete_layers(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<DeleteLayers> = serde_wasm_bindgen::from_value(request)?;
+	apply_document_edit(|editor| editor.delete_layers(&request))
+}
+
+/// Duplicate layers or groups by ID in one undo step.
+#[wasm_bindgen(js_name = duplicateLayers)]
+pub fn duplicate_layers(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<DuplicateLayers> = serde_wasm_bindgen::from_value(request)?;
+	apply_document_edit(|editor| editor.duplicate_layers(&request))
+}
+
+/// Reorder or reparent layers by ID in one undo step.
+#[wasm_bindgen(js_name = moveLayers)]
+pub fn move_layers(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<MoveLayers> = serde_wasm_bindgen::from_value(request)?;
+	apply_document_edit(|editor| editor.move_layers(&request))
+}
+
+/// Execute multiple document operations atomically in one undo step with in-batch `$ref` support.
+#[wasm_bindgen(js_name = applyDocumentBatch)]
+pub fn apply_document_batch(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<BatchDocumentOps> = serde_wasm_bindgen::from_value(request)?;
+	apply_document_edit(|editor| editor.apply_document_batch(&request))
+}
+
 fn apply_edit(operation: impl FnOnce(&mut Editor) -> Result<Vec<FrontendMessage>, SelectionError>) -> Result<JsValue, JsError> {
 	let wrapper = EDITOR_WRAPPER
 		.with(|slot| slot.try_lock().ok().and_then(|guard| guard.clone()))
@@ -78,4 +162,13 @@ fn apply_edit(operation: impl FnOnce(&mut Editor) -> Result<Vec<FrontendMessage>
 	// Release both locks before invoking any JS callbacks.
 	wrapper.deliver_frontend_messages(messages);
 	read_selection()
+}
+
+fn apply_document_edit(operation: impl FnOnce(&mut Editor) -> Result<(Vec<FrontendMessage>, WriteOutcome), SelectionError>) -> Result<JsValue, JsError> {
+	let wrapper = EDITOR_WRAPPER
+		.with(|slot| slot.try_lock().ok().and_then(|guard| guard.clone()))
+		.ok_or_else(|| JsError::new("Editor UI is not ready"))?;
+	let (messages, outcome) = with_editor(operation)?;
+	wrapper.deliver_frontend_messages(messages);
+	to_js(&outcome)
 }

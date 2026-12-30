@@ -4,6 +4,7 @@ pub use graphene_std::uuid::*;
 
 pub struct Editor {
 	pub dispatcher: Dispatcher,
+	pub(crate) idempotency: crate::selection::IdempotencyCache,
 }
 
 impl Editor {

@@ -10,6 +10,8 @@ use serde::Deserialize;
 pub struct GroupSelection {
 	pub document_id: String,
 	pub revision: String,
+	#[serde(default)]
+	pub request_id: Option<String>,
 	pub layer_ids: Vec<String>,
 	pub name: String,
 }
@@ -18,7 +20,13 @@ impl Editor {
 	/// Group an explicit subset of selected siblings at the topmost target's position. As with
 	/// Group Selected, children keep their panel order and the new group becomes the selection.
 	pub fn group_selection(&mut self, request: &GroupSelection) -> Result<Vec<FrontendMessage>, SelectionError> {
-		let (_, document) = self.editable_document(&request.document_id, &request.revision)?;
+		let request_id = super::idempotency::IdempotencyCache::validate_request_id(request.request_id.as_deref())?;
+		if let Some(req_id) = request_id
+			&& self.check_idempotent(&request.document_id, req_id)?.is_some()
+		{
+			return Ok(Vec::new());
+		}
+		let (doc_id, document) = self.editable_document(&request.document_id, &request.revision)?;
 		let name = request.name.trim();
 		if name.is_empty() {
 			return Err(SelectionError::InvalidGroupName);
@@ -37,7 +45,7 @@ impl Editor {
 		let nodes = targets.into_iter().map(LayerNodeIdentifier::to_node).collect();
 		let id = NodeId::new();
 		let group = LayerNodeIdentifier::new_unchecked(id);
-		Ok(self.apply_selection_edits(vec![
+		let frontend = self.apply_selection_edits(vec![
 			DocumentMessage::NameInteraction { action: "Grouped Layers".into() }.into(),
 			NodeGraphMessage::SelectedNodesSet { nodes }.into(),
 			GraphOperationMessage::NewCustomLayer {
@@ -54,7 +62,20 @@ impl Editor {
 			}
 			.into(),
 			DocumentMessage::MoveSelectedLayersToGroup { parent: group }.into(),
-		]))
+		]);
+		if let Some(req_id) = request_id {
+			let group_id = id.0.to_string();
+			self.idempotency.insert(
+				doc_id,
+				req_id.to_owned(),
+				super::idempotency::IdempotentRecord {
+					created_layer_ids: vec![group_id.clone()],
+					affected_layer_ids: vec![group_id],
+					..Default::default()
+				},
+			);
+		}
+		Ok(frontend)
 	}
 }
 
@@ -71,6 +92,7 @@ mod tests {
 		GroupSelection {
 			document_id: snapshot.document_id,
 			revision: snapshot.revision,
+			request_id: None,
 			layer_ids: targets.iter().copied().map(layer_id).collect(),
 			name: "剑柄".into(),
 		}

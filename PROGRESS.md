@@ -251,3 +251,23 @@ JSONL
 - 在仓库根目录按上一节命令构建驱动，然后运行 `python3 editor/examples/native-driver/sword.py --output target/grouped-sword`。三层短剑按逆序提交 ID，分组前后的 PNG 逐字节一致。一次撤销和重做后整组平移，再调整剑尖。重开 `grouped.graphite` 后核对组名、成员顺序和路径数据。[可重放场景](editor/examples/native-driver/sword.py)
 - 另用 21 层短剑将护手、剑身和剑柄分别成组，再嵌入“短剑”组。整组旋转 25°、缩放至 88% 后，撤销恢复原图，重做与保存重开的 PNG 逐字节一致。运行时 ICU4X 提示缺少中日文分词模型，中文组名可保存和读取。
 - `cargo test --locked -p graphite-editor --lib` 通过 1,272 项，按设置跳过 2 项。选区相关 23 项均通过。
+
+
+## 2026-12-30 · 第六步，文档级对象操作协议（无侵入读树、跨选区编辑、图层/路径原语与幂等）
+
+基于 `develop`（`47af8aa9d`）完成 AOJIAO-1，将共享 Rust 编辑内核与原生驱动升级为无侵入的文档级对象操作协议，并同步补齐 Web Wasm 入口。[文档读取与导出](editor/src/selection/document.rs) · [文档对象原语与批处理](editor/src/selection/ops.rs) · [幂等缓存](editor/src/selection/idempotency.rs) · [路径拓扑](editor/src/selection/path.rs) · [Web 入口](frontend/wrapper/src/selection.rs) · [原生驱动](editor/examples/native-driver/main.rs)
+
+- **无侵入文档读取**：新增 `Editor::document_snapshot`（`readDocument`）、`Editor::read_layers`（`readLayers`）与 `Editor::read_paths`（`readPaths`）。在不改动画师当前选区的前提下，返回文档 ID、`revision`、`geometryPending`、`selectedLayerIds` 及完整图层树（含 `kind`、`depth`、`panelIndex`、父子关系、可见性、继承锁定态、文档/视口包围盒、样式摘要与可编辑标志）以及任意图层的原生路径锚点与控制柄。既有 `readSelection` / `readSelectionPaths` 完全向后兼容。
+- **按 ID 跨选区编辑与高频原语**：新增 `editLayers`、`groupLayers`、`deleteLayers`、`duplicateLayers` 与 `moveLayers`，全程保持画师选区不被抢占，沿用乐观锁（`documentId` + `revision`）、父级锁定与共享/连线保护及单步撤销：
+  - `deleteLayers` 按 ID 批量删除（自动收敛浅层祖先，避免重复删除子节点）。
+  - `duplicateLayers` 按 ID 复制图层或组，支持可选新名称、`clientId` 与文档坐标偏移量，返回新图层 ID。
+  - `moveLayers` 支持同父级 Z-order 重排及跨父级移动（默认 `preserveVisualTransform: true`，通过新旧父级到文档空间的变换补偿保持视觉位置一致，并校验画板层级规则与防环）。
+  - 路径拓扑扩展 `insertAnchors`（`splitSegment` 曲线保形分割或显式文档坐标插点、`appendAnchor` 端点延伸）与 `removeAnchors`（默认 `bridge: true` 桥接相邻节点）。
+- **幂等保护与批内引用**：所有写操作支持可选 `requestId`，同一文档会话内重复提交返回缓存的 `WriteOutcome`（`replayed: true`），避免重试导致重复建图或重复偏移。新增 `applyDocumentBatch`，在单一事务/单步撤销内顺序执行建图、分组、改色、复制、删除与重排，支持 `clientId` 与 `$ref` 批内临时引用；任一步失败通过 `AbortTransaction` 整批原子回滚。
+- **原生驱动、局部预览与 Web Wasm**：`native-driver` 完整接入上述 JSON Lines 命令，`exportPng` 支持全画稿、指定画板（`artboardId`）、指定图层包围盒（`layerIds` + `padding`）及显式文档矩形（`bounds` + `scaleFactor`）导出。`frontend/wrapper/src/selection.rs` 同步补齐 `groupSelection` 及新增文档级读写与批处理入口。
+
+### 验证结果
+
+- `cargo test --locked -p graphite-editor --lib` 通过 1,276 项，按设置跳过 2 项（其中 `selection::` 共 27 项全部通过，新增跨选区保选区编辑、删/复制/跨父级视觉补偿移动、路径增删锚点、`requestId` 幂等、`clientId`/`$ref` 批处理与失败原子回滚单测）。
+- 构建 `native-driver` 后运行既有 `sword.py`（1.26 s）与新增 `document_ops.py`（1.37 s）全部通过，覆盖无选区读树、跨选区编辑、删/复制/跨父级重排、增删锚点、局部/全局 PNG 导出、`requestId` 幂等、单步撤销/重做及 `.graphite` 保存重开逐字节一致。[文档协议回归脚本](editor/examples/native-driver/document_ops.py)
+- `cargo check --locked -p graphite-wasm-wrapper` 检查通过，无编译错误或警告。

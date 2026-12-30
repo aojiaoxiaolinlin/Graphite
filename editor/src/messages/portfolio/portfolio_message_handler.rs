@@ -1382,6 +1382,7 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 					file_type,
 					scale_factor,
 					bounds,
+					custom_bounds: None,
 					text_as_outlines,
 					animation_time,
 					artboard_name,
