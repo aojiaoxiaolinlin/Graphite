@@ -6,8 +6,8 @@ use crate::messages::portfolio::document::overlays::utility_types::OverlayContex
 use crate::messages::portfolio::document::utility_types::document_metadata::LayerNodeIdentifier;
 use crate::messages::portfolio::document::utility_types::network_interface::InputConnector;
 use crate::messages::tool::common_functionality::color_selector::{
-	DrawingToolState, apply_fill_color_pick, apply_fill_enabled, apply_stroke_color_pick, apply_stroke_enabled, apply_working_colors, reset_colors_on_deactivation, swap_fill_and_stroke,
-	sync_drawing_state,
+	DrawingToolState, apply_fill_color_pick, apply_fill_enabled, apply_stroke_color_pick, apply_stroke_enabled, apply_working_colors, fill_working_color, reset_colors_on_deactivation,
+	stroke_working_color, swap_fill_and_stroke, sync_drawing_state,
 };
 use crate::messages::tool::common_functionality::drag_smoothing::smoothed_line;
 use crate::messages::tool::common_functionality::graph_modification_utils;
@@ -15,6 +15,7 @@ use crate::messages::tool::common_functionality::path_flows::relative_handles;
 use crate::messages::tool::common_functionality::resize::translation_transform_set;
 use crate::messages::tool::common_functionality::stroke_options::{StrokeOptionsUpdate, apply_stroke_option, create_stroke_options_popover_widget};
 use crate::messages::tool::common_functionality::utility_functions::closest_open_path_endpoint;
+use crate::messages::tool::common_functionality::variable_width_contour::{PressureSample, build_variable_width_contour};
 use crate::messages::tool::utility_types::DocumentToolData;
 use glam::DVec2;
 use graph_craft::document::value::TaggedValue;
@@ -41,6 +42,8 @@ pub struct FreehandOptions {
 	drawing: DrawingToolState,
 	/// Whether a drawn path is evened out into curves and straight lines once released, rather than kept as the polyline the pointer drew.
 	smooth: bool,
+	/// Whether pen pressure generates a variable-width closed contour instead of a uniform-width stroked centerline.
+	pressure_width: bool,
 }
 
 impl Default for FreehandOptions {
@@ -48,6 +51,7 @@ impl Default for FreehandOptions {
 		Self {
 			drawing: DrawingToolState::new(false),
 			smooth: true,
+			pressure_width: true,
 		}
 	}
 }
@@ -90,6 +94,7 @@ pub enum FreehandOptionsUpdate {
 	StrokeColor(Option<Color>),
 	StrokeEnabled(bool),
 	Smooth(bool),
+	PressureWidth(bool),
 	SwapFillAndStroke,
 	WorkingColorsChanged,
 }
@@ -215,6 +220,33 @@ impl LayoutHolder for FreehandTool {
 				.widget_instance(),
 		);
 
+		widgets.push(Separator::new(SeparatorStyle::Related).widget_instance());
+
+		let pressure_label = "Pressure";
+		let pressure_description =
+			"Uses stylus pressure to generate an editable variable-width closed contour. Regular mouse input without pressure falls back to a uniform-width stroke.";
+		let pressure_checkbox = CheckboxId::new();
+		widgets.push(
+			CheckboxInput::new(self.options.pressure_width)
+				.tooltip_label(pressure_label)
+				.tooltip_description(pressure_description)
+				.for_label(pressure_checkbox)
+				.on_update(|checkbox: &CheckboxInput| {
+					FreehandToolMessage::UpdateOptions {
+						options: FreehandOptionsUpdate::PressureWidth(checkbox.checked),
+					}
+					.into()
+				})
+				.widget_instance(),
+		);
+		widgets.push(
+			TextLabel::new(pressure_label)
+				.tooltip_label(pressure_label)
+				.tooltip_description(pressure_description)
+				.for_checkbox(pressure_checkbox)
+				.widget_instance(),
+		);
+
 		Layout(vec![LayoutGroup::row(widgets)])
 	}
 }
@@ -259,6 +291,7 @@ impl<'a> MessageHandler<ToolMessage, &mut ToolActionMessageContext<'a>> for Free
 				apply_stroke_enabled(&mut self.options.drawing, enabled, context.global_tool_data, context.document, responses);
 			}
 			FreehandOptionsUpdate::Smooth(smooth) => self.options.smooth = smooth,
+			FreehandOptionsUpdate::PressureWidth(pressure_width) => self.options.pressure_width = pressure_width,
 			FreehandOptionsUpdate::SwapFillAndStroke => {
 				swap_fill_and_stroke(&mut self.options.drawing, context.document, responses);
 			}
@@ -300,6 +333,12 @@ impl ToolTransition for FreehandTool {
 	}
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PointerSample {
+	position: DVec2,
+	pressure: Option<f64>,
+}
+
 #[derive(Default)]
 struct FreehandToolData {
 	dragged: bool,
@@ -307,9 +346,15 @@ struct FreehandToolData {
 	/// What a press begins drawing in once the pointer has gone somewhere, since a click adds nothing.
 	pending: Option<PendingLayer>,
 	/// Where the pointer has gone that isn't drawn yet, in document space, beginning with the press if there's still nothing drawn.
-	undrawn: Vec<DVec2>,
+	undrawn: Vec<PointerSample>,
 	/// The anchors drawn so far with their positions in the layer's space, beginning with any endpoint being continued.
 	drawn: Vec<(PointId, DVec2)>,
+	/// Recorded layer-space positions and optional pressure values for variable-width contour generation.
+	samples: Vec<PointerSample>,
+	/// Whether any pointer sample in this drag reported stylus pressure.
+	has_pressure: bool,
+	/// Whether this drag created a brand-new layer (as opposed to continuing or appending to an existing layer).
+	created_new_layer: bool,
 	/// Whether the first of the anchors drawn is the endpoint of a path being continued.
 	continued: bool,
 	/// Whether that's where the path sets out, so what's drawn runs toward it and the whole goes on as one path.
@@ -403,6 +448,131 @@ impl FreehandToolData {
 			responses.add(FreehandToolMessage::SmoothJoin { layer, anchor: first_point });
 		}
 	}
+
+	/// Replaces the live preview polyline with a closed, editable variable-width Bezier contour driven by recorded pen pressure.
+	fn finalize_pressure_contour(
+		&self,
+		options: &FreehandOptions,
+		document: &DocumentMessageHandler,
+		global_tool_data: &DocumentToolData,
+		responses: &mut VecDeque<Message>,
+	) {
+		let Some(layer) = self.layer else { return };
+		let Some((path_node, Some(_))) = document.network_interface.layer_path_node(layer) else { return };
+		let to_viewport = document.metadata().transform_to_viewport_if_feeds(layer, &document.network_interface);
+		let det = to_viewport.matrix2.determinant().abs();
+		if det < f64::EPSILON {
+			return;
+		}
+
+		// Fill any missing pressure values in a mixed stream from the nearest recorded pressure.
+		let initial_pressure = self.samples.iter().find_map(|sample| sample.pressure).unwrap_or(1.0);
+		let mut last_pressure = initial_pressure;
+		let viewport_samples: Vec<PressureSample> = self
+			.samples
+			.iter()
+			.map(|sample| {
+				if let Some(p) = sample.pressure {
+					last_pressure = p;
+				}
+				PressureSample {
+					position: to_viewport.transform_point2(sample.position),
+					pressure: last_pressure,
+				}
+			})
+			.collect();
+
+		let base_width_px = options.drawing.effective_line_weight() * det.sqrt();
+		let Some(viewport_segments) = build_variable_width_contour(&viewport_samples, base_width_px, options.smooth) else {
+			return;
+		};
+
+		let viewport_to_layer = Affine::new(to_viewport.inverse().to_cols_array());
+		let segments: Vec<PathSeg> = viewport_segments.into_iter().map(|seg| viewport_to_layer * seg).collect();
+		if segments.len() < 3 {
+			return;
+		}
+
+		let mut modification = self.modification_before.clone();
+		let point_ids: Vec<PointId> = (0..segments.len()).map(|_| PointId::generate()).collect();
+		for (&id, segment) in point_ids.iter().zip(&segments) {
+			modification.modify(&VectorModificationType::InsertPoint {
+				id,
+				position: point_to_dvec2(segment.start()),
+			});
+		}
+
+		let mut segment_handles: Vec<(Option<(HandleId, DVec2)>, Option<(HandleId, DVec2)>)> = Vec::with_capacity(segments.len());
+		for (index, segment) in segments.iter().enumerate() {
+			let start = point_ids[index];
+			let end = point_ids[(index + 1) % point_ids.len()];
+			let id = SegmentId::generate();
+			let handles = relative_handles(segment);
+			modification.modify(&VectorModificationType::InsertSegment {
+				id,
+				points: [start, end],
+				handles,
+			});
+
+			let leaving = handles[0].map(|handle| (HandleId::primary(id), handle));
+			let arriving = handles[1].map(|handle| (HandleId::end(id), -handle));
+			segment_handles.push((leaving, arriving));
+		}
+
+		for index in 0..segment_handles.len() {
+			let arriving = segment_handles[index].1;
+			let leaving = segment_handles[(index + 1) % segment_handles.len()].0;
+			if let Some(handles) = smooth_pair(arriving, leaving) {
+				modification.modify(&VectorModificationType::SetSmoothPair { handles, smooth: true });
+			}
+		}
+
+		let input_connector = InputConnector::node_at_index(path_node, path::ModificationInput::INDEX);
+		let is_exposed = document.network_interface.input_from_connector(&input_connector, &[]).is_some_and(|input| input.is_exposed());
+		responses.add(NodeGraphMessage::SetInput {
+			input_connector,
+			input: NodeInput::value(TaggedValue::VectorModification(Box::new(modification)), is_exposed),
+		});
+
+		if self.created_new_layer {
+			let stroke_fallback = stroke_working_color(global_tool_data, options.drawing.colors_swapped);
+			let fill_fallback = fill_working_color(global_tool_data, options.drawing.colors_swapped);
+			let contour_paint = options
+				.drawing
+				.stroke
+				.new_shape_paint(options.drawing.natural_stroke_enabled, stroke_fallback)
+				.filter(|paint| !matches!(paint, FillChoice::None))
+				.or_else(|| {
+					options
+						.drawing
+						.fill
+						.new_shape_paint(options.drawing.natural_fill_enabled, fill_fallback)
+						.filter(|paint| !matches!(paint, FillChoice::None))
+				})
+				.unwrap_or(FillChoice::Solid(stroke_fallback));
+
+			match contour_paint {
+				FillChoice::Solid(color) => responses.add(GraphOperationMessage::FillColorSet { layer, color: Some(color) }),
+				FillChoice::Gradient(ramp) => responses.add(GraphOperationMessage::FillGradientSet {
+					layer,
+					gradient: graphene_std::vector::Gradient::from(&ramp),
+					gradient_form: None,
+					gradient_settings: (&ramp).into(),
+					transform: None,
+				}),
+				FillChoice::None => {}
+			}
+
+			if let Some(stroke_node) = graph_modification_utils::get_stroke_id(layer, &document.network_interface) {
+				responses.add(NodeGraphMessage::DeleteNodes {
+					node_ids: vec![stroke_node],
+					delete_children: true,
+				});
+			}
+		}
+
+		responses.add(NodeGraphMessage::RunDocumentGraph);
+	}
 }
 
 /// The two handles as a smooth pair, if the heading arriving with one goes on in that leaving with the other.
@@ -488,18 +658,26 @@ impl Fsm for FreehandToolFsmState {
 					tool_data.pending = Some(PendingLayer::Continue { layer, endpoint, position });
 				}
 
-				tool_data.undrawn.push(document.metadata().document_to_viewport.inverse().transform_point2(input.mouse.position));
+				tool_data.undrawn.push(PointerSample {
+					position: document.metadata().document_to_viewport.inverse().transform_point2(input.mouse.position),
+					pressure: input.mouse.pressure,
+				});
+				tool_data.has_pressure |= input.mouse.pressure.is_some();
 
 				FreehandToolFsmState::Drawing
 			}
 			(FreehandToolFsmState::Drawing, FreehandToolMessage::PointerMove) => {
 				let document_to_viewport = document.metadata().document_to_viewport;
 				let viewport_to_document = document_to_viewport.inverse();
-				let passed = input.take_pointer_path().into_iter().map(|state| viewport_to_document.transform_point2(state.position));
+				let passed = input.take_pointer_path().into_iter().map(|state| PointerSample {
+					position: viewport_to_document.transform_point2(state.position),
+					pressure: state.pressure,
+				});
 				tool_data.undrawn.extend(passed);
+				tool_data.has_pressure |= tool_data.undrawn.iter().any(|sample| sample.pressure.is_some());
 
 				if let Some(pending) = tool_data.pending.clone() {
-					let mut in_viewport = tool_data.undrawn.iter().map(|&position| document_to_viewport.transform_point2(position));
+					let mut in_viewport = tool_data.undrawn.iter().map(|sample| document_to_viewport.transform_point2(sample.position));
 					let Some(press) = in_viewport.next() else { return self };
 					if !in_viewport.any(|position| position.distance(press) > DRAG_THRESHOLD) {
 						return self;
@@ -507,6 +685,7 @@ impl Fsm for FreehandToolFsmState {
 
 					responses.add(DocumentMessage::StartTransaction);
 					let mut undrawn = std::mem::take(&mut tool_data.undrawn);
+					let has_pressure = tool_data.has_pressure;
 					match pending {
 						PendingLayer::Continue { layer, endpoint, position } => {
 							tool_data.begin(Some(layer), document);
@@ -525,8 +704,10 @@ impl Fsm for FreehandToolFsmState {
 							let layer = add_layer(parent, press, tool_options, document, global_tool_data, responses);
 							tool_data.begin(None, document);
 							tool_data.layer = Some(layer);
+							tool_data.created_new_layer = true;
 						}
 					}
+					tool_data.has_pressure = has_pressure;
 					tool_data.undrawn = undrawn;
 
 					// The path is drawn once the layer is there
@@ -540,14 +721,23 @@ impl Fsm for FreehandToolFsmState {
 					// A new layer has its origin where the pointer was pressed, which rounding would put the path's start just beside
 					let at_origin = |position: DVec2| if position.abs_diff_eq(DVec2::ZERO, SAME_POSITION_TOLERANCE) { DVec2::ZERO } else { position };
 					let undrawn = std::mem::take(&mut tool_data.undrawn);
-					extend_path(tool_data, undrawn.into_iter().map(|position| at_origin(to_layer.transform_point2(position))), responses);
+					extend_path(
+						tool_data,
+						undrawn.into_iter().map(|sample| PointerSample {
+							position: at_origin(to_layer.transform_point2(sample.position)),
+							pressure: sample.pressure,
+						}),
+						responses,
+					);
 				}
 
 				FreehandToolFsmState::Drawing
 			}
 			(FreehandToolFsmState::Drawing, FreehandToolMessage::DragStop) => {
 				if tool_data.dragged {
-					if tool_options.smooth {
+					if tool_options.pressure_width && tool_data.has_pressure && !tool_data.continued {
+						tool_data.finalize_pressure_contour(tool_options, document, global_tool_data, responses);
+					} else if tool_options.smooth {
 						tool_data.smooth_drawn(document, responses);
 					}
 					responses.add(DocumentMessage::CommitTransaction);
@@ -629,20 +819,34 @@ fn add_layer(
 }
 
 /// Continues the path through each of the positions in the layer's space, or starts it at the first of them if it has no end yet.
-fn extend_path(tool_data: &mut FreehandToolData, positions: impl IntoIterator<Item = DVec2>, responses: &mut VecDeque<Message>) {
+fn extend_path(tool_data: &mut FreehandToolData, samples: impl IntoIterator<Item = PointerSample>, responses: &mut VecDeque<Message>) {
 	let Some(layer) = tool_data.layer else { return };
 	let mut modification_types = Vec::new();
 
-	for position in positions {
+	for sample in samples {
+		let position = sample.position;
+		if !position.is_finite() {
+			continue;
+		}
+		if sample.pressure.is_some() {
+			tool_data.has_pressure = true;
+		}
+
 		let previous = tool_data.drawn.last().copied();
 		let repeated = previous.is_some_and(|(_, end)| position.abs_diff_eq(end, SAME_POSITION_TOLERANCE));
-		if repeated || !position.is_finite() {
+		if repeated {
+			if let Some(last_sample) = tool_data.samples.last_mut()
+				&& let Some(pressure) = sample.pressure
+			{
+				last_sample.pressure = Some(last_sample.pressure.map_or(pressure, |prev| prev.max(pressure)));
+			}
 			continue;
 		}
 
 		let id = PointId::generate();
 		modification_types.push(VectorModificationType::InsertPoint { id, position });
 		tool_data.drawn.push((id, position));
+		tool_data.samples.push(sample);
 
 		if let Some((end, _)) = previous {
 			modification_types.push(VectorModificationType::InsertSegment {
@@ -1383,5 +1587,225 @@ mod test_freehand {
 			Some(StrokeCap::Square),
 			"A cap set with nothing selected should be the default for new paths"
 		);
+	}
+
+	async fn draw_pressure_stroke(editor: &mut EditorTestUtils, points: &[(DVec2, Option<f64>)]) -> LayerNodeIdentifier {
+		let &(first_pos, first_pressure) = points.first().expect("pressure stroke requires at least one point");
+		let &(last_pos, last_pressure) = points.last().unwrap();
+
+		editor
+			.handle_message(InputPreprocessorMessage::PointerMove {
+				editor_mouse_state: EditorPointerState {
+					editor_position: first_pos,
+					mouse_keys: MouseKeys::empty(),
+					pressure: first_pressure,
+					..Default::default()
+				},
+				modifier_keys: ModifierKeys::empty(),
+				earlier: Vec::new(),
+			})
+			.await;
+		editor
+			.mousedown(
+				EditorPointerState {
+					editor_position: first_pos,
+					mouse_keys: MouseKeys::LEFT,
+					pressure: first_pressure,
+					..Default::default()
+				},
+				ModifierKeys::empty(),
+			)
+			.await;
+		for &(pos, pressure) in &points[1..] {
+			editor
+				.handle_message(InputPreprocessorMessage::PointerMove {
+					editor_mouse_state: EditorPointerState {
+						editor_position: pos,
+						mouse_keys: MouseKeys::LEFT,
+						pressure,
+						..Default::default()
+					},
+					modifier_keys: ModifierKeys::empty(),
+					earlier: Vec::new(),
+				})
+				.await;
+		}
+		editor
+			.mouseup(
+				EditorPointerState {
+					editor_position: last_pos,
+					mouse_keys: MouseKeys::empty(),
+					pressure: last_pressure,
+					..Default::default()
+				},
+				ModifierKeys::empty(),
+			)
+			.await;
+
+		editor.get_selected_layer().await.expect("The pressure stroke should create and select a layer")
+	}
+
+	fn sample_layer_viewport_points(editor: &EditorTestUtils, layer: LayerNodeIdentifier) -> Vec<DVec2> {
+		use graphene_std::vector::misc::point_to_dvec2;
+		use kurbo::ParamCurve;
+
+		let document = editor.active_document();
+		let vector = document.network_interface.compute_modified_vector(layer).expect("Layer should have vector geometry");
+		let to_viewport = document.metadata().transform_to_viewport(layer);
+		let mut pts = Vec::new();
+		for (_, segment, _, _) in vector.segment_iter() {
+			for step in 0..24 {
+				let t = step as f64 / 24.0;
+				pts.push(to_viewport.transform_point2(point_to_dvec2(segment.eval(t))));
+			}
+		}
+		pts
+	}
+
+	fn vertical_band_thickness(points: &[DVec2], x_min: f64, x_max: f64) -> f64 {
+		let mut min_y = f64::INFINITY;
+		let mut max_y = f64::NEG_INFINITY;
+		for &p in points {
+			if p.x >= x_min && p.x <= x_max {
+				min_y = min_y.min(p.y);
+				max_y = max_y.max(p.y);
+			}
+		}
+		assert!(min_y.is_finite() && max_y.is_finite(), "No contour samples in x-band [{x_min}, {x_max}]");
+		max_y - min_y
+	}
+
+	#[tokio::test]
+	async fn pressure_curves_on_same_trajectory_produce_closed_variable_width_contours() {
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.select_tool(ToolType::Freehand).await;
+		set_freehand_option(&mut editor, FreehandOptionsUpdate::StrokeOption(StrokeOptionsUpdate::LineWeight(24.0))).await;
+
+		let make_points = |y: f64, pressure_fn: &dyn Fn(f64) -> Option<f64>| -> Vec<(DVec2, Option<f64>)> {
+			(0..=40)
+				.map(|i| {
+					let t = i as f64 / 40.0;
+					(DVec2::new(40.0 + t * 240.0, y), pressure_fn(t))
+				})
+				.collect()
+		};
+
+		let constant_layer = draw_pressure_stroke(&mut editor, &make_points(60.0, &|_| Some(0.5))).await;
+		let spindle_layer = draw_pressure_stroke(&mut editor, &make_points(140.0, &|t| Some(0.1 + 0.9 * (t * std::f64::consts::PI).sin()))).await;
+		let taper_layer = draw_pressure_stroke(&mut editor, &make_points(220.0, &|t| Some(1.0 - 0.9 * t))).await;
+
+		for layer in [constant_layer, spindle_layer, taper_layer] {
+			let document = editor.active_document();
+			let vector = document.network_interface.compute_modified_vector(layer).expect("contour vector");
+			assert_eq!(vector.anchor_endpoints().count(), 0, "variable-width contour must be strictly closed");
+			assert!(vector.anchor_points().count() >= 4, "contour must have at least 4 anchors");
+			assert_eq!(vector.segment_ids().len(), vector.anchor_points().count(), "closed loop has equal segments and anchors");
+			assert!(vector.anchor_positions().iter().all(|p| p.is_finite()), "all contour anchors must be finite");
+			assert!(get_stroke_width(layer, &document.network_interface).is_none(), "pressure contour should be filled without an outer stroke");
+
+			let (_, modification) = document.network_interface.layer_path_node(layer).unwrap();
+			let stored = serde_json::to_value(modification.unwrap()).unwrap();
+			assert_eq!(stored["points"]["remove"], serde_json::json!([]), "preview polyline points should not be left behind");
+		}
+
+		let constant_pts = sample_layer_viewport_points(&editor, constant_layer);
+		let c_left = vertical_band_thickness(&constant_pts, 65.0, 95.0);
+		let c_mid = vertical_band_thickness(&constant_pts, 145.0, 175.0);
+		let c_right = vertical_band_thickness(&constant_pts, 225.0, 255.0);
+		assert!((c_left - c_mid).abs() < 1.0 && (c_mid - c_right).abs() < 1.0, "constant widths: {c_left}, {c_mid}, {c_right}");
+
+		let spindle_pts = sample_layer_viewport_points(&editor, spindle_layer);
+		let s_left = vertical_band_thickness(&spindle_pts, 50.0, 70.0);
+		let s_mid = vertical_band_thickness(&spindle_pts, 145.0, 175.0);
+		let s_right = vertical_band_thickness(&spindle_pts, 250.0, 270.0);
+		assert!(s_mid > s_left * 1.8 && s_mid > s_right * 1.8, "spindle widths: {s_left}, {s_mid}, {s_right}");
+
+		let taper_pts = sample_layer_viewport_points(&editor, taper_layer);
+		let t_left = vertical_band_thickness(&taper_pts, 50.0, 75.0);
+		let t_mid = vertical_band_thickness(&taper_pts, 145.0, 175.0);
+		let t_right = vertical_band_thickness(&taper_pts, 245.0, 270.0);
+		assert!(t_left > t_mid * 1.2 && t_mid > t_right * 1.4, "taper widths: {t_left}, {t_mid}, {t_right}");
+	}
+
+	#[tokio::test]
+	async fn pressure_contour_supports_anchor_editing_and_single_step_undo_redo() {
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.select_tool(ToolType::Freehand).await;
+		set_freehand_option(&mut editor, FreehandOptionsUpdate::StrokeOption(StrokeOptionsUpdate::LineWeight(20.0))).await;
+
+		let stroke: Vec<(DVec2, Option<f64>)> = (0..=30)
+			.map(|i| {
+				let t = i as f64 / 30.0;
+				(DVec2::new(50.0 + t * 200.0, 150.0), Some(0.2 + 0.8 * (t * std::f64::consts::PI).sin()))
+			})
+			.collect();
+		let layer = draw_pressure_stroke(&mut editor, &stroke).await;
+		assert_eq!(layer_count(&editor), 1);
+
+		let (anchor_id, original_pos) = {
+			let vector = editor.active_document().network_interface.compute_modified_vector(layer).unwrap();
+			vector.anchors().next().expect("contour should have anchors")
+		};
+
+		// Move a contour anchor in a single transaction, verify movement, then undo & redo.
+		editor.handle_message(DocumentMessage::StartTransaction).await;
+		editor
+			.handle_message(GraphOperationMessage::Vector {
+				layer,
+				modification_type: graphene_std::vector::VectorModificationType::ApplyPointDelta {
+					point: anchor_id,
+					delta: DVec2::new(0.0, -15.0),
+				},
+			})
+			.await;
+		editor.handle_message(DocumentMessage::CommitTransaction).await;
+
+		let moved_pos = editor
+			.active_document()
+			.network_interface
+			.compute_modified_vector(layer)
+			.unwrap()
+			.position_from_id(anchor_id)
+			.unwrap();
+		assert!(moved_pos.abs_diff_eq(original_pos + DVec2::new(0.0, -15.0), 1e-6));
+
+		editor.handle_message(DocumentMessage::Undo).await;
+		let undone_pos = editor
+			.active_document()
+			.network_interface
+			.compute_modified_vector(layer)
+			.unwrap()
+			.position_from_id(anchor_id)
+			.unwrap();
+		assert!(undone_pos.abs_diff_eq(original_pos, 1e-6), "one undo should restore the edited contour anchor");
+
+		editor.handle_message(DocumentMessage::Undo).await;
+		assert_eq!(layer_count(&editor), 0, "a second undo should remove the entire pressure contour stroke in one step");
+
+		editor.handle_message(DocumentMessage::Redo).await;
+		assert_eq!(layer_count(&editor), 1, "redo should restore the pressure contour stroke");
+	}
+
+	#[tokio::test]
+	async fn disabling_pressure_width_falls_back_to_uniform_open_stroke() {
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.select_tool(ToolType::Freehand).await;
+		set_freehand_option(&mut editor, FreehandOptionsUpdate::PressureWidth(false)).await;
+
+		let stroke: Vec<(DVec2, Option<f64>)> = (0..=20)
+			.map(|i| {
+				let t = i as f64 / 20.0;
+				(DVec2::new(50.0 + t * 180.0, 120.0), Some(0.2 + 0.8 * t))
+			})
+			.collect();
+		let layer = draw_pressure_stroke(&mut editor, &stroke).await;
+
+		let document = editor.active_document();
+		let vector = document.network_interface.compute_modified_vector(layer).unwrap();
+		assert_eq!(vector.anchor_endpoints().count(), 2, "with pressure_width disabled, stroke should remain an open centerline");
+		assert!(get_stroke_width(layer, &document.network_interface).is_some(), "open fallback should keep its uniform stroke");
 	}
 }

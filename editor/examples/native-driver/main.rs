@@ -11,6 +11,8 @@ use graphite_editor::messages::frontend::utility_types::RenderStatus;
 use graphite_editor::messages::input_mapper::utility_types::keyboard::ModifierKeys;
 use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPointerState, MouseKeys};
 use graphite_editor::messages::prelude::*;
+use graphite_editor::messages::tool::common_functionality::stroke_options::StrokeOptionsUpdate;
+use graphite_editor::messages::tool::tool_messages::freehand_tool::FreehandOptionsUpdate;
 use graphite_editor::node_graph_executor::NodeRuntime;
 use graphite_editor::selection::{
 	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DuplicateLayers, EditLayerParameters, EditLayers, EditSymbol, ExportPngOptions, GroupLayers, GroupSelection,
@@ -55,6 +57,15 @@ enum Command {
 		from: DVec2,
 		to: DVec2,
 	},
+	FreehandStroke {
+		points: Vec<StrokePoint>,
+		#[serde(default)]
+		line_weight: Option<f64>,
+		#[serde(default)]
+		smooth: Option<bool>,
+		#[serde(default)]
+		pressure_width: Option<bool>,
+	},
 	ReadSelection {},
 	ReadSelectionPaths(ReadSelectionPaths),
 	ReadDocument {},
@@ -91,6 +102,14 @@ enum DragTool {
 	Freehand,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StrokePoint {
+	position: DVec2,
+	#[serde(default)]
+	pressure: Option<f64>,
+}
+
 // Feed the same pointer messages as a desktop gesture. Scenarios specify document coordinates.
 fn drag(document: &DocumentMessageHandler, tool: DragTool, from: DVec2, to: DVec2) -> Message {
 	let activate = match tool {
@@ -122,6 +141,86 @@ fn drag(document: &DocumentMessageHandler, tool: DragTool, from: DVec2, to: DVec
 	Message::Batched {
 		messages: Box::new([activate.into(), movement(from, MouseKeys::empty()).into(), down.into(), movement(to, MouseKeys::LEFT).into(), up.into()]),
 	}
+}
+
+// Feed a multi-point pressure-sensitive Freehand gesture in document coordinates.
+fn freehand_stroke(document: &DocumentMessageHandler, points: &[StrokePoint], line_weight: Option<f64>, smooth: Option<bool>, pressure_width: Option<bool>) -> Result<Message> {
+	let Some(first) = points.first() else {
+		return Err("FreehandStroke requires at least one point".into());
+	};
+	let last = points.last().unwrap();
+
+	let pointer = |point: &StrokePoint, mouse_keys| EditorPointerState {
+		editor_position: document.metadata().document_to_viewport.transform_point2(point.position),
+		mouse_keys,
+		pressure: point.pressure,
+		..Default::default()
+	};
+	let modifier_keys = ModifierKeys::empty();
+
+	let mut messages: Vec<Message> = Vec::with_capacity(points.len() + 6);
+	messages.push(ToolMessage::ActivateToolFreehand.into());
+	if let Some(weight) = line_weight {
+		messages.push(
+			FreehandToolMessage::UpdateOptions {
+				options: FreehandOptionsUpdate::StrokeOption(StrokeOptionsUpdate::LineWeight(weight)),
+			}
+			.into(),
+		);
+	}
+	if let Some(smooth) = smooth {
+		messages.push(
+			FreehandToolMessage::UpdateOptions {
+				options: FreehandOptionsUpdate::Smooth(smooth),
+			}
+			.into(),
+		);
+	}
+	if let Some(pressure_width) = pressure_width {
+		messages.push(
+			FreehandToolMessage::UpdateOptions {
+				options: FreehandOptionsUpdate::PressureWidth(pressure_width),
+			}
+			.into(),
+		);
+	}
+
+	messages.push(
+		InputPreprocessorMessage::PointerMove {
+			editor_mouse_state: pointer(first, MouseKeys::empty()),
+			modifier_keys,
+			earlier: Vec::new(),
+		}
+		.into(),
+	);
+	messages.push(
+		InputPreprocessorMessage::PointerDown {
+			editor_mouse_state: pointer(first, MouseKeys::LEFT),
+			modifier_keys,
+		}
+		.into(),
+	);
+	for point in &points[1..] {
+		messages.push(
+			InputPreprocessorMessage::PointerMove {
+				editor_mouse_state: pointer(point, MouseKeys::LEFT),
+				modifier_keys,
+				earlier: Vec::new(),
+			}
+			.into(),
+		);
+	}
+	messages.push(
+		InputPreprocessorMessage::PointerUp {
+			editor_mouse_state: pointer(last, MouseKeys::empty()),
+			modifier_keys,
+		}
+		.into(),
+	);
+
+	Ok(Message::Batched {
+		messages: messages.into_boxed_slice(),
+	})
 }
 
 fn write_output(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -263,6 +362,16 @@ impl Driver {
 			Command::Drag { tool, from, to } => {
 				let (_, document) = self.editor.active_document().ok_or(SelectionError::NoDocument)?;
 				self.editor.handle_message(drag(document, tool, from, to))
+			}
+			Command::FreehandStroke {
+				points,
+				line_weight,
+				smooth,
+				pressure_width,
+			} => {
+				let (_, document) = self.editor.active_document().ok_or(SelectionError::NoDocument)?;
+				let message = freehand_stroke(document, &points, line_weight, smooth, pressure_width)?;
+				self.editor.handle_message(message)
 			}
 			Command::CreateShapes(request) => self.editor.create_shapes(&request)?,
 			Command::GroupSelection(request) => self.editor.group_selection(&request)?,
