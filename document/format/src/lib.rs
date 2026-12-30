@@ -24,6 +24,7 @@ use document_graph_storage::{HistoryMetadata, MetadataFact, PeerId, Registry, Se
 use graphene_resource::LoadResource;
 use graphene_resource::{ResourceHash, ResourceStorage};
 
+pub mod animation;
 mod blob_store;
 pub mod codec;
 pub mod error;
@@ -375,6 +376,10 @@ impl<L: Layout> Gdd<L> {
 			..Self::assemble(session, working, layout, manifest, metadata)
 		};
 
+		// Refuse incompatible animation before a bootstrap or migration writes to the working copy.
+		gdd.animation()?;
+		#[cfg(feature = "migrations")]
+		migrate::check_animation_history(&gdd.session)?;
 		#[cfg(feature = "migrations")]
 		if let Some(blobs) = migrated_blobs {
 			gdd.keep_blobs_durably(blobs).await?;

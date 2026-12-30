@@ -1,4 +1,5 @@
 use super::document::utility_types::document_metadata::LayerNodeIdentifier;
+use super::document::utility_types::error::EditorError;
 use super::persistent_state::{PersistentStateMessage, PersistentStateMessageContext, PersistentStateMessageHandler};
 use super::status_bar::StatusBarInfo;
 use super::tab_sync::{TabPacket, TabRoom};
@@ -768,6 +769,13 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 
 				let mut document = match load_legacy_document(document_serialized_content, &resource_storage.resources_mut()) {
 					Ok(document) => document,
+					Err(EditorError::Animation(description)) => {
+						responses.add(DialogMessage::DisplayDialogError {
+							title: "Failed to Open Document".into(),
+							description,
+						});
+						return;
+					}
 					Err(error) => {
 						log::error!("{error}");
 						let document_name = opened_document_name(document_name, document_path.as_deref());
@@ -943,6 +951,7 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 			}
 			PortfolioMessage::DocumentFileLoaded {
 				document_id,
+				animation_error,
 				document_name,
 				document_path,
 				is_stored,
@@ -955,8 +964,15 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 				self.resource_collection_due = true;
 
 				let Some(mut document) = document.map(|boxed| *boxed) else {
-					let document_name = opened_document_name(document_name, document_path.as_deref());
-					simple_dialogs::FailedToOpenDocumentDialog { document_name }.send_dialog_to_frontend(responses);
+					if let Some(description) = animation_error {
+						responses.add(DialogMessage::DisplayDialogError {
+							title: "Failed to Open Document".into(),
+							description,
+						});
+					} else {
+						let document_name = opened_document_name(document_name, document_path.as_deref());
+						simple_dialogs::FailedToOpenDocumentDialog { document_name }.send_dialog_to_frontend(responses);
+					}
 					responses.add(remove_stored_document(self.document_store.clone(), document_id));
 					return;
 				};

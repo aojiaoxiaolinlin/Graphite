@@ -726,7 +726,7 @@ impl SyncMessageHandler {
 				if document.is_in_session() && document.adopt_name_from_storage() {
 					responses.add(PortfolioMessage::UpdateOpenDocumentsList);
 				}
-				document.adopt_guides_from_storage(responses);
+				document.adopt_document_attributes(responses);
 				let fit = self.fit_after_sync.remove(&document_id);
 				let is_active = Some(document_id) == active_document_id;
 				if !is_active {

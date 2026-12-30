@@ -42,6 +42,7 @@ use crate::messages::tool::tool_messages::tool_prelude::Key;
 use crate::messages::tool::utility_types::ToolType;
 use crate::node_graph_executor::NodeGraphExecutor;
 use document_container::AnyContainer;
+use document_format::animation::Animation;
 use document_graph_storage::{Declarations, Registry, Rev};
 use glam::{DAffine2, DVec2};
 use graph_craft::application_io::resource::{ResourceHash, ResourceId, ResourceStorage};
@@ -127,6 +128,9 @@ pub struct DocumentMessageHandler {
 	//
 	// Contains the NodeNetwork and acts as an interface to manipulate the NodeNetwork with custom setters in order to keep NetworkMetadata in sync
 	pub network_interface: NodeNetworkInterface,
+	/// Shared authoring metadata. The legacy header reader checks its version before node upgrades.
+	#[serde(skip_deserializing)]
+	pub animation: Animation,
 	/// Resources embedded in the document.
 	#[serde(default, skip_serializing_if = "ResourceMessageHandler::is_empty")]
 	pub resources: ResourceMessageHandler,
@@ -278,6 +282,7 @@ impl Default for DocumentMessageHandler {
 			// Fields that are saved in the document format
 			// ============================================
 			network_interface: default_document_network_interface(),
+			animation: Animation::default(),
 			resources: ResourceMessageHandler::default(),
 			collapsed: CollapsedLayers::default(),
 			inspector_collapsed_sections: Vec::new(),
@@ -950,7 +955,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				self.end_storage_interaction();
 				self.history.clear_redo();
 
-				self.adopt_guides_from_storage(responses);
+				self.adopt_document_attributes(responses);
 				responses.add(PortfolioMessage::UpdateOpenDocumentsList);
 			}
 			DocumentMessage::SetRulerOrigin { origin } => {
@@ -2482,6 +2487,7 @@ impl DocumentMessageHandler {
 	) -> Self {
 		let mut document = Self {
 			network_interface: interface,
+			animation: storage.animation().expect("Gdd validates animation when opening"),
 			name,
 			path,
 			..Default::default()
@@ -2755,13 +2761,17 @@ impl DocumentMessageHandler {
 		}
 	}
 
-	/// Takes up the guides that storage holds, as after an undo or an edit by someone else, unless a step in the history is shown in place of the current state.
-	pub(crate) fn adopt_guides_from_storage(&mut self, responses: &mut VecDeque<Message>) {
+	/// Follow the document attributes after undo, redo or a peer edit, unless previewing history.
+	pub(crate) fn adopt_document_attributes(&mut self, responses: &mut VecDeque<Message>) {
 		if self.history_preview.is_some() {
 			return;
 		}
 		let Some(storage) = self.history.storage() else { return };
 
+		match storage.animation() {
+			Ok(animation) => self.animation = animation,
+			Err(error) => log::error!("Reading document animation failed: {error}"),
+		}
 		if self.guides.read_from(storage.registry()) {
 			guides_changed(responses);
 		}
@@ -2792,8 +2802,9 @@ impl DocumentMessageHandler {
 		self.network_interface.settle_definitions();
 		let deltas = self.network_interface.take_deltas();
 		self.auto_saved_contents = None;
-		if self.history.storage().is_none() {
-			return;
+		let Some(storage) = self.history.storage_mut() else { return };
+		if let Err(error) = storage.stage_animation(&self.animation) {
+			log::error!("Staging the document animation failed: {error}");
 		}
 
 		let view_settings = self.storage_view_settings();
@@ -3033,22 +3044,13 @@ impl DocumentMessageHandler {
 	}
 
 	pub fn deserialize_document(serialized_content: &str) -> Result<Self, EditorError> {
-		// Every field has a default, so any JSON object would deserialize, and only one holding a node network is taken for a document
-		#[derive(serde::Deserialize)]
-		struct NetworkPresence {
-			network_interface: Option<serde::de::IgnoredAny>,
-			// TODO: Eventually remove this document upgrade code
-			network: Option<serde::de::IgnoredAny>,
-		}
-		let presence = serde_json::from_str::<NetworkPresence>(serialized_content).map_err(|e| EditorError::DocumentDeserialization(e.to_string()))?;
-		if presence.network_interface.is_none() && presence.network.is_none() {
-			return Err(EditorError::DocumentDeserialization("The file holds no node network, so it isn't a Graphite document".into()));
-		}
+		let (has_interface, animation) = crate::messages::portfolio::document_migration::document_migration_header(serialized_content)?;
+		Self::deserialize_with_header(serialized_content, has_interface, animation)
+	}
 
+	pub(in crate::messages::portfolio) fn deserialize_with_header(serialized_content: &str, has_interface: bool, animation: Animation) -> Result<Self, EditorError> {
 		// The current format would take one without a `network_interface` for an empty document, so only the old format can load it
-		let current_format = presence
-			.network_interface
-			.map(|_| deserialize_replacing_null_floats_with_zero::<DocumentMessageHandler>(serialized_content));
+		let current_format = has_interface.then(|| deserialize_replacing_null_floats_with_zero::<DocumentMessageHandler>(serialized_content));
 
 		let mut document_message_handler = current_format
 			.unwrap_or_else(|| Err(serde::de::Error::missing_field("network_interface")))
@@ -3111,6 +3113,7 @@ impl DocumentMessageHandler {
 			document_message_handler.snapping_state.grid_visible = document_message_handler.snapping_state.grid_snapping;
 		}
 
+		document_message_handler.animation = animation;
 		Ok(document_message_handler)
 	}
 
@@ -3424,7 +3427,7 @@ impl DocumentMessageHandler {
 		self.guides.swap_lines(&mut preview.current_guides);
 		self.show_installed_interface(responses);
 		self.apply_remote_changes(responses);
-		self.adopt_guides_from_storage(responses);
+		self.adopt_document_attributes(responses);
 		Some(preview.rev)
 	}
 
@@ -3512,7 +3515,7 @@ impl DocumentMessageHandler {
 		if self.stored_name() != name_before.as_deref() && self.adopt_name_from_storage() {
 			responses.add(PortfolioMessage::UpdateOpenDocumentsList);
 		}
-		self.adopt_guides_from_storage(responses);
+		self.adopt_document_attributes(responses);
 	}
 
 	pub(crate) fn is_in_session(&self) -> bool {
@@ -3529,11 +3532,12 @@ impl DocumentMessageHandler {
 		self.history.can_redo()
 	}
 
-	/// What saving compares to tell whether the document changed since it was saved: its graph and its guides.
+	/// What saving compares to tell whether the graph, guides or animation changed since the last save.
 	pub fn current_hash(&self) -> u64 {
 		let mut hasher = std::hash::DefaultHasher::new();
 		std::hash::Hash::hash(&self.network_interface.document_network().current_hash(), &mut hasher);
 		self.guides.hash_into(&mut hasher);
+		self.animation.hash_into(&mut hasher);
 		std::hash::Hasher::finish(&hasher)
 	}
 
@@ -3558,6 +3562,7 @@ impl DocumentMessageHandler {
 		let mut hasher = Blake3Hasher(blake3::Hasher::new());
 		self.network_interface.document_network().cache_hash(&mut hasher);
 		self.guides.hash_into(&mut hasher);
+		self.animation.hash_into(&mut hasher);
 		hasher.0.finalize().to_hex().to_string()
 	}
 

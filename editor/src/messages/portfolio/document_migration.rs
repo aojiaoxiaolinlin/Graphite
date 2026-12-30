@@ -4,8 +4,10 @@
 use crate::messages::portfolio::document::graph_operation::utility_types::set_stroke_paint_order;
 use crate::messages::portfolio::document::node_graph::document_node_definitions::{DefinitionIdentifier, resolve_document_node_type, resolve_network_node_type, resolve_proto_node_type};
 use crate::messages::portfolio::document::utility_types::document_metadata::LayerNodeIdentifier;
+use crate::messages::portfolio::document::utility_types::error::EditorError;
 use crate::messages::portfolio::document::utility_types::network_interface::{FlowType, InputConnector, NodeTemplate, NodeTemplateImplementation, OutputConnector};
 use crate::messages::prelude::DocumentMessageHandler;
+use document_format::animation::Animation;
 use glam::{DAffine2, DVec2, IVec2};
 use graph_craft::application_io::resource::{DataSource, Resource, ResourceHash, ResourceId};
 use graph_craft::document::DocumentNode;
@@ -25,6 +27,24 @@ use graphene_std::vector::style::{GradientForm, GradientRamp, GradientSpread, Pa
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::ops::Range;
+
+/// Read the original animation object before legacy node string replacements or the old-network fallback.
+/// Both network shapes predate animation, so absence means a static project with the default timebase.
+pub(super) fn document_migration_header(content: &str) -> Result<(bool, Animation), EditorError> {
+	#[derive(serde::Deserialize)]
+	struct Header {
+		network_interface: Option<serde::de::IgnoredAny>,
+		network: Option<serde::de::IgnoredAny>,
+		animation: Option<serde_json::Value>,
+	}
+	let header = serde_json::from_str::<Header>(content).map_err(|error| EditorError::DocumentDeserialization(error.to_string()))?;
+	let animation = Animation::migrate(header.animation).map_err(|error| EditorError::Animation(error.to_string()))?;
+	// Every field has a default, so any JSON object would otherwise deserialize as an empty document.
+	if header.network_interface.is_none() && header.network.is_none() {
+		return Err(EditorError::DocumentDeserialization("The file holds no node network, so it isn't a Graphite document".into()));
+	}
+	Ok((header.network_interface.is_some(), animation))
+}
 
 const TEXT_REPLACEMENTS: &[(&str, &str)] = &[
 	("graphene_core::vector::vector_nodes::SamplePointsNode", "graphene_core::vector::SamplePolylineNode"),

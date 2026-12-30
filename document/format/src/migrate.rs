@@ -17,6 +17,23 @@ use crate::load::StoredRecords;
 use crate::manifest::{PayloadCodecs, SUPPORTED_FORMAT_VERSION};
 use crate::{Codec, Gdd};
 
+/// Registry attributes have their own schema. An undo or redo may reach a version absent at the current head.
+pub(crate) fn check_animation_history(session: &Session) -> Result<(), Error> {
+	use crate::animation::{ATTRIBUTE, Animation};
+	use document_graph_storage::RegistryDelta;
+
+	let retired = session.history().map(|delta| &delta.kind);
+	let pending = session.hot_log().iter().map(|hot_op| &hot_op.op);
+	for op in retired.chain(pending) {
+		if let RegistryDelta::ChangeDocumentAttribute { delta } = op
+			&& delta.key == ATTRIBUTE
+		{
+			Animation::migrate(delta.value.clone().map(Into::into))?;
+		}
+	}
+	Ok(())
+}
+
 /// Bring `records` from `format_version` to [`SUPPORTED_FORMAT_VERSION`]. `None` when they already are.
 pub(crate) fn migrate_format(records: &mut StoredRecords, codecs: PayloadCodecs, format_version: u32) -> Result<Option<(HistoryOutcome, NewBlobs)>, Error> {
 	if format_version >= SUPPORTED_FORMAT_VERSION {
