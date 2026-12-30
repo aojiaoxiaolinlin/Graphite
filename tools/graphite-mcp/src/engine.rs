@@ -24,9 +24,127 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
-pub type EngineResult<T> = std::result::Result<T, String>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineError {
+	/// Optional structured error code (e.g. `Busy`, `StaleDocument`, `NoDocument`, `InvalidParams`).
+	pub code: Option<String>,
+	pub message: String,
+	/// True when the error originated from invalid MCP tool arguments (mapped to JSON-RPC `-32602`).
+	pub is_invalid_params: bool,
+}
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+impl EngineError {
+	pub fn runtime(message: impl Into<String>) -> Self {
+		Self {
+			code: None,
+			message: message.into(),
+			is_invalid_params: false,
+		}
+	}
+
+	pub fn invalid_params(message: impl Into<String>) -> Self {
+		Self {
+			code: Some("InvalidParams".to_string()),
+			message: message.into(),
+			is_invalid_params: true,
+		}
+	}
+
+	pub fn from_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+		let code = code.into();
+		let is_invalid_params = code == "InvalidParams";
+		Self {
+			code: Some(code),
+			message: message.into(),
+			is_invalid_params,
+		}
+	}
+
+	pub fn from_selection(err: SelectionError) -> Self {
+		let code = selection_error_code(&err).to_string();
+		Self {
+			code: Some(code),
+			message: err.to_string(),
+			is_invalid_params: false,
+		}
+	}
+
+	pub fn to_tool_message(&self) -> String {
+		match self.code.as_deref() {
+			Some(code) if !self.message.starts_with(code) => format!("{code}: {}", self.message),
+			_ => self.message.clone(),
+		}
+	}
+}
+
+impl std::fmt::Display for EngineError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.to_tool_message())
+	}
+}
+
+impl From<String> for EngineError {
+	fn from(message: String) -> Self {
+		Self::runtime(message)
+	}
+}
+
+impl From<&str> for EngineError {
+	fn from(message: &str) -> Self {
+		Self::runtime(message)
+	}
+}
+
+impl From<SelectionError> for EngineError {
+	fn from(err: SelectionError) -> Self {
+		Self::from_selection(err)
+	}
+}
+
+pub fn selection_error_code(err: &SelectionError) -> &'static str {
+	match err {
+		SelectionError::NoDocument => "NoDocument",
+		SelectionError::NestedNetwork => "NestedNetwork",
+		SelectionError::Busy => "Busy",
+		SelectionError::StaleDocument => "StaleDocument",
+		SelectionError::InvalidTargets => "InvalidTargets",
+		SelectionError::InvalidGroupName => "InvalidGroupName",
+		SelectionError::InvalidGroupLayers => "InvalidGroupLayers",
+		SelectionError::InvalidColor => "InvalidColor",
+		SelectionError::NotSelected(_) => "NotSelected",
+		SelectionError::NotFound(_) => "NotFound",
+		SelectionError::Locked(_) => "Locked",
+		SelectionError::UnsupportedFill(_) => "UnsupportedFill",
+		SelectionError::EmptyEdit => "EmptyEdit",
+		SelectionError::InvalidStroke => "InvalidStroke",
+		SelectionError::UnsupportedStroke(_) => "UnsupportedStroke",
+		SelectionError::GeometryPending => "GeometryPending",
+		SelectionError::UnsupportedTransform(_) => "UnsupportedTransform",
+		SelectionError::InvalidTransform => "InvalidTransform",
+		SelectionError::InvalidShapes => "InvalidShapes",
+		SelectionError::InvalidGeometry(_) => "InvalidGeometry",
+		SelectionError::InvalidArtboard => "InvalidArtboard",
+		SelectionError::UnsupportedPath(_) => "UnsupportedPath",
+		SelectionError::EmptyLayerEdit(_) => "EmptyLayerEdit",
+		SelectionError::InvalidPathEdit(_) => "InvalidPathEdit",
+		SelectionError::InvalidParent => "InvalidParent",
+		SelectionError::InvalidMove => "InvalidMove",
+		SelectionError::InvalidRequestId => "InvalidRequestId",
+		SelectionError::InvalidReference(_) => "InvalidReference",
+		SelectionError::InvalidExportBounds => "InvalidExportBounds",
+		SelectionError::InvalidGradient => "InvalidGradient",
+		SelectionError::InvalidOpacity => "InvalidOpacity",
+		SelectionError::UnsupportedOpacity(_) => "UnsupportedOpacity",
+		SelectionError::InvalidBlendMode(_) => "InvalidBlendMode",
+		SelectionError::UnsupportedBlendMode(_) => "UnsupportedBlendMode",
+		SelectionError::InvalidBooleanLayers => "InvalidBooleanLayers",
+		SelectionError::InvalidParameter(_) => "InvalidParameter",
+	}
+}
+
+pub type EngineResult<T> = std::result::Result<T, EngineError>;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DragTool {
 	Select,
@@ -36,7 +154,7 @@ pub enum DragTool {
 	Freehand,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveOutcome {
 	pub path: String,
@@ -183,7 +301,7 @@ impl HeadlessEngine {
 
 	fn ensure_active_document(&self) -> EngineResult<()> {
 		if self.editor.active_document().is_none() {
-			Err(SelectionError::NoDocument.to_string())
+			Err(EngineError::from_selection(SelectionError::NoDocument))
 		} else {
 			Ok(())
 		}
@@ -233,7 +351,7 @@ impl HeadlessEngine {
 
 	pub async fn export_png(&mut self, path: Option<PathBuf>, options: ExportPngOptions) -> EngineResult<ExportedPng> {
 		self.ensure_active_document()?;
-		self.editor.submit_png_export(&options).map_err(|e| e.to_string())?;
+		self.editor.submit_png_export(&options).map_err(EngineError::from_selection)?;
 		let (snapshot, pending) = self
 			.finish(
 				Vec::new(),
@@ -260,74 +378,74 @@ impl HeadlessEngine {
 
 	pub fn read_document(&self) -> EngineResult<DocumentSnapshot> {
 		self.ensure_active_document()?;
-		self.editor.document_snapshot().map_err(|e| e.to_string())
+		self.editor.document_snapshot().map_err(EngineError::from_selection)
 	}
 
 	pub fn read_layers(&self, request: &ReadLayers) -> EngineResult<DocumentSnapshot> {
 		self.ensure_active_document()?;
-		self.editor.read_layers(request).map_err(|e| e.to_string())
+		self.editor.read_layers(request).map_err(EngineError::from_selection)
 	}
 
 	pub fn read_paths(&self, request: &ReadPaths) -> EngineResult<Vec<LayerPath>> {
 		self.ensure_active_document()?;
-		self.editor.read_paths(request).map_err(|e| e.to_string())
+		self.editor.read_paths(request).map_err(EngineError::from_selection)
 	}
 
 	pub async fn create_shapes(&mut self, request: &CreateShapes) -> EngineResult<DocumentSnapshot> {
 		self.ensure_active_document()?;
-		let messages = self.editor.create_shapes(request).map_err(|e| e.to_string())?;
+		let messages = self.editor.create_shapes(request).map_err(EngineError::from_selection)?;
 		self.settle_snapshot(messages, Pending::Geometry).await
 	}
 
 	pub async fn edit_layers(&mut self, request: &EditLayers) -> EngineResult<WriteOutcome> {
 		self.ensure_active_document()?;
-		let (messages, outcome) = self.editor.edit_layers(request).map_err(|e| e.to_string())?;
+		let (messages, outcome) = self.editor.edit_layers(request).map_err(EngineError::from_selection)?;
 		self.settle_outcome(messages, outcome).await
 	}
 
 	pub async fn group_layers(&mut self, request: &GroupLayers) -> EngineResult<WriteOutcome> {
 		self.ensure_active_document()?;
-		let (messages, outcome) = self.editor.group_layers(request).map_err(|e| e.to_string())?;
+		let (messages, outcome) = self.editor.group_layers(request).map_err(EngineError::from_selection)?;
 		self.settle_outcome(messages, outcome).await
 	}
 
 	pub async fn boolean_layers(&mut self, request: &BooleanLayers) -> EngineResult<WriteOutcome> {
 		self.ensure_active_document()?;
-		let (messages, outcome) = self.editor.boolean_layers(request).map_err(|e| e.to_string())?;
+		let (messages, outcome) = self.editor.boolean_layers(request).map_err(EngineError::from_selection)?;
 		self.settle_outcome(messages, outcome).await
 	}
 
 	pub fn read_layer_parameters(&self, request: &ReadLayerParameters) -> EngineResult<Vec<LayerParameters>> {
-		self.editor.read_layer_parameters(request).map_err(|e| e.to_string())
+		self.editor.read_layer_parameters(request).map_err(EngineError::from_selection)
 	}
 
 	pub async fn edit_layer_parameters(&mut self, request: &EditLayerParameters) -> EngineResult<WriteOutcome> {
 		self.ensure_active_document()?;
-		let (messages, outcome) = self.editor.edit_layer_parameters(request).map_err(|e| e.to_string())?;
+		let (messages, outcome) = self.editor.edit_layer_parameters(request).map_err(EngineError::from_selection)?;
 		self.settle_outcome(messages, outcome).await
 	}
 
 	pub async fn add_procedural_modifier(&mut self, request: &AddProceduralModifier) -> EngineResult<WriteOutcome> {
 		self.ensure_active_document()?;
-		let (messages, outcome) = self.editor.add_procedural_modifier(request).map_err(|e| e.to_string())?;
+		let (messages, outcome) = self.editor.add_procedural_modifier(request).map_err(EngineError::from_selection)?;
 		self.settle_outcome(messages, outcome).await
 	}
 
 	pub async fn delete_layers(&mut self, request: &DeleteLayers) -> EngineResult<WriteOutcome> {
 		self.ensure_active_document()?;
-		let (messages, outcome) = self.editor.delete_layers(request).map_err(|e| e.to_string())?;
+		let (messages, outcome) = self.editor.delete_layers(request).map_err(EngineError::from_selection)?;
 		self.settle_outcome(messages, outcome).await
 	}
 
 	pub async fn duplicate_layers(&mut self, request: &DuplicateLayers) -> EngineResult<WriteOutcome> {
 		self.ensure_active_document()?;
-		let (messages, outcome) = self.editor.duplicate_layers(request).map_err(|e| e.to_string())?;
+		let (messages, outcome) = self.editor.duplicate_layers(request).map_err(EngineError::from_selection)?;
 		self.settle_outcome(messages, outcome).await
 	}
 
 	pub async fn move_layers(&mut self, request: &MoveLayers) -> EngineResult<WriteOutcome> {
 		self.ensure_active_document()?;
-		let (messages, outcome) = self.editor.move_layers(request).map_err(|e| e.to_string())?;
+		let (messages, outcome) = self.editor.move_layers(request).map_err(EngineError::from_selection)?;
 		self.settle_outcome(messages, outcome).await
 	}
 
@@ -338,24 +456,24 @@ impl HeadlessEngine {
 			Err(err) => {
 				// Let any queued rollback render settle before surfacing the error.
 				let _ = self.finish(Vec::new(), Pending::Geometry).await;
-				Err(err.to_string())
+				Err(EngineError::from_selection(err))
 			}
 		}
 	}
 
 	pub async fn select_layers(&mut self, layer_ids: Vec<String>) -> EngineResult<DocumentSnapshot> {
-		let (_, document) = self.editor.active_document().ok_or_else(|| SelectionError::NoDocument.to_string())?;
+		let (_, document) = self.editor.active_document().ok_or_else(|| EngineError::from_selection(SelectionError::NoDocument))?;
 		let mut available: HashMap<_, _> = document.metadata().all_layers().map(|layer| (layer.to_node().0.to_string(), layer.to_node())).collect();
 		let nodes = layer_ids
 			.iter()
-			.map(|id| available.remove(id).ok_or_else(|| format!("Missing or duplicate layer {id}")))
+			.map(|id| available.remove(id).ok_or_else(|| EngineError::runtime(format!("Missing or duplicate layer {id}"))))
 			.collect::<EngineResult<Vec<_>>>()?;
 		let messages = self.editor.handle_message(NodeGraphMessage::SelectedNodesSet { nodes });
 		self.settle_snapshot(messages, Pending::Geometry).await
 	}
 
 	pub async fn pointer_drag(&mut self, tool: DragTool, from: DVec2, to: DVec2) -> EngineResult<DocumentSnapshot> {
-		let (_, document) = self.editor.active_document().ok_or_else(|| SelectionError::NoDocument.to_string())?;
+		let (_, document) = self.editor.active_document().ok_or_else(|| EngineError::from_selection(SelectionError::NoDocument))?;
 		let msg = drag_message(document, tool, from, to);
 		let messages = self.editor.handle_message(msg);
 		self.settle_snapshot(messages, Pending::Geometry).await
@@ -401,8 +519,8 @@ impl HeadlessEngine {
 		loop {
 			for message in messages {
 				match message {
-					FrontendMessage::DisplayDialog { title, .. } => return Err(format!("Editor opened a dialog: {title}")),
-					FrontendMessage::DisplayDialogPanic { panic_info } => return Err(panic_info),
+					FrontendMessage::DisplayDialog { title, .. } => return Err(format!("Editor opened a dialog: {title}").into()),
+					FrontendMessage::DisplayDialogPanic { panic_info } => return Err(panic_info.into()),
 					FrontendMessage::UpdateRenderStatus {
 						status: RenderStatus::Error | RenderStatus::Panic,
 					} => return Err("Graph evaluation failed".into()),
@@ -412,7 +530,7 @@ impl HeadlessEngine {
 						};
 						if let Err(error) = write_output(path, &content) {
 							self.editor.handle_message(DocumentMessage::SaveEndedWithoutFile { error: None });
-							return Err(format!("Failed to write {}: {error}", path.display()));
+							return Err(format!("Failed to write {}: {error}", path.display()).into());
 						}
 						*saved_bytes = Some(content.len());
 						self.editor.handle_message(DocumentMessage::SavedDocument { path: Some(path.clone()) });
@@ -422,7 +540,7 @@ impl HeadlessEngine {
 							return Err("Unexpected file export".into());
 						};
 						if let Some(dest) = path {
-							write_output(dest, &content).map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+							write_output(dest, &content).map_err(|e| EngineError::runtime(format!("Failed to write {}: {e}", dest.display())))?;
 						}
 						*png_bytes = Some(content.into_vec());
 					}
@@ -445,7 +563,7 @@ impl HeadlessEngine {
 				self.runtime.update();
 				self.runtime.run().await;
 			} else if !open_waiting && !save_waiting {
-				let current = snapshot.map_err(|e| e.to_string())?;
+				let current = snapshot.map_err(EngineError::from_selection)?;
 				return Ok((current, pending));
 			}
 

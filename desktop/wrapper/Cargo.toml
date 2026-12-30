@@ -20,6 +20,7 @@ graphite-editor = { workspace = true }
 graph-craft = { workspace = true }
 wgpu-executor = { workspace = true }
 
+glam = { workspace = true }
 wgpu = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

@@ -3185,6 +3185,7 @@ dependencies = [
 name = "graphite-desktop"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "bytemuck",
  "clap",
  "ctrlc",
@@ -3211,6 +3212,7 @@ dependencies = [
  "rfd",
  "ron",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3341,6 +3343,7 @@ name = "graphite-desktop-wrapper"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
+ "glam",
  "graph-craft",
  "graphite-editor",
  "image",

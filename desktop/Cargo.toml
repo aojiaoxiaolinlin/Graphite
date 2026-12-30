@@ -41,7 +41,7 @@ winit = { workspace = true, features = [
 ] }
 thiserror = { workspace = true }
 futures = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 tracing-subscriber = { workspace = true }
 tracing = { workspace = true }
 dirs = { workspace = true }
@@ -53,6 +53,8 @@ rfd = { workspace = true }
 open = { workspace = true }
 lzma-rust2 = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
 url = { workspace = true }
 rand = { workspace = true, features = ["thread_rng"] }
 clap = { workspace = true, features = ["derive"] }

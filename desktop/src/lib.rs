@@ -20,6 +20,7 @@ mod event;
 mod frame_clock;
 mod gpu_context;
 mod input;
+mod mcp_ipc;
 mod persist;
 mod preferences;
 mod render;
@@ -43,34 +44,41 @@ pub fn start() -> ExitCode {
 	// Reading the preferences already generates an ID, so this can't wait for the editor to be created
 	wrapper::set_uuid_seed(rand::random());
 
-	let Ok(lock_file) = std::fs::OpenOptions::new()
-		.read(true)
-		.write(true)
-		.create(true)
-		.truncate(true)
-		.open(dirs::app_data_dir().join(APP_LOCK_FILE_NAME))
-	else {
-		tracing::error!("Failed to open lock file.");
-		return ExitCode::FAILURE;
-	};
-	let mut lock = fd_lock::RwLock::new(lock_file);
-	let lock = match lock.try_write() {
-		Ok(mut guard) => {
-			tracing::info!("Acquired application lock");
-			let _ = guard.set_len(0);
-			let _ = write!(guard, "{}", std::process::id());
-			let _ = guard.sync_all();
-			guard
-		}
-		Err(_) => {
-			tracing::error!("Another instance is already running, Exiting.");
-			let message = if cli.files.is_empty() { socket::Message::Focus } else { socket::Message::OpenFiles(cli.files) };
-			if let Err(error) = socket::send(message) {
-				tracing::error!("Failed to send socket message to running instance: {}", error);
-				return ExitCode::FAILURE;
+	let mut lock_holder = None;
+	if !cli.no_single_instance {
+		let Ok(lock_file) = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.create(true)
+			.truncate(true)
+			.open(dirs::app_data_dir().join(APP_LOCK_FILE_NAME))
+		else {
+			tracing::error!("Failed to open lock file.");
+			return ExitCode::FAILURE;
+		};
+		lock_holder = Some(fd_lock::RwLock::new(lock_file));
+	}
+	let lock = if let Some(lock) = lock_holder.as_mut() {
+		match lock.try_write() {
+			Ok(mut guard) => {
+				tracing::info!("Acquired application lock");
+				let _ = guard.set_len(0);
+				let _ = write!(guard, "{}", std::process::id());
+				let _ = guard.sync_all();
+				Some(guard)
 			}
-			return ExitCode::SUCCESS;
+			Err(_) => {
+				tracing::error!("Another instance is already running, Exiting.");
+				let message = if cli.files.is_empty() { socket::Message::Focus } else { socket::Message::OpenFiles(cli.files) };
+				if let Err(error) = socket::send(message) {
+					tracing::error!("Failed to send socket message to running instance: {}", error);
+					return ExitCode::FAILURE;
+				}
+				return ExitCode::SUCCESS;
+			}
 		}
+	} else {
+		None
 	};
 
 	crash_log::start();
@@ -83,7 +91,11 @@ pub fn start() -> ExitCode {
 	let app_event_scheduler = event_loop.create_app_event_scheduler(app_event_sender);
 
 	// Other instances can send their files from here on, so this comes before the GPU context, which can take seconds
-	let socket_handle = socket::start(app_event_scheduler.clone());
+	let socket_handle = if !cli.no_single_instance {
+		Some(socket::start(app_event_scheduler.clone()))
+	} else {
+		None
+	};
 
 	let Some(wgpu_context) = futures::executor::block_on(gpu_context::create_wgpu_context()) else {
 		drop((socket_handle, lock));
@@ -124,7 +136,8 @@ pub fn start() -> ExitCode {
 		}
 	}
 
-	let app = App::new(ui.clone(), wgpu_context, app_event_receiver, app_event_scheduler, prefs, cli.files);
+	let mcp_ipc_config = mcp_ipc::McpIpcConfig::from_cli(cli.mcp_ipc.as_deref(), cli.mcp_ipc_discovery, cli.mcp_ipc_token);
+	let app = App::new(ui.clone(), wgpu_context, app_event_receiver, app_event_scheduler, prefs, cli.files, mcp_ipc_config);
 
 	let exit_reason = app.run(event_loop);
 

@@ -137,28 +137,74 @@ python3 tools/graphite-mcp/examples/generate_animation_sample.py \
   --output /tmp/graphite-animation-sample
 ```
 
-## Next-Step Architecture Proposal: Live `desktop` (egui) Same-Canvas IPC
+## Live `desktop` (egui) Same-Canvas IPC
 
-Currently `graphite-mcp` embeds `HeadlessEngine` in-process, which is ideal for automated AI pipelines, CI, and file-based handoff (`.graphite`). To enable real-time co-editing with a running `desktop` (`egui`) window on the same live canvas without coupling UI code into `editor/`, we recommend the following incremental design in a follow-up task:
+In addition to the default in-process `HeadlessBackend`, `graphite-mcp` supports connecting to a running `desktop` (`egui`) window over a local Unix Domain Socket (`DesktopIpcBackend`), so the artist and AI share the exact same live canvas, selection, and undo/redo history.
 
-1. **Backend Trait Abstraction in `graphite-mcp`**:
-   - Extract an async `EngineBackend` trait mirroring `HeadlessEngine`'s methods (`read_document`, `edit_layers`, `apply_document_batch`, `export_png`, `undo`, `redo`, etc.).
-   - Provide two implementations selectable via CLI flag (`--connect <socket-path>` vs default headless):
-     - `HeadlessBackend` (current in-process `Editor` + `NodeRuntime`).
-     - `DesktopIpcBackend` (client over local Unix Domain Socket on Linux/macOS, e.g. `$XDG_RUNTIME_DIR/graphite-desktop-<pid>.sock`, or Named Pipe on Windows).
+### 1. Build the `egui` desktop binary
 
-2. **Thin IPC Listener in `desktop/` Host**:
-   - When `desktop` starts with `--mcp-ipc` (or user-enabled in Settings), spawn a lightweight tokio listener on the local socket using newline-delimited JSON frames (reusing the exact same `serde` request/response types from `graphite_editor::selection`).
-   - Incoming requests are pushed onto an `mpsc` channel and drained on the `desktop` main/event loop (waking the winit event loop via `EventLoopProxy::send_event`), so all `Editor` mutations execute strictly on the desktop's owning thread and immediately trigger normal `egui` / `wgpu` canvas redraws.
-   - Propagate `SelectionError::Busy` during the artist's active edit and `SelectionError::StaleDocument` after a conflicting commit. Preserve the distinction in the IPC response so a client can wait for the drag to finish and then read the new revision.
+```sh
+CARGO_TARGET_DIR=/home/linlin/.cache/graphite-target \
+CARGO_PROFILE_DEV_DEBUG=0 \
+CARGO_PROFILE_DEV_OPT_LEVEL=0 \
+cargo build --locked -j 4 -p graphite-desktop --no-default-features --features ui_egui
+```
 
-3. **Security & Discovery**:
-   - Bind socket with `0600` permissions (current user only) and optionally require a per-session bearer token written to `$XDG_RUNTIME_DIR/graphite-desktop.json` alongside `{ pid, socketPath, token }`.
-   - Zero changes required to `editor/` core graph/UI logic or upstream rebase surface.
+### 2. Start `desktop` with `--mcp-ipc`
+
+```sh
+/home/linlin/.cache/graphite-target/debug/graphite \
+  --mcp-ipc \
+  tools/graphite-mcp/examples/animation_sword_sample.graphite
+```
+
+Supported desktop IPC flags:
+
+- `--mcp-ipc [SOCKET_PATH]`: enable the local Unix Domain Socket IPC listener. When `SOCKET_PATH` is omitted, binds to `$XDG_RUNTIME_DIR/graphite-desktop-<pid>.sock` (or `/tmp/graphite-desktop-<pid>.sock`).
+- `--mcp-ipc-discovery <JSON_PATH>`: path for the `{ "pid", "socketPath", "token" }` discovery JSON (default: `$XDG_RUNTIME_DIR/graphite-desktop.json`). Both the socket and discovery JSON are restricted to `0600` (current user only) and cleaned up on exit.
+- `--mcp-ipc-token <TOKEN>`: optional explicit session bearer token; when omitted, a random 256-bit hex token is generated and written to the discovery JSON.
+- `--no-single-instance`: bypass the desktop single-instance file lock (useful for isolated automated test runs).
+
+### 3. Connect `graphite-mcp` to the running desktop
+
+Pass either the discovery JSON file or the socket path to `--connect` (with optional `--token` override):
+
+```sh
+/home/linlin/.cache/graphite-target/debug/graphite-mcp \
+  --connect "${XDG_RUNTIME_DIR:-/tmp}/graphite-desktop.json"
+```
+
+Or in an MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "graphite-live": {
+      "command": "/home/linlin/.cache/graphite-target/debug/graphite-mcp",
+      "args": ["--connect", "/run/user/1000/graphite-desktop.json"]
+    }
+  }
+}
+```
+
+### IPC Wire Protocol & Concurrency Semantics
+
+- **Transport**: local Unix Domain Socket (`0600`), newline-delimited JSON frames (`1` request line → `1` response line per call).
+- **Request frame**: `{"id": 1, "token": "<bearer>", "method": "<tool_name>", "params": { ... }}`.
+- **Response frame**: `{"id": 1, "ok": true, "result": ...}` or `{"id": 1, "ok": false, "error": {"code": "<ErrorCode>", "message": "..."}}`.
+- **Thread & render safety**: the desktop tokio listener pushes incoming requests onto an `mpsc` channel and wakes the `winit` event loop via `EventLoopProxy::send_event`. Every `Editor` mutation runs strictly on the desktop owning thread and triggers normal `egui` / `wgpu` canvas redraws with zero changes to `editor/`.
+- **Error preservation**: `SelectionError::Busy` (returned with `code: "Busy"` while an interactive drag/transaction is active) and `SelectionError::StaleDocument` (returned with `code: "StaleDocument"` after a conflicting commit) are preserved end-to-end so MCP clients can wait for the artist's drag to finish, re-read the new revision, and retry cleanly.
 
 ### Desktop IPC acceptance tests
 
-The existing stdio suite exercises `HeadlessEngine`. The proposed desktop integration suite will connect an MCP client to a running egui editor and observe the document and presented canvas in that window. [Headless regression suite](tests/e2e_mcp.py) · [Layered sword fixture](examples/animation_sword_sample.graphite)
+Run the automated 4-step desktop egui IPC acceptance test against [animation_sword_sample.graphite](examples/animation_sword_sample.graphite):
+
+```sh
+CARGO_TARGET_DIR=/home/linlin/.cache/graphite-target \
+python3 tools/graphite-mcp/tests/e2e_desktop_ipc.py
+```
+
+[Desktop IPC acceptance test](tests/e2e_desktop_ipc.py) · [Headless regression suite](tests/e2e_mcp.py) · [Layered sword fixture](examples/animation_sword_sample.graphite)
 
 1. Open the sword in the desktop editor, select `blade` and record the document ID, revision and `hilt_core` fill via `read_document`. Drag the blade tip with the Path tool in the desktop window. Hold the pointer down with the edit transaction active.
 2. Send an `edit_layers` request to recolor `hilt_core` over IPC during the drag. Expect `Busy`. Release the pointer to commit the drag, then send the edit with the original revision and a fresh request ID. Expect `StaleDocument`. Verify the two rejected requests left the fill intact and added zero undo steps.
