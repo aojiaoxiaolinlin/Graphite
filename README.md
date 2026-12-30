@@ -8,7 +8,7 @@
 
 # Your procedural toolbox for 2D content creation
 
-本 Fork 聚焦 AI 操作矢量绘图、手绘与骨骼动画、原生二维游戏资产。[计划原稿](ROADMAP.md) · [实施记录](PROGRESS.md)
+本 Fork 聚焦 AI 操作矢量绘图、手绘与骨骼动画、原生二维游戏资产。[长期路线](ROADMAP.md) · [近期路线](ROADMAP-NEXT.md) · [实施记录](PROGRESS.md)
 
 **Graphite is a free, open source vector and raster graphics engine, [available now](https://editor.graphite.art) in alpha. Get creative with a fully nondestructive editing workflow that combines layer-based compositing with node-based generative design.**
 
