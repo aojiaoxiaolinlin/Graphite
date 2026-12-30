@@ -3,6 +3,7 @@
 use document_container::AnyContainer;
 use document_container::archive::ArchiveFormat;
 use document_container::backends::memory::MemoryBackend;
+use document_format::animation::Animation;
 use document_format::{GddV1, GddV1Layout};
 use document_graph_storage::{NetworkMetadataEntry, NodeMetadataEntry};
 use graph_craft::document::{DocumentNodeImplementation, NodeId, NodeNetwork};
@@ -18,6 +19,7 @@ use migration_nodes as _;
 /// A document's runtime network, with the file it was opened from.
 pub struct LoadedDocument {
 	pub network: NodeNetwork,
+	pub animation: Animation,
 	/// The path of every layer in `network`, once for each instance of the networks holding it.
 	pub layers: Vec<Vec<NodeId>>,
 	pub origin: DocumentOrigin,
@@ -63,11 +65,12 @@ pub async fn open_document(path: &Path) -> Result<LoadedDocument, Box<dyn Error>
 		let document_string = String::from_utf8(bytes).map_err(|error| format!("Document {} is neither a .gdd archive nor text: {error}", path.display()))?;
 		let parse_error = |error| format!("Failed to parse legacy document {}: {error}", path.display());
 		let document: serde_json::Value = serde_json::from_str(&document_string).map_err(parse_error)?;
-		document_format::animation::Animation::migrate(document.get("animation").cloned())?;
+		let animation = Animation::migrate(document.get("animation").cloned())?;
 		let network = legacy_network(&document).map_err(parse_error)?;
 		let layers = legacy_layer_paths(&network, &document);
 		return Ok(LoadedDocument {
 			network,
+			animation,
 			layers,
 			origin: DocumentOrigin::Legacy(document_string),
 		});
@@ -79,6 +82,7 @@ pub async fn open_document(path: &Path) -> Result<LoadedDocument, Box<dyn Error>
 	let layers = document_format::layers::layer_paths(&network, &nodes);
 	Ok(LoadedDocument {
 		network,
+		animation: gdd.animation()?,
 		layers,
 		origin: DocumentOrigin::Gdd { gdd: Box::new(gdd), nodes, networks },
 	})

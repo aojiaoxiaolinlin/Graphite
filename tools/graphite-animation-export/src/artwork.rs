@@ -3,7 +3,7 @@ use animation_asset::{Attachment, Contour, FillRule, Path, Segment, Stroke, Wind
 use animation_player::{DAffine2, DVec2};
 use graph_craft::document::NodeId;
 use graph_executor::{GraphExecutor, LegacyGraphExecutor, Wrapping};
-use graphene_cli::{TokioSpawner, compile_into, editor_api, open_document};
+use graphene_cli::{OpenedDocument, TokioSpawner, compile_into, editor_api};
 use graphene_std::application_io::RenderConfig;
 use graphene_std::blending::BlendMode;
 use graphene_std::color::SRGBA8;
@@ -19,7 +19,8 @@ use std::sync::Arc;
 /// Layer IDs can repeat on wrappers and on every item of a procedural list. Only distinct document layers make a name ambiguous.
 #[derive(Default)]
 pub struct Artwork {
-	layers: HashMap<String, Option<Vec<NodeId>>>,
+	layers: HashMap<String, Vec<Vec<NodeId>>>,
+	names: HashMap<Vec<NodeId>, String>,
 	vectors: Vec<(Placement, Item<Vector>)>,
 }
 
@@ -28,6 +29,7 @@ struct Placement {
 	ancestors: Vec<Vec<NodeId>>,
 	transform: DAffine2,
 	opacity: f64,
+	blends: Vec<Vec<NodeId>>,
 }
 
 fn opacity<T>(item: &Item<T>) -> f64 {
@@ -43,20 +45,21 @@ impl Placement {
 		placement.transform *= item.attribute_cloned_or_default::<DAffine2>(ATTR_TRANSFORM);
 		placement.opacity *= opacity(item);
 		if item.attribute_cloned_or_default::<BlendMode>(ATTR_BLEND_MODE) != BlendMode::Normal {
-			eprintln!("G2DA v1: flattening a layer blend mode to normal");
+			placement.blends.push(placement.ancestors.last().cloned().unwrap_or_default());
 		}
 		placement
 	}
 }
 
 impl Artwork {
-	pub async fn open(path: &std::path::Path) -> Result<Self> {
-		let doc = open_document(path, true).await?;
-		let mut art = Self::default();
-		let names = doc.names.ok_or("missing document names")?;
+	pub async fn evaluate(doc: OpenedDocument) -> Result<Self> {
+		let mut art = Self {
+			names: doc.names.ok_or("missing document names")?,
+			..Default::default()
+		};
 		for layer in &doc.layers {
-			if let Some(name) = names.get(layer) {
-				art.layers.entry(name.clone()).and_modify(|entry| *entry = None).or_insert_with(|| Some(layer.clone()));
+			if let Some(name) = art.names.get(layer) {
+				art.layers.entry(name.clone()).or_default().push(layer.clone());
 			}
 		}
 		// Keep the raw output: raster and SVG export both discard editor:layer_path tags.
@@ -78,6 +81,7 @@ impl Artwork {
 			ancestors: Vec::new(),
 			transform: DAffine2::IDENTITY,
 			opacity: 1.,
+			blends: Vec::new(),
 		};
 		if let Some(graphics) = value.downcast_ref::<List<Graphic>>() {
 			art.collect(&root, Graphic::GraphicList(graphics.clone()));
@@ -115,40 +119,60 @@ impl Artwork {
 	}
 
 	pub fn extract(&self, name: &str, origin: [f64; 2], attachment: &mut Attachment) -> Result<()> {
-		let path = self
-			.layers
-			.get(name)
-			.ok_or_else(|| format!("unknown layer '{name}'"))?
-			.as_ref()
-			.ok_or_else(|| format!("ambiguous layer '{name}'"))?;
+		let paths = self.layers.get(name).ok_or_else(|| format!("unknown layer '{name}'"))?;
+		let [path] = paths.as_slice() else {
+			return Err(format!("ambiguous layer '{name}': {paths:?}").into());
+		};
+		self.extract_path(path, None, origin, attachment)
+	}
+
+	pub fn extract_id(&self, source: u64, layer: u64, attachment: &mut Attachment) -> Result<()> {
+		self.extract_path(&[NodeId(layer)], Some(NodeId(source)), [0.; 2], attachment)
+	}
+
+	fn label(&self, path: &[NodeId]) -> String {
+		let name = self.names.get(path).map_or("unnamed", String::as_str);
+		format!("layer '{name}' {path:?}")
+	}
+
+	fn extract_path(&self, path: &[NodeId], source: Option<NodeId>, origin: [f64; 2], attachment: &mut Attachment) -> Result<()> {
 		let mut matched = false;
 		for (placement, vector) in &self.vectors {
-			if placement.ancestors.contains(path) {
-				matched = true;
-				append(attachment, vector, placement, DVec2::from(origin)).map_err(|e| format!("layer '{name}': {e}"))?;
+			if !placement.ancestors.iter().any(|p| p == path) || source.is_some_and(|id| !placement.ancestors.iter().any(|p| p == &[id])) {
+				continue;
 			}
+			matched = true;
+			// Inner path nodes also stamp IDs on vectors. Walk back to the layer
+			// carrying the display name, even when exporting an entire group.
+			let layer = placement.ancestors.iter().rev().find(|p| self.names.contains_key(*p));
+			let label = self.label(layer.map_or(path, Vec::as_slice));
+			for blend in &placement.blends {
+				let affected = if self.names.contains_key(blend) { self.label(blend) } else { label.clone() };
+				eprintln!("G2DA v1: {affected}: flattening blend mode to normal");
+			}
+			append(attachment, vector, placement, DVec2::from(origin), &label).map_err(|e| format!("{label}: {e}"))?;
 		}
 		if !matched {
-			return Err(format!("layer '{name}' has no evaluated vector items").into());
+			return Err(format!("{} has no evaluated vector items", self.label(path)).into());
 		}
 		if attachment.paths.is_empty() {
-			eprintln!("Layer '{name}' evaluated to empty geometry, exporting a blank attachment");
+			eprintln!("{} evaluated to empty geometry, exporting a blank attachment", self.label(path));
 		}
 		Ok(())
 	}
 }
 
-fn paint(graphic: &Graphic, alpha: f64) -> Result<[u8; 4]> {
+fn paint(graphic: &Graphic, alpha: f64, label: &str) -> Result<[u8; 4]> {
 	let (color, opacity) = match graphic {
 		Graphic::Color(item) => (*item.element(), opacity(item)),
 		Graphic::ColorList(list) if list.len() == 1 => (*list.element(0).unwrap(), list.attribute_cloned_or(ATTR_OPACITY, 0, 1.)),
-		Graphic::Graphic(item) => return paint(item.element(), alpha * opacity(item)),
+		Graphic::Graphic(item) => return paint(item.element(), alpha * opacity(item), label),
 		Graphic::Gradient(item) => {
-			eprintln!("G2DA v1: using the midpoint color of a gradient");
+			eprintln!("G2DA v1: {label}: using the midpoint color of a gradient");
 			(item.element().evaluate(0.5, GradientSettings::from_item_attributes(item)), opacity(item))
 		}
 		Graphic::GradientList(list) if list.len() == 1 => {
-			eprintln!("G2DA v1: using the midpoint color of a gradient");
+			eprintln!("G2DA v1: {label}: using the midpoint color of a gradient");
 			(
 				list.element(0).unwrap().evaluate(0.5, GradientSettings::from_list_row_attributes(list, 0)),
 				list.attribute_cloned_or(ATTR_OPACITY, 0, 1.),
@@ -160,7 +184,7 @@ fn paint(graphic: &Graphic, alpha: f64) -> Result<[u8; 4]> {
 	Ok([red, green, blue, (f64::from(a) * alpha * opacity).round() as u8])
 }
 
-fn append(attachment: &mut Attachment, item: &Item<Vector>, placement: &Placement, origin: DVec2) -> Result<()> {
+fn append(attachment: &mut Attachment, item: &Item<Vector>, placement: &Placement, origin: DVec2, label: &str) -> Result<()> {
 	// A Boolean difference may legitimately return a painted item with no remaining contours.
 	let pool = &item.element().0;
 	if pool.is_empty() {
@@ -172,7 +196,7 @@ fn append(attachment: &mut Attachment, item: &Item<Vector>, placement: &Placemen
 		return Ok(());
 	}
 	let style = item.attribute::<Appearance>(ATTR_APPEARANCE).map(Appearance::fill_and_stroke).unwrap_or_default();
-	let fill = style.fill_paint.map(|p| paint(p, placement.opacity)).transpose()?;
+	let fill = style.fill_paint.map(|p| paint(p, placement.opacity, label)).transpose()?;
 	let determinant = placement.transform.matrix2.determinant();
 	let stroke = if let (Some(p), Some(stroke)) = (style.stroke_paint, style.stroke)
 		&& stroke.weight() > 0.
@@ -180,7 +204,7 @@ fn append(attachment: &mut Attachment, item: &Item<Vector>, placement: &Placemen
 		// The stroke is measured in the coordinate system at the Graphite Stroke node.
 		let scale = (determinant / stroke.transform.matrix2.determinant()).abs().sqrt();
 		Some(Stroke {
-			color: paint(p, placement.opacity)?,
+			color: paint(p, placement.opacity, label)?,
 			width: stroke.weight() * scale,
 		})
 	} else {

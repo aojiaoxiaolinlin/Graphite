@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 /// A document as the CLI loads it: the runtime network, plus the `.gdd` it came from, if any.
 pub struct OpenedDocument {
 	pub gdd: Option<GddV1>,
+	pub animation: document_format::animation::Animation,
 	pub network: NodeNetwork,
 	/// The path of every layer in `network`.
 	pub layers: Vec<Vec<NodeId>>,
@@ -35,7 +36,7 @@ pub struct OpenedDocument {
 
 /// Open `path` with [`document_loader::open_document`]. `with_names` also collects its display names.
 pub async fn open_document(path: &Path, with_names: bool) -> Result<OpenedDocument, Box<dyn Error>> {
-	let LoadedDocument { network, layers, origin } = document_loader::open_document(path).await?;
+	let LoadedDocument { network, animation, layers, origin } = document_loader::open_document(path).await?;
 
 	let (gdd, names) = match origin {
 		DocumentOrigin::Legacy(document_string) => (None, with_names.then(|| dump::legacy_names(&document_string))),
@@ -48,7 +49,13 @@ pub async fn open_document(path: &Path, with_names: bool) -> Result<OpenedDocume
 			(Some(*gdd), names)
 		}
 	};
-	Ok(OpenedDocument { gdd, network, layers, names })
+	Ok(OpenedDocument {
+		gdd,
+		network,
+		animation,
+		layers,
+		names,
+	})
 }
 
 /// The name of each node, keyed by the path the dump visits it at.
