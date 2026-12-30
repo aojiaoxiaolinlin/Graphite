@@ -1,4 +1,4 @@
-use super::{SelectionError, StrokeEdit, layer_id, parse_color};
+use super::{FillSpec, SelectionError, StrokeEdit, ValidatedFill, gradient_transform_from_local_points, layer_id, parse_blend_mode, validate_fill_spec};
 use crate::application::Editor;
 use crate::consts::DEFAULT_STROKE_WIDTH;
 use crate::messages::portfolio::document::graph_operation::utility_types::{ModifyInputsContext, TransformIn};
@@ -10,6 +10,7 @@ use crate::messages::tool::common_functionality::shapes::{Ellipse, Rectangle, ci
 use glam::{DAffine2, DVec2};
 use graph_craft::document::NodeId;
 use graphene_std::Color;
+use graphene_std::vector::style::GradientSettings;
 use kurbo::BezPath;
 use serde::Deserialize;
 
@@ -45,8 +46,10 @@ pub struct Shape {
 	pub client_id: Option<String>,
 	pub name: String,
 	pub geometry: ShapeGeometry,
-	pub fill: Option<String>,
+	pub fill: Option<FillSpec>,
 	pub stroke: Option<StrokeEdit>,
+	pub opacity: Option<f64>,
+	pub blend_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,7 +136,14 @@ impl Shape {
 			skip_rerender: false,
 		});
 
-		let mut fill = self.fill.as_deref().map(parse_color).transpose()?.map(Color::from);
+		let mut fill = self.fill.as_ref().map(validate_fill_spec).transpose()?;
+		let opacity = self.opacity;
+		if let Some(op) = opacity
+			&& (!op.is_finite() || !(0. ..=1.).contains(&op))
+		{
+			return Err(SelectionError::InvalidOpacity);
+		}
+		let blend_mode = self.blend_mode.as_deref().map(parse_blend_mode).transpose()?;
 		let default_stroke = StrokeEdit {
 			color: None,
 			width: Some(DEFAULT_STROKE_WIDTH),
@@ -143,16 +153,46 @@ impl Shape {
 			if matches!(self.geometry, ShapeGeometry::Path { closed: false, .. }) {
 				stroke = Some(&default_stroke);
 			} else {
-				fill = Some(Color::BLACK);
+				fill = Some(ValidatedFill::Solid(graphene_std::color::SRGBA8::new(0, 0, 0, 255)));
 			}
 		}
-		if fill.is_some() {
-			messages.add(GraphOperationMessage::FillColorSet { layer, color: fill });
+		match fill {
+			Some(ValidatedFill::Solid(color)) => {
+				messages.add(GraphOperationMessage::FillColorSet {
+					layer,
+					color: Some(Color::from(color)),
+				});
+			}
+			Some(ValidatedFill::Gradient {
+				gradient,
+				form,
+				start_doc,
+				end_doc,
+			}) => {
+				let grad_transform = match (start_doc, end_doc) {
+					(Some(s), Some(e)) => Some(gradient_transform_from_local_points(s - origin, e - origin)),
+					_ => None,
+				};
+				messages.add(GraphOperationMessage::FillGradientSet {
+					layer,
+					gradient,
+					gradient_form: Some(form),
+					gradient_settings: GradientSettings::default(),
+					transform: grad_transform,
+				});
+			}
+			None => {}
 		}
 		if let Some(stroke) = stroke
 			&& let Some(message) = stroke.new_stroke(layer, stroke.validate()?)
 		{
 			messages.add(message);
+		}
+		if let Some(opacity) = opacity {
+			messages.add(GraphOperationMessage::OpacitySet { layer, opacity });
+		}
+		if let Some(blend_mode) = blend_mode {
+			messages.add(GraphOperationMessage::BlendModeSet { layer, blend_mode });
 		}
 		Ok(id)
 	}

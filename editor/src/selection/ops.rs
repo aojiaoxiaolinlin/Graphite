@@ -5,8 +5,11 @@ use super::create::Shape;
 use super::document::{WriteOutcome, is_container};
 use super::idempotency::{IdempotencyCache, IdempotentRecord};
 use super::path::{LayerEdit, path_transform};
+use super::procedural::{LayerParameterEdit, ProceduralModifier, plan_add_procedural_modifier, plan_edit_layer_parameters};
 use super::transform::SelectionTransform;
-use super::{Access, SelectionError, StrokeEdit, document_targets, layer_id, parse_color, plan_style, resolve_layer, transform};
+use super::{
+	Access, BooleanOpKind, FillSpec, SelectionError, StrokeEdit, document_targets, layer_id, parse_blend_mode, plan_blending, plan_style, resolve_layer, transform, validate_fill_spec,
+};
 use crate::application::Editor;
 use crate::messages::portfolio::document::graph_operation::utility_types::TransformIn;
 use crate::messages::portfolio::document::utility_types::document_metadata::LayerNodeIdentifier;
@@ -32,8 +35,10 @@ pub struct EditLayers {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DocumentLayerEdit {
 	pub layer_id: String,
-	pub fill: Option<String>,
+	pub fill: Option<FillSpec>,
 	pub stroke: Option<StrokeEdit>,
+	pub opacity: Option<f64>,
+	pub blend_mode: Option<String>,
 	pub transform: Option<SelectionTransform>,
 	#[serde(default)]
 	pub anchors: Vec<super::PathAnchor>,
@@ -43,6 +48,20 @@ pub struct DocumentLayerEdit {
 	pub insert_anchors: Vec<super::InsertPathAnchor>,
 	#[serde(default)]
 	pub remove_anchors: Vec<super::RemovePathAnchor>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BooleanLayers {
+	pub document_id: String,
+	pub revision: String,
+	#[serde(default)]
+	pub request_id: Option<String>,
+	#[serde(default)]
+	pub client_id: Option<String>,
+	pub layer_ids: Vec<String>,
+	pub operation: BooleanOpKind,
+	pub name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,6 +167,19 @@ pub enum DocumentOp {
 		insert_index: Option<usize>,
 		#[serde(default = "default_preserve_visual_transform")]
 		preserve_visual_transform: bool,
+	},
+	BooleanLayers {
+		client_id: Option<String>,
+		layer_ids: Vec<String>,
+		operation: BooleanOpKind,
+		name: String,
+	},
+	EditLayerParameters {
+		edits: Vec<LayerParameterEdit>,
+	},
+	AddProceduralModifier {
+		layer_id: String,
+		modifier: ProceduralModifier,
 	},
 }
 
@@ -281,6 +313,39 @@ impl Editor {
 		Ok((frontend, self.write_outcome(record, false)?))
 	}
 
+
+	/// Combine two or more sibling vector layers using a native Boolean Operation layer in one undo step,
+	/// without modifying the artist's selection.
+	pub fn boolean_layers(&mut self, request: &BooleanLayers) -> Result<(Vec<FrontendMessage>, WriteOutcome), SelectionError> {
+		let request_id = IdempotencyCache::validate_request_id(request.request_id.as_deref())?;
+		if let Some(req_id) = request_id
+			&& let Some(record) = self.check_idempotent(&request.document_id, req_id)?
+		{
+			return Ok((Vec::new(), self.write_outcome(record, true)?));
+		}
+		let (doc_id, document) = self.editable_document(&request.document_id, &request.revision)?;
+		let (create_msgs, move_msgs, bool_id, refs) =
+			plan_boolean_layers_messages(&request.layer_ids, request.operation, &request.name, request.client_id.as_deref(), &document.network_interface)?;
+		let mut frontend = self.handle_message(DocumentMessage::StartTransaction);
+		frontend.extend(self.handle_message(Message::Batched {
+			messages: create_msgs.into_boxed_slice(),
+		}));
+		frontend.extend(self.handle_message(Message::Batched {
+			messages: move_msgs.into_boxed_slice(),
+		}));
+		frontend.extend(self.repair_untyped_merge_inputs());
+		frontend.extend(self.handle_message(DocumentMessage::EndTransaction));
+		let record = IdempotentRecord {
+			created_layer_ids: vec![bool_id.clone()],
+			affected_layer_ids: vec![bool_id],
+			refs,
+		};
+		if let Some(req_id) = request_id {
+			self.idempotency.insert(doc_id, req_id.to_owned(), record.clone());
+		}
+		Ok((frontend, self.write_outcome(record, false)?))
+	}
+
 	/// Delete layers by ID in a single undo step, keeping the rest of the artist's selection intact.
 	pub fn delete_layers(&mut self, request: &DeleteLayers) -> Result<(Vec<FrontendMessage>, WriteOutcome), SelectionError> {
 		let request_id = IdempotencyCache::validate_request_id(request.request_id.as_deref())?;
@@ -301,6 +366,7 @@ impl Editor {
 		}
 		Ok((frontend, self.write_outcome(record, false)?))
 	}
+
 
 	/// Duplicate layers or groups by ID in a single undo step, without modifying the artist's selection.
 	pub fn duplicate_layers(&mut self, request: &DuplicateLayers) -> Result<(Vec<FrontendMessage>, WriteOutcome), SelectionError> {
@@ -327,6 +393,7 @@ impl Editor {
 		}
 		Ok((frontend, self.write_outcome(record, false)?))
 	}
+
 
 	/// Reorder layers within a parent or reparent them across containers in a single undo step,
 	/// compensating local transforms when reparenting so visual document positions are preserved.
@@ -357,6 +424,7 @@ impl Editor {
 		}
 		Ok((frontend, self.write_outcome(record, false)?))
 	}
+
 
 	/// Execute a sequence of document operations in one atomic undo transaction, supporting
 	/// `clientId` declarations and `$clientId` references across steps within the same batch.
@@ -477,6 +545,8 @@ impl Editor {
 									color: s.color.clone(),
 									width: s.width,
 								}),
+								opacity: e.opacity,
+								blend_mode: e.blend_mode.clone(),
 								transform: e.transform.as_ref().map(|t| SelectionTransform {
 									translate: t.translate,
 									position: t.position,
@@ -545,6 +615,46 @@ impl Editor {
 						let resolved_parent = resolve_opt_ref(parent_id.as_ref(), &refs)?;
 						let (msgs, affected) = plan_move_layers_messages(&resolved_ids, resolved_parent.as_deref(), *insert_index, *preserve_visual_transform, network, geometry_pending)?;
 						push_affected(affected);
+						msgs
+					}
+					DocumentOp::BooleanLayers {
+						client_id,
+						layer_ids,
+						operation,
+						name,
+					} => {
+						let resolved_ids: Vec<String> = layer_ids.iter().map(|id| resolve_ref(id, &refs)).collect::<Result<_, _>>()?;
+						let (create_msgs, move_msgs, bool_id, new_refs) = plan_boolean_layers_messages(&resolved_ids, *operation, name, client_id.as_deref(), network)?;
+						for (k, v) in new_refs {
+							if refs.insert(k.clone(), v).is_some() {
+								return Err(SelectionError::InvalidReference(k));
+							}
+						}
+						created_layer_ids.push(bool_id.clone());
+						push_affected(vec![bool_id]);
+						all_frontend.extend(self.handle_message(Message::Batched {
+							messages: create_msgs.into_boxed_slice(),
+						}));
+						move_msgs
+					}
+					DocumentOp::EditLayerParameters { edits } => {
+						let mut resolved = Vec::with_capacity(edits.len());
+						for e in edits {
+							resolved.push(LayerParameterEdit {
+								layer_id: resolve_ref(&e.layer_id, &refs)?,
+								node_id: e.node_id.clone(),
+								node: e.node.clone(),
+								parameters: e.parameters.clone(),
+							});
+						}
+						let (msgs, affected) = plan_edit_layer_parameters(&resolved, network)?;
+						push_affected(affected);
+						msgs
+					}
+					DocumentOp::AddProceduralModifier { layer_id, modifier } => {
+						let resolved_layer = resolve_ref(layer_id, &refs)?;
+						let (msgs, _node_id) = plan_add_procedural_modifier(&resolved_layer, modifier, network)?;
+						push_affected(vec![resolved_layer]);
 						msgs
 					}
 				};
@@ -634,11 +744,13 @@ fn plan_edit_layers_messages(
 	let mut messages = Vec::new();
 	let mut affected = Vec::with_capacity(targets.len());
 	for (layer, edit) in targets.into_iter().zip(edits) {
-		let color = edit.fill.as_deref().map(parse_color).transpose()?;
-		plan_style(layer, color, edit.stroke.as_ref(), network, &mut messages)?;
+		let fill = edit.fill.as_ref().map(validate_fill_spec).transpose()?;
+		let blend_mode = edit.blend_mode.as_deref().map(parse_blend_mode).transpose()?;
+		plan_style(layer, fill.as_ref(), edit.stroke.as_ref(), network, &mut messages)?;
+		plan_blending(layer, edit.opacity, blend_mode, network, &mut messages)?;
 
 		let has_path = !edit.anchors.is_empty() || !edit.segments.is_empty() || !edit.insert_anchors.is_empty() || !edit.remove_anchors.is_empty();
-		if color.is_none() && edit.stroke.is_none() && edit.transform.is_none() && !has_path {
+		if fill.is_none() && edit.stroke.is_none() && edit.opacity.is_none() && blend_mode.is_none() && edit.transform.is_none() && !has_path {
 			return Err(SelectionError::EmptyLayerEdit(edit.layer_id.clone()));
 		}
 
@@ -744,6 +856,76 @@ fn plan_group_layers_messages(
 		refs.insert(cid.to_owned(), group_id.clone());
 	}
 	Ok((create_msgs, move_msgs, group_id, refs))
+}
+
+fn plan_boolean_layers_messages(
+	layer_ids: &[String],
+	operation: BooleanOpKind,
+	name: &str,
+	client_id: Option<&str>,
+	network: &NodeNetworkInterface,
+) -> Result<(Vec<Message>, Vec<Message>, String, HashMap<String, String>), SelectionError> {
+	let name = name.trim();
+	if name.is_empty() || layer_ids.len() < 2 {
+		return Err(SelectionError::InvalidBooleanLayers);
+	}
+	if let Some(cid) = client_id
+		&& cid.trim().is_empty()
+	{
+		return Err(SelectionError::InvalidReference(cid.to_owned()));
+	}
+	let metadata = network.document_metadata();
+	let targets = document_targets(network, layer_ids.iter(), Access::Edit)?;
+	let parent = targets[0].parent(metadata).ok_or(SelectionError::InvalidBooleanLayers)?;
+	if targets.iter().any(|layer| layer.parent(metadata) != Some(parent) || network.is_artboard(&layer.to_node(), &[])) {
+		return Err(SelectionError::InvalidBooleanLayers);
+	}
+	let members: HashSet<_> = targets.iter().copied().collect();
+	let ordered_members: Vec<LayerNodeIdentifier> = parent.children(metadata).filter(|child| members.contains(child)).collect();
+	let insert_index = parent.children(metadata).position(|child| members.contains(&child)).ok_or(SelectionError::InvalidBooleanLayers)?;
+
+	let id = NodeId::new();
+	let bool_layer = LayerNodeIdentifier::new_unchecked(id);
+	let create_msgs: Vec<Message> = vec![
+		DocumentMessage::NameInteraction {
+			action: "Boolean Operation".into(),
+		}
+		.into(),
+		GraphOperationMessage::NewBooleanOperationLayer {
+			id,
+			operation: operation.into(),
+			parent,
+			insert_index,
+		}
+		.into(),
+		NodeGraphMessage::SetDisplayNameImpl {
+			node_id: id,
+			network_path: Vec::new(),
+			alias: name.to_owned(),
+		}
+		.into(),
+	];
+	let mut move_msgs: Vec<Message> = Vec::with_capacity(ordered_members.len() + 3);
+	for member in ordered_members.into_iter().rev() {
+		move_msgs.push(
+			NodeGraphMessage::MoveLayerToStack {
+				layer: member,
+				parent: bool_layer,
+				insert_index: 0,
+			}
+			.into(),
+		);
+	}
+	move_msgs.push(NodeGraphMessage::RunDocumentGraph.into());
+	move_msgs.push(DocumentMessage::DocumentStructureChanged.into());
+	move_msgs.push(NodeGraphMessage::SendGraph.into());
+
+	let bool_id = id.0.to_string();
+	let mut refs = HashMap::new();
+	if let Some(cid) = client_id {
+		refs.insert(cid.to_owned(), bool_id.clone());
+	}
+	Ok((create_msgs, move_msgs, bool_id, refs))
 }
 
 fn plan_delete_layers_messages(layer_ids: &[String], network: &NodeNetworkInterface) -> Result<(Vec<Message>, Vec<String>), SelectionError> {

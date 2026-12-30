@@ -128,8 +128,8 @@ mod tests {
 		let after = editor.editor.document_snapshot().unwrap();
 		// Artist selection is completely untouched!
 		assert_eq!(after.selected_layer_ids, vec![bot.clone()]);
-		assert_eq!(after.layers[0].fill, LayerFill::Solid("#abcdef".into()));
-		assert_eq!(after.layers[1].fill, LayerFill::Solid("#123456".into()));
+		assert_eq!(after.layers[0].fill, LayerFill::Solid { color: "#abcdef".into() });
+		assert_eq!(after.layers[1].fill, LayerFill::Solid { color: "#123456".into() });
 		assert_eq!(after.layers[0].document_bounds.unwrap()[0], [15., -10.]);
 
 		// Replaying the same request_id returns cached result without moving again.
@@ -442,7 +442,7 @@ mod tests {
 		assert_eq!(sword_layer.kind, LayerKind::Group);
 		assert_eq!(sword_layer.child_ids.len(), 2);
 		let hilt_layer = after_batch.layers.iter().find(|l| l.id == hilt_id).unwrap();
-		assert_eq!(hilt_layer.fill, LayerFill::Solid("#d4af37".into()));
+		assert_eq!(hilt_layer.fill, LayerFill::Solid { color: "#d4af37".into() });
 		assert_eq!(hilt_layer.parent_id.as_deref(), Some(sword_id.as_str()));
 
 		// Replay same requestId returns cached refs and does not duplicate layers.

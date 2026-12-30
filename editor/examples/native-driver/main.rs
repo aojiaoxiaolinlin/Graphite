@@ -13,8 +13,8 @@ use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPoin
 use graphite_editor::messages::prelude::*;
 use graphite_editor::node_graph_executor::NodeRuntime;
 use graphite_editor::selection::{
-	BatchDocumentOps, CreateShapes, DeleteLayers, DuplicateLayers, EditLayers, ExportPngOptions, GroupLayers, GroupSelection, LayerEdits, MoveLayers, ReadLayers, ReadPaths, ReadSelectionPaths,
-	SelectionEdit, SelectionError, SetSelectionFill, WriteOutcome,
+	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers, GroupSelection, LayerEdits,
+	MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, ReadSelectionPaths, SelectionEdit, SelectionError, SetSelectionFill, WriteOutcome,
 };
 use graphite_editor::task::{Spawn, Task};
 use serde::Deserialize;
@@ -60,13 +60,17 @@ enum Command {
 	ReadDocument {},
 	ReadLayers(ReadLayers),
 	ReadPaths(ReadPaths),
+	ReadLayerParameters(ReadLayerParameters),
 	CreateShapes(CreateShapes),
 	GroupSelection(GroupSelection),
 	SetSelectionFill(SetSelectionFill),
 	EditSelection(SelectionEdit),
 	EditSelectedLayers(LayerEdits),
 	EditLayers(EditLayers),
+	EditLayerParameters(EditLayerParameters),
+	AddProceduralModifier(AddProceduralModifier),
 	GroupLayers(GroupLayers),
+	BooleanLayers(BooleanLayers),
 	DeleteLayers(DeleteLayers),
 	DuplicateLayers(DuplicateLayers),
 	MoveLayers(MoveLayers),
@@ -225,6 +229,7 @@ impl Driver {
 			Command::ReadDocument {} => return Ok(serde_json::to_value(self.editor.document_snapshot()?)?),
 			Command::ReadLayers(request) => return Ok(serde_json::to_value(self.editor.read_layers(&request)?)?),
 			Command::ReadPaths(request) => return Ok(serde_json::to_value(self.editor.read_paths(&request)?)?),
+			Command::ReadLayerParameters(request) => return Ok(serde_json::to_value(self.editor.read_layer_parameters(&request)?)?),
 			Command::SelectAll {} => self.editor.handle_message(DocumentMessage::SelectAllLayers),
 			Command::SelectLayers { layer_ids } => {
 				let (_, document) = self.editor.active_document().ok_or(SelectionError::NoDocument)?;
@@ -249,8 +254,23 @@ impl Driver {
 				pending = Pending::Outcome(outcome);
 				messages
 			}
+			Command::EditLayerParameters(request) => {
+				let (messages, outcome) = self.editor.edit_layer_parameters(&request)?;
+				pending = Pending::Outcome(outcome);
+				messages
+			}
+			Command::AddProceduralModifier(request) => {
+				let (messages, outcome) = self.editor.add_procedural_modifier(&request)?;
+				pending = Pending::Outcome(outcome);
+				messages
+			}
 			Command::GroupLayers(request) => {
 				let (messages, outcome) = self.editor.group_layers(&request)?;
+				pending = Pending::Outcome(outcome);
+				messages
+			}
+			Command::BooleanLayers(request) => {
+				let (messages, outcome) = self.editor.boolean_layers(&request)?;
 				pending = Pending::Outcome(outcome);
 				messages
 			}

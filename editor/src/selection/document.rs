@@ -2,7 +2,8 @@
 
 use super::idempotency::IdempotentRecord;
 use super::path::LayerPath;
-use super::{Access, LayerFill, LayerStroke, SelectionError, document_targets, fill_details, layer_id, path, stroke_details, transform};
+use super::procedural::{ProceduralNodeSummary, can_add_modifier, procedural_node_summaries};
+use super::{Access, LayerFill, LayerStroke, SelectionError, blend_mode_details, document_targets, fill_details, layer_id, opacity_details, path, stroke_details, transform};
 use crate::application::Editor;
 use crate::messages::frontend::utility_types::{ExportBounds, FileType};
 use crate::messages::portfolio::document::utility_types::document_metadata::LayerNodeIdentifier;
@@ -58,8 +59,15 @@ pub struct DocumentLayer {
 	pub can_set_fill: bool,
 	pub stroke: Option<LayerStroke>,
 	pub can_set_stroke: bool,
+	pub opacity: Option<f64>,
+	pub can_set_opacity: bool,
+	pub blend_mode: Option<String>,
+	pub can_set_blend_mode: bool,
 	pub can_transform: bool,
 	pub can_edit_path: bool,
+	pub can_edit_parameters: bool,
+	pub can_add_modifier: bool,
+	pub procedural_nodes: Vec<ProceduralNodeSummary>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -137,6 +145,11 @@ fn build_document_layer(
 	let locked = selected.layer_locked(layer, network);
 	let (fill, can_fill) = fill_details(layer, network);
 	let (stroke, can_stroke) = stroke_details(layer, network);
+	let (opacity, can_opacity) = opacity_details(layer, network);
+	let (blend_mode, can_blend_mode) = blend_mode_details(layer, network);
+	let procedural_nodes = procedural_node_summaries(layer, locked, network);
+	let can_edit_parameters = !locked && procedural_nodes.iter().any(|node| node.editable_parameter_count > 0);
+	let can_add_mod = can_add_modifier(layer, locked, network);
 	let depth = layer.ancestors(metadata).skip(1).take_while(|&ancestor| ancestor != LayerNodeIdentifier::ROOT_PARENT).count();
 	DocumentLayer {
 		id: layer_id(layer),
@@ -155,8 +168,15 @@ fn build_document_layer(
 		fill,
 		stroke: stroke.map(|(_, stroke)| stroke),
 		can_set_stroke: !locked && can_stroke,
+		opacity,
+		can_set_opacity: !locked && can_opacity,
+		blend_mode,
+		can_set_blend_mode: !locked && can_blend_mode,
 		can_transform: !locked && !geometry_pending && transform::editable_transform(layer, network).is_some(),
 		can_edit_path: !locked && !geometry_pending && path::path_transform(layer, network, Access::Edit).is_some(),
+		can_edit_parameters,
+		can_add_modifier: can_add_mod,
+		procedural_nodes,
 	}
 }
 

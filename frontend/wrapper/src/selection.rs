@@ -4,8 +4,8 @@ use crate::{EDITOR, EDITOR_HAS_CRASHED, EDITOR_WRAPPER};
 use editor::application::Editor;
 use editor::messages::prelude::FrontendMessage;
 use editor::selection::{
-	BatchDocumentOps, CreateShapes, DeleteLayers, DuplicateLayers, EditLayers, GroupLayers, GroupSelection, LayerEdits, MoveLayers, ReadLayers, ReadPaths, ReadSelectionPaths, SelectionEdit,
-	SelectionError, SetSelectionFill, WriteOutcome,
+	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DuplicateLayers, EditLayerParameters, EditLayers, GroupLayers, GroupSelection, LayerEdits, MoveLayers,
+	ReadLayerParameters, ReadLayers, ReadPaths, ReadSelectionPaths, SelectionEdit, SelectionError, SetSelectionFill, WriteOutcome,
 };
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -60,6 +60,14 @@ pub fn read_paths(request: JsValue) -> Result<JsValue, JsError> {
 	let Request::Valid(request): Request<ReadPaths> = serde_wasm_bindgen::from_value(request)?;
 	let paths = with_editor(|editor| editor.read_paths(&request))?;
 	to_js(&paths)
+}
+
+/// Read structured procedural and parametric node parameters for arbitrary layers by ID.
+#[wasm_bindgen(js_name = readLayerParameters)]
+pub fn read_layer_parameters(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<ReadLayerParameters> = serde_wasm_bindgen::from_value(request)?;
+	let params = with_editor(|editor| editor.read_layer_parameters(&request))?;
+	to_js(&params)
 }
 
 #[wasm_bindgen(js_name = setSelectionFill)]
@@ -119,11 +127,32 @@ pub fn edit_layers(request: JsValue) -> Result<JsValue, JsError> {
 	apply_document_edit(|editor| editor.edit_layers(&request))
 }
 
+/// Edit exposed parameters on parametric shapes or procedural modifier nodes in one undo step.
+#[wasm_bindgen(js_name = editLayerParameters)]
+pub fn edit_layer_parameters(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<EditLayerParameters> = serde_wasm_bindgen::from_value(request)?;
+	apply_document_edit(|editor| editor.edit_layer_parameters(&request))
+}
+
+/// Mount a procedural modifier (such as RepeatArray or RepeatRadial) onto a layer in one undo step.
+#[wasm_bindgen(js_name = addProceduralModifier)]
+pub fn add_procedural_modifier(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<AddProceduralModifier> = serde_wasm_bindgen::from_value(request)?;
+	apply_document_edit(|editor| editor.add_procedural_modifier(&request))
+}
+
 /// Group sibling layers by ID without modifying the artist's selection.
 #[wasm_bindgen(js_name = groupLayers)]
 pub fn group_layers(request: JsValue) -> Result<JsValue, JsError> {
 	let Request::Valid(request): Request<GroupLayers> = serde_wasm_bindgen::from_value(request)?;
 	apply_document_edit(|editor| editor.group_layers(&request))
+}
+
+/// Combine two or more sibling vector layers with a native Boolean Operation in one undo step.
+#[wasm_bindgen(js_name = booleanLayers)]
+pub fn boolean_layers(request: JsValue) -> Result<JsValue, JsError> {
+	let Request::Valid(request): Request<BooleanLayers> = serde_wasm_bindgen::from_value(request)?;
+	apply_document_edit(|editor| editor.boolean_layers(&request))
 }
 
 /// Delete layers by ID in one undo step.

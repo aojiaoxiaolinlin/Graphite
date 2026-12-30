@@ -290,3 +290,29 @@ JSONL
 - 构建 `graphite-mcp` 后运行 `python3 tools/graphite-mcp/tests/e2e_mcp.py` 全部通过，实测整套端到端闭环耗时 **1.80 s**（含进程启动、握手、5 层 2 组短剑原子起稿、全画稿 233×471 与护手局部 252×87 PNG 导出及 MCP inline image 逐字节核对、画师路径拖动与旧版本拒绝、AI 单步多图层精修与 `requestId` 幂等重放、单步撤销/重做及 10,398 字节 `.graphite` 保存重开像素与路径逐字节一致）。
 - 人工目视核查 `01_initial_draft.png`、`01b_guard_crop.png`、`02_artist_dragged.png` 与 `03_ai_refined.png`，分层遮挡、贝塞尔曲线、描边与局部裁剪渲染清晰无缺陷。
 
+## 2026-12-30 · 第八步，程序化绘图与公开参数协议 + AI 绘图高频画质原语（AOJIAO-5）
+
+基于 `develop`（`c40e8425d`）完成 AOJIAO-5，在共享 Rust 内核（`editor/src/selection/`）、`native-driver`、`graphite-mcp` 与 `graphite-wasm-wrapper` 全链路落地程序化节点参数读写、程序化重复修饰挂载以及线性/径向渐变、图层透明度/混合模式与矢量布尔组合原语。[程序化参数模块](editor/src/selection/procedural.rs) · [选区与样式原语](editor/src/selection.rs) · [文档批处理与布尔组合](editor/src/selection/ops.rs) · [单测](editor/src/selection/procedural_tests.rs) · [原生回归脚本](editor/examples/native-driver/procedural_sword.py) · [MCP E2E](tools/graphite-mcp/tests/e2e_mcp.py)
+
+- **程序化节点与公开参数协议**：
+  - 在 `readDocument` / `readLayers` 返回的 `DocumentLayer` 中新增 `canEditParameters`、`canAddModifier` 与 `proceduralNodes` 摘要（节点 ID、名称、引用、可编辑性及参数计数）。
+  - 新增 `readLayerParameters`：按图层 ID 返回图层水平链路上各节点的结构化参数（`index`、`name`、`valueType`、`value`、`editable`、`reason`），支持 `Number`、`Integer`、`Bool`、`Vec2`、`Color`、`String`、`Enum`，对外部连线/暴露端口或复杂类型标注 `connected` / `unsupported` 并跳过写入。
+  - 新增 `editLayerParameters`（并接入 `applyDocumentBatch`）：支持按图层 ID 与节点名/节点 ID 修改参数化图形尺寸及程序化修饰节点参数，单事务单步撤销，沿用 `documentId` + `revision` 乐观锁、锁定/共享节点保护与 `requestId` 幂等。
+  - 新增 `addProceduralModifier`（并接入 `applyDocumentBatch`）：支持为图层挂载原生 `Repeat Array`（支持 `direction` 或步距 `spacing` + `angle` + `count`）与 `Repeat Radial`（`startAngle` + `radius` + `count`）程序化重复节点，保存为 `.graphite` 重开后参数继续保持实时可编辑。
+- **AI 绘图高频画质原语**：
+  - **线性/径向渐变填充**：扩展 `FillSpec` 与 `LayerFill` 支持线性（`linear`）与径向（`radial`）渐变（文档坐标 `start`/`end` 与多色标 `stops`），保留纯色 `#rrggbb` / `#rrggbbaa` 完全向后兼容。
+  - **透明度与混合模式**：在 `DocumentLayer` / `SelectedLayer`、建图（`Shape`）及编辑（`editLayers` / `editSelection`）中新增 `opacity`（`0.0..=1.0`）与 `blendMode`（覆盖 `Normal`、`Multiply`、`Screen`、`Overlay`、`Add` 等全部 Graphite 原生混合模式）。
+  - **矢量布尔组合**：新增 `booleanLayers`（并接入 `applyDocumentBatch`），支持按 ID 对两个及以上同父级矢量图层执行 `union`、`subtract` / `subtractFront`、`subtractBack`、`intersect`、`difference` 布尔组合并命名结果图层，单事务单步撤销，且生成的 `Boolean Operation` 节点可通过 `editLayerParameters` 动态切换运算类型。
+- **全链路同步**：同步接入 `editor/examples/native-driver/main.rs`、`tools/graphite-mcp`（MCP 工具扩充至 22 个，保持 stdio JSON-RPC 2.0 兼容）及 `frontend/wrapper/src/selection.rs`。
+
+### 验证结果
+
+- `cargo test --locked -p graphite-editor --lib -- selection::`：30 项全部通过（新增程序化 `RepeatArray` 挂载/参数读写/单步撤销重做/`.graphite` 保存重开后继续编辑、线性/径向渐变与透明度/混合模式、矢量布尔组合与单步撤销单测）。
+- `cargo test --locked -p graphite-mcp`：3 项全部通过。
+- `cargo check --locked -p graphite-wasm-wrapper`：通过，无编译错误或警告。
+- 端到端回归：
+  - `python3 editor/examples/native-driver/document_ops.py` 通过（2.02 s）；
+  - `python3 editor/examples/native-driver/procedural_sword.py` 通过（1.16 s），验证渐变剑身、径向高光（`Screen` + `opacity: 0.65`）、布尔月牙剑首及沿剑柄 `RepeatArray` 缠带（`Count` 5→7→9 与间距动态调整）、单步撤销/重做及 `.graphite` 保存重开 PNG 逐字节一致；
+  - `python3 tools/graphite-mcp/tests/e2e_mcp.py` 通过（1.83 s），完整覆盖 MCP 22 个工具发现、标准短剑精修闭环以及程序化缠带/渐变/混合模式/布尔运算的 MCP 端到端闭环与 PNG 逐字节校验。
+
+
