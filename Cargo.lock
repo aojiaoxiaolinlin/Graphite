@@ -3361,6 +3361,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "graphite-mcp"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "glam",
+ "graph-craft",
+ "graphite-editor",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "graphite-proc-macros"
 version = "0.0.0"
 dependencies = [

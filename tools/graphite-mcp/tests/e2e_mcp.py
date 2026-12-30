@@ -1,0 +1,441 @@
+"""End-to-end MCP client test driving the compiled `graphite-mcp` binary over stdio JSON-RPC 2.0.
+
+Covers:
+1. Standard MCP handshake: initialize -> notifications/initialized -> ping -> tools/list
+2. Blank canvas -> multi-layer vector sword created atomically via apply_document_batch (clientId/$ref)
+3. PNG preview export (file + inline MCP image content base64 match, plus local layer-cropped export)
+   and non-intrusive document tree / bounds inspection
+4. Simulated artist path-tool anchor drag -> stale revision rejection (isError: true)
+5. Re-read latest version -> single-call multi-layer AI refinement preserving artist edit & selection
+   + requestId idempotency replay check
+6. Single-step undo (byte-for-byte PNG match with post-drag state), redo (byte-for-byte PNG match with
+   AI-refined state), and .graphite save/reopen structure, path & pixel consistency
+"""
+
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+from subprocess import PIPE, Popen
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+
+class McpClient:
+    def __init__(self, binary: Path):
+        self.process = Popen(
+            [str(binary)],
+            stdin=PIPE,
+            stdout=PIPE,
+            stderr=PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self._next_id = 1
+
+    def close(self):
+        if self.process.stdin:
+            self.process.stdin.close()
+        stderr = self.process.stderr.read() if self.process.stderr else ""
+        code = self.process.wait(timeout=15)
+        if code != 0:
+            raise RuntimeError(f"graphite-mcp exited with code {code}: {stderr}")
+
+    def notify(self, method: str, params=None):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        print(json.dumps(msg), file=self.process.stdin, flush=True)
+
+    def request(self, method: str, params=None):
+        req_id = self._next_id
+        self._next_id += 1
+        msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        print(json.dumps(msg), file=self.process.stdin, flush=True)
+        line = self.process.stdout.readline()
+        if not line:
+            stderr = self.process.stderr.read() if self.process.stderr else ""
+            raise RuntimeError(f"MCP server closed stdout during {method}. stderr: {stderr}")
+        reply = json.loads(line)
+        assert reply.get("jsonrpc") == "2.0", reply
+        assert reply.get("id") == req_id, reply
+        return reply
+
+    def call_tool(self, name: str, arguments=None, *, expect_error=None):
+        reply = self.request("tools/call", {"name": name, "arguments": arguments or {}})
+        assert "result" in reply, f"Expected tool result for {name}, got: {reply}"
+        result = reply["result"]
+        content = result.get("content", [])
+        if expect_error is not None:
+            assert result.get("isError") is True, f"Expected tool error '{expect_error}' for {name}, got: {result}"
+            text = content[0]["text"] if content else ""
+            assert expect_error in text, f"Expected '{expect_error}' in tool error, got: {text}"
+            return text
+        if result.get("isError"):
+            text = content[0]["text"] if content else str(result)
+            raise RuntimeError(f"Tool {name} failed: {text}")
+        assert content and content[0]["type"] == "text", result
+        parsed = json.loads(content[0]["text"])
+        if isinstance(parsed, dict) and "geometryPending" in parsed:
+            assert parsed["geometryPending"] is False, parsed
+        return parsed, content
+
+
+def version(snapshot):
+    return {"documentId": snapshot["documentId"], "revision": snapshot["revision"]}
+
+
+def run_e2e(binary: Path, output: Path):
+    output.mkdir(parents=True, exist_ok=True)
+    client = McpClient(binary)
+    t0 = perf_counter()
+    try:
+        # 0. MCP Protocol Handshake & Discovery
+        init_reply = client.request(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "graphite-mcp-e2e", "version": "1.0.0"},
+            },
+        )
+        init_res = init_reply["result"]
+        assert init_res["protocolVersion"] == "2025-03-26", init_res
+        assert init_res["serverInfo"]["name"] == "graphite-mcp", init_res
+        assert "tools" in init_res["capabilities"], init_res
+
+        # Notification must not emit a response.
+        client.notify("notifications/initialized")
+
+        ping_reply = client.request("ping")
+        assert ping_reply["result"] == {}, ping_reply
+
+        tools_reply = client.request("tools/list")
+        tool_names = {tool["name"] for tool in tools_reply["result"]["tools"]}
+        required_tools = {
+            "new_document",
+            "open_document",
+            "save_document",
+            "read_document",
+            "read_layers",
+            "read_paths",
+            "create_shapes",
+            "edit_layers",
+            "group_layers",
+            "delete_layers",
+            "duplicate_layers",
+            "move_layers",
+            "apply_document_batch",
+            "undo",
+            "redo",
+            "export_png",
+            "select_layers",
+            "pointer_drag",
+        }
+        assert required_tools.issubset(tool_names), f"Missing tools: {required_tools - tool_names}"
+
+        # Protocol-level error checks
+        unknown_method = client.request("nonexistent/method")
+        assert unknown_method["error"]["code"] == -32601
+        unknown_tool = client.request("tools/call", {"name": "no_such_tool", "arguments": {}})
+        assert unknown_tool["error"]["code"] == -32601
+        client.call_tool("read_document", expect_error="No active document")
+
+        # 1. Blank canvas -> create multi-layer vector sword in one atomic batch with $ref
+        blank, _ = client.call_tool("new_document", {"name": "MCP Sword"})
+        assert blank["layers"] == []
+
+        stroke = {"color": "#1c2846", "width": 6}
+        batch_out, _ = client.call_tool(
+            "apply_document_batch",
+            {
+                **version(blank),
+                "requestId": "mcp-sword-draft-1",
+                "operations": [
+                    {
+                        "op": "createShapes",
+                        "shapes": [
+                            {
+                                "clientId": "guard",
+                                "name": "Guard",
+                                "fill": "#896ac5",
+                                "stroke": stroke,
+                                "geometry": {
+                                    "type": "path",
+                                    "start": [-110, 40],
+                                    "closed": True,
+                                    "segments": [
+                                        {"type": "cubic", "control1": [-55, 72], "control2": [55, 72], "to": [110, 40]},
+                                        {"type": "line", "to": [92, 82]},
+                                        {"type": "quadratic", "control": [0, 108], "to": [-92, 82]},
+                                    ],
+                                },
+                            },
+                            {
+                                "clientId": "fuller",
+                                "name": "Fuller",
+                                "fill": "#e6fbff",
+                                "stroke": {"color": "#4f8fa3", "width": 2},
+                                "geometry": {
+                                    "type": "path",
+                                    "start": [0, -130],
+                                    "closed": True,
+                                    "segments": [
+                                        {"type": "line", "to": [10, -80]},
+                                        {"type": "line", "to": [8, 45]},
+                                        {"type": "line", "to": [-8, 45]},
+                                        {"type": "line", "to": [-10, -80]},
+                                    ],
+                                },
+                            },
+                            {
+                                "clientId": "blade",
+                                "name": "Blade",
+                                "fill": "#a7e6f0",
+                                "stroke": stroke,
+                                "geometry": {
+                                    "type": "path",
+                                    "start": [0, -210],
+                                    "closed": True,
+                                    "segments": [
+                                        {"type": "line", "to": [42, -135]},
+                                        {"type": "line", "to": [32, 62]},
+                                        {"type": "line", "to": [-32, 62]},
+                                        {"type": "line", "to": [-42, -135]},
+                                    ],
+                                },
+                            },
+                            {
+                                "clientId": "grip",
+                                "name": "Grip",
+                                "fill": "#463575",
+                                "stroke": stroke,
+                                "geometry": {"type": "rectangle", "center": [0, 148], "size": [44, 118]},
+                            },
+                            {
+                                "clientId": "pommel",
+                                "name": "Pommel",
+                                "fill": "#896ac5",
+                                "stroke": stroke,
+                                "geometry": {"type": "circle", "center": [0, 224], "radius": 28},
+                            },
+                        ],
+                    },
+                    {
+                        "op": "groupLayers",
+                        "clientId": "bladeGroup",
+                        "name": "BladeGroup",
+                        "layerIds": ["$fuller", "$blade"],
+                    },
+                    {
+                        "op": "groupLayers",
+                        "clientId": "hiltGroup",
+                        "name": "HiltGroup",
+                        "layerIds": ["$guard", "$grip", "$pommel"],
+                    },
+                ],
+            },
+        )
+        assert batch_out["replayed"] is False
+        refs = batch_out["refs"]
+        guard_id = refs["guard"]
+        blade_id = refs["blade"]
+        fuller_id = refs["fuller"]
+        pommel_id = refs["pommel"]
+        blade_group_id = refs["bladeGroup"]
+        hilt_group_id = refs["hiltGroup"]
+
+        # 2. Export PNG preview (file + inline MCP image) & inspect document tree + bounds
+        draft_path = output / "01_initial_draft.png"
+        draft_meta, draft_content = client.call_tool(
+            "export_png",
+            {"path": str(draft_path), "includeImage": True},
+        )
+        assert draft_meta["width"] > 0 and draft_meta["height"] > 0, draft_meta
+        assert len(draft_content) == 2 and draft_content[1]["type"] == "image"
+        assert draft_content[1]["mimeType"] == "image/png"
+        draft_png = draft_path.read_bytes()
+        assert base64.b64decode(draft_content[1]["data"]) == draft_png
+
+        # Local cropped preview without path -> includeImage defaults to True
+        crop_meta, crop_content = client.call_tool(
+            "export_png",
+            {"layerIds": [guard_id], "padding": 16},
+        )
+        assert crop_meta["includedImage"] is True
+        assert crop_meta["width"] > 0 and crop_meta["height"] < draft_meta["height"]
+        assert len(crop_content) == 2 and crop_content[1]["type"] == "image"
+        crop_png = base64.b64decode(crop_content[1]["data"])
+        (output / "01b_guard_crop.png").write_bytes(crop_png)
+
+        doc_before_drag, _ = client.call_tool("read_document")
+        assert len(doc_before_drag["layers"]) == 7  # 2 groups + 5 leaf shapes
+        by_id = {layer["id"]: layer for layer in doc_before_drag["layers"]}
+        assert by_id[blade_id]["parentId"] == blade_group_id
+        assert by_id[guard_id]["parentId"] == hilt_group_id
+        assert by_id[blade_id]["documentBounds"] is not None
+        assert by_id[guard_id]["documentBounds"] is not None
+
+        # 3. Simulate artist dragging Guard's left anchor with Path tool, then reject stale revision
+        guard_paths_before, _ = client.call_tool("read_paths", {**version(doc_before_drag), "layerIds": [guard_id]})
+        left_anchor_before = min(guard_paths_before[0]["anchors"], key=lambda a: a["position"][0])
+        ax, ay = left_anchor_before["position"]
+
+        client.call_tool("select_layers", {"layerIds": [guard_id]})
+        client.call_tool("pointer_drag", {"tool": "path", "from": [ax, ay], "to": [ax - 24, ay - 18]})
+
+        dragged_path = output / "02_artist_dragged.png"
+        client.call_tool("export_png", {"path": str(dragged_path)})
+        dragged_png = dragged_path.read_bytes()
+        assert dragged_png != draft_png
+
+        # Stale revision request MUST be rejected safely
+        client.call_tool(
+            "edit_layers",
+            {
+                **version(doc_before_drag),
+                "edits": [{"layerId": guard_id, "fill": "#ff0000"}],
+            },
+            expect_error="Document changed",
+        )
+
+        # 4. Re-read latest version, verify artist's anchor moved, AI refines multiple layers in one call
+        doc_after_drag, _ = client.call_tool("read_document")
+        assert doc_after_drag["selectedLayerIds"] == [guard_id]
+        paths_after_drag, _ = client.call_tool("read_paths", {**version(doc_after_drag), "layerIds": [blade_id, guard_id]})
+        blade_path, guard_path_after_drag = paths_after_drag
+
+        left_anchor_after_drag = next(a for a in guard_path_after_drag["anchors"] if a["id"] == left_anchor_before["id"])
+        assert left_anchor_after_drag["position"][0] < ax - 10, (left_anchor_before, left_anchor_after_drag)
+
+        tip = min(blade_path["anchors"], key=lambda a: a["position"][1])
+        left_seg = next(s for s in blade_path["segments"] if s["endId"] == tip["id"])
+        right_seg = next(s for s in blade_path["segments"] if s["startId"] == tip["id"])
+        tx, ty = tip["position"]
+
+        refine_payload = {
+            **version(doc_after_drag),
+            "requestId": "ai-refine-sword-1",
+            "edits": [
+                {
+                    "layerId": blade_id,
+                    "fill": "#ccf5ff",
+                    "anchors": [{"id": tip["id"], "position": [tx, ty - 38]}],
+                    "segments": [
+                        {"id": left_seg["id"], "controls": [[tx - 46, ty + 35], [tx - 18, ty - 12]]},
+                        {"id": right_seg["id"], "controls": [[tx + 18, ty - 12], [tx + 46, ty + 35]]},
+                    ],
+                },
+                {
+                    "layerId": guard_id,
+                    "fill": "#f9ad32",
+                },
+                {
+                    "layerId": pommel_id,
+                    "fill": "#f9ad32",
+                },
+                {
+                    "layerId": fuller_id,
+                    "fill": "#ffffff",
+                },
+            ],
+        }
+        refine_out, _ = client.call_tool("edit_layers", refine_payload)
+        assert refine_out["replayed"] is False
+
+        # Idempotent retry with identical requestId must replay cleanly without duplicating edits
+        replay_out, _ = client.call_tool("edit_layers", refine_payload)
+        assert replay_out["replayed"] is True
+        assert replay_out["revision"] == refine_out["revision"]
+
+        # Verify artist's selection and dragged guard anchor were both preserved
+        doc_after_refine, _ = client.call_tool("read_document")
+        assert doc_after_refine["selectedLayerIds"] == [guard_id]
+        paths_after_refine, _ = client.call_tool("read_paths", {**version(doc_after_refine), "layerIds": [blade_id, guard_id]})
+        blade_path_refined, guard_path_refined = paths_after_refine
+        assert guard_path_refined == guard_path_after_drag
+
+        refined_path = output / "03_ai_refined.png"
+        client.call_tool("export_png", {"path": str(refined_path)})
+        refined_png = refined_path.read_bytes()
+        assert refined_png != dragged_png
+
+        # 5. Single-step undo -> artist state; redo -> AI refined state; save & reopen consistency
+        client.call_tool("undo")
+        undo_path = output / "04_after_undo.png"
+        client.call_tool("export_png", {"path": str(undo_path)})
+        assert undo_path.read_bytes() == dragged_png, "Undo did not restore exact artist-edited pixels"
+
+        client.call_tool("redo")
+        redo_path = output / "05_after_redo.png"
+        client.call_tool("export_png", {"path": str(redo_path)})
+        assert redo_path.read_bytes() == refined_png, "Redo did not restore exact AI-refined pixels"
+
+        project_path = output / "mcp_sword.graphite"
+        save_out, _ = client.call_tool("save_document", {"path": str(project_path)})
+        assert save_out["byteLength"] > 0 and project_path.exists()
+
+        reopened, _ = client.call_tool("open_document", {"path": str(project_path)})
+        reopened_names = [(l["name"], l["kind"], l["depth"]) for l in reopened["layers"]]
+        expected_names = [(l["name"], l["kind"], l["depth"]) for l in doc_after_refine["layers"]]
+        assert reopened_names == expected_names, (reopened_names, expected_names)
+
+        reopened_by_name = {l["name"]: l["id"] for l in reopened["layers"]}
+        reopened_paths, _ = client.call_tool(
+            "read_paths",
+            {
+                **version(reopened),
+                "layerIds": [reopened_by_name["Blade"], reopened_by_name["Guard"]],
+            },
+        )
+        assert reopened_paths[0]["anchors"] == blade_path_refined["anchors"]
+        assert reopened_paths[0]["segments"] == blade_path_refined["segments"]
+        assert reopened_paths[1]["anchors"] == guard_path_refined["anchors"]
+        assert reopened_paths[1]["segments"] == guard_path_refined["segments"]
+
+        reopened_png_path = output / "06_reopened.png"
+        client.call_tool("export_png", {"path": str(reopened_png_path)})
+        assert reopened_png_path.read_bytes() == refined_png, "Reopened .graphite PNG differs from saved state"
+
+        elapsed = perf_counter() - t0
+        print(
+            f"PASS: graphite-mcp E2E verified in {elapsed:.2f}s "
+            f"(draft={draft_meta['width']}x{draft_meta['height']}, "
+            f"crop={crop_meta['width']}x{crop_meta['height']}, "
+            f"project={save_out['byteLength']} bytes)"
+        )
+    finally:
+        client.close()
+
+
+def default_binary() -> Path:
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    return target_dir / "debug" / "graphite-mcp"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run end-to-end stdio MCP verification for graphite-mcp.")
+    parser.add_argument("--binary", type=Path, default=default_binary())
+    parser.add_argument("--output", type=Path, help="Optional directory to keep exported PNGs and .graphite project")
+    args = parser.parse_args()
+
+    if not args.binary.exists():
+        raise SystemExit(
+            f"MCP binary not found at {args.binary}. Build it first with:\n"
+            "  CARGO_TARGET_DIR=/home/linlin/.cache/graphite-target "
+            "CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=0 "
+            "cargo build --locked -j 4 -p graphite-mcp"
+        )
+
+    if args.output:
+        run_e2e(args.binary, args.output)
+    else:
+        with TemporaryDirectory(prefix="graphite-mcp-e2e-") as tmp:
+            run_e2e(args.binary, Path(tmp))
+
+
+if __name__ == "__main__":
+    main()
