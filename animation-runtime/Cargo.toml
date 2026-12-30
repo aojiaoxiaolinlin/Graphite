@@ -1,5 +1,5 @@
 [workspace]
-members = ["animation-asset", "animation-player"]
+members = ["animation-asset", "animation-player", "animation-bench"]
 resolver = "3"
 
 [workspace.package]

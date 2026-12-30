@@ -17,6 +17,7 @@ cargo fmt --all --check
 - `animation-asset` 定义版本 1 的数据模型和 `AssetCodec` 接口。当前编码为 JSON。整份资产共享 `ticksPerSecond`，各元件定义声明参数、关节、挂点、插槽、子实例和具名片段。手绘附件各有独立点池和稀疏形变偏移。
 - `animation-player` 的 `Player::compile` 校验全部定义，解析局部 ID，按依赖排列关节和挂点，按父级在前的顺序展开实例。曲线和点池按定义共享。为限制嵌套复用造成的指数增长，当前编译器最多展开 100 万个实例。
 - 每个角色从同一个 `Player` 创建自己的 `Instance`。宿主设置参数和可选时钟，传入片段名与刻度即可取样。`Frame::pose` 按实例路径返回可见元件的姿势，`Pose::transform` 返回关节或挂点的局部及世界变换，`Pose::slots` 按绘制顺序给出选中的附件与世界空间点。坐标 X 向右、Y 向下，正角度为顺时针弧度。
+- `animation-bench` 用同一份挥剑素材对比轨道编码、双骨骼蒙皮和多实例几何输出。[复现命令与实测报告](BENCHMARK.md) · [袖口轮廓对比图](skinning.svg)
 
 ## 取样约定
 
