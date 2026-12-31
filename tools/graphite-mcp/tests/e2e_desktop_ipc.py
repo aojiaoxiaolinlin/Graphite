@@ -356,7 +356,7 @@ def export_asset(mcp, snapshot, path):
 
 def check_swing(mcp, desktop, output):
     tools = {tool["name"] for tool in mcp.request("tools/list")["result"]["tools"]}
-    assert {"read_symbols", "read_timeline", "sample_timeline", "export_g2da", "edit_symbols", "edit_timeline", "propose_inbetween"} <= tools
+    assert {"read_symbols", "read_timeline", "sample_timeline", "export_g2da", "edit_symbols", "edit_timeline", "propose_inbetween", "export_sequence", "sequence_status", "cancel_sequence"} <= tools
     opened = mcp.call_tool("open_document", {"path": str(SWING)})
     before = mcp.call_tool("read_timeline")
     symbols = mcp.call_tool("read_symbols")
@@ -1313,6 +1313,47 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
     frames = [3, 8, 13, 18]
     assert stepped_report["frameCount"] == len(frames)
     assert [Path(path).name for path in stepped_report["files"]] == [f"frame-{i:06d}.svg" for i in frames]
+
+    # Stop a real background PNG job after the first staged frame. The same MCP
+    # connection must remain responsive and must be able to reuse the directory.
+    batch_dir = output / "seq_batch"
+    ticket = mcp.call_tool("export_sequence", {
+        "outputDir": str(batch_dir), "clips": [{"clip": "10/101"}, {"clip": "11/101"}],
+        "format": "png", "startFrame": 0, "endFrame": 23, "width": 768, "height": 768, "background": True,
+    })
+    assert version(ticket) == version(seq_ready)
+    job = {"jobId": ticket["jobId"]}
+    deadline = time.monotonic() + 30
+    completed = elapsed = 0
+    cancelled = False
+    while True:
+        progress = mcp.call_tool("sequence_status", job)
+        assert time.monotonic() < deadline, progress
+        assert completed <= progress["completed"] and elapsed <= progress["elapsedMs"], progress
+        completed, elapsed = progress["completed"], progress["elapsedMs"]
+        if progress["state"] == "cancelled":
+            break
+        assert progress["state"] in ("pending", "rendering", "cancelling"), progress
+        if completed and not cancelled:
+            assert progress["total"] == 48 and progress["sourceFrame"] in range(24), progress
+            assert mcp.call_tool("cancel_sequence", job)["state"] in ("cancelling", "cancelled")
+            cancelled = True
+        time.sleep(0.01)
+    assert cancelled and 0 < completed < 48 and not list(batch_dir.iterdir()), progress
+    batch = mcp.call_tool("export_sequence", {
+        "outputDir": str(batch_dir), "format": "svg", "fps": 24000, "fpsDenominator": 1001,
+        "startFrame": 3, "endFrame": 22, "step": 5,
+        "clips": [{"clip": "scene"}, {"clip": "11/101", "startFrame": 11, "endFrame": 14, "step": 2}],
+    })
+    manifest = json.loads((batch_dir / "manifest.json").read_text())
+    assert version(batch) == version(seq_ready) and batch["clips"] == manifest["clips"]
+    assert manifest["frameCount"] == 6 and [c["frameCount"] for c in batch["clips"]] == [4, 2]
+    assert all(c["width"] == c["height"] == 512 and "warnings" in c and c["elapsedMs"] >= 0 for c in batch["clips"])
+    assert sorted(p.name for p in (batch_dir / "11%2F101").iterdir()) == ["frame-000011.svg", "frame-000013.svg"]
+    for index in frames:
+        name = f"frame-{index:06d}.svg"
+        assert (batch_dir / "scene" / name).read_bytes() == (stepped / name).read_bytes()
+    print(f"[Step 8] Cancelled after {completed}/48 frames, retried as a 6-frame rational-rate batch, manifest and SVG bytes verified")
 
     ar_bin = resolve_animation_render_bin()
     if ar_bin is not None:

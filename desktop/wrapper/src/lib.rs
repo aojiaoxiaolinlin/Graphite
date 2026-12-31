@@ -32,6 +32,7 @@ pub mod messages;
 pub(crate) mod utils;
 
 pub struct DesktopWrapper {
+	sequences: graphite_mcp::animation::SequenceSession,
 	editor: Editor,
 }
 
@@ -72,7 +73,13 @@ impl DesktopWrapper {
 			.with_random_seed(random_seed)
 			.build();
 
-		(Self { editor }, runtime)
+		(
+			Self {
+				editor,
+				sequences: Default::default(),
+			},
+			runtime,
+		)
 	}
 
 	pub fn dispatch(&mut self, message: DesktopWrapperMessage) -> Vec<DesktopFrontendMessage> {

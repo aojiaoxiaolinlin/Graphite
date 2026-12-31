@@ -531,6 +531,15 @@ def run_e2e(binary: Path, output: Path):
         assert pose[0]["slots"][0]["attachment"] == "sleeve"
         asset, _ = client.call_tool("export_g2da", {"path": str(output / "swing.g2da")})
         assert version(asset) == version(accepted) and (output / "swing.g2da").read_bytes().startswith(b"G2DA")
+        batch_dir = output / "batch"
+        batch, _ = client.call_tool("export_sequence", {
+            "outputDir": str(batch_dir), "format": "svg", "startFrame": 3, "endFrame": 8, "step": 5,
+            "clips": [{"clip": "10/101"}, {"clip": "11/101", "endFrame": 4}],
+        })
+        assert version(batch) == version(accepted) and batch["frameCount"] == 3
+        assert batch["clips"] == json.loads((batch_dir / "manifest.json").read_text())["clips"]
+        assert (batch_dir / "10%2F101/frame-000008.svg").is_file()
+        assert (batch_dir / "11%2F101/frame-000003.svg").is_file()
         client.call_tool("undo")
         assert client.call_tool("read_timeline")[0] == timeline
         print("Headless swing preview, acceptance, G2DA export and undo verified")
