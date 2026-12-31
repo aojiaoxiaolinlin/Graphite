@@ -1559,6 +1559,9 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 				let no_open_documents = open_documents.is_empty();
 
 				responses.add(FrontendMessage::UpdateOpenDocumentsList { open_documents, loading_documents });
+				if animation.view_subscribed {
+					responses.add(AnimationMessage::RefreshView);
+				}
 				responses.add(PersistentStateMessage::WriteState);
 
 				if no_open_documents {

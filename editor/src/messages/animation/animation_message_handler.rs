@@ -6,6 +6,7 @@ use document_format::animation::{Tick, TimeError, Timebase};
 use crate::messages::prelude::*;
 
 use super::TimingInformation;
+use super::view::{AnimationView, AnimationViewOptions};
 
 #[derive(PartialEq, Eq, Clone, Copy, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub enum AnimationTimeMode {
@@ -150,8 +151,41 @@ pub struct AnimationMessageHandler {
 	animation_time_mode: AnimationTimeMode,
 	/// The playback of each document that has been played, seeked, or restarted, while every other document is stopped at tick 0.
 	playbacks: HashMap<DocumentId, Playback>,
+	pub(crate) view_subscribed: bool,
+	view_options: HashMap<DocumentId, AnimationViewOptions>,
+	last_view: Option<AnimationView>,
 }
 impl AnimationMessageHandler {
+	fn refresh_view(&mut self, portfolio: &PortfolioMessageHandler, responses: &mut VecDeque<Message>) {
+		self.view_options.retain(|id, _| portfolio.documents.contains_key(id));
+		let Some(id) = portfolio.active_document_id.filter(|id| portfolio.documents.contains_key(id)) else {
+			self.last_view = None;
+			return;
+		};
+		let animation = &portfolio.documents[&id].animation;
+		let tick = self.playback_position(Some(id), animation.timebase).tick;
+		let options = self.view_options.get(&id).cloned().unwrap_or_default();
+		let view = AnimationView::new(id, animation, tick, options);
+		if self.last_view.as_ref() != Some(&view) {
+			self.last_view = Some(view.clone());
+			responses.add(FrontendMessage::UpdateAnimationView { view: Box::new(view) });
+		}
+	}
+
+	fn push_playhead(&mut self, portfolio: &PortfolioMessageHandler, responses: &mut VecDeque<Message>) {
+		let Some(view) = &mut self.last_view else { return };
+		let id = view.document_id;
+		if portfolio.active_document_id != Some(id) {
+			return;
+		}
+		let playback = self.playbacks.get(&id).copied().unwrap_or_default();
+		let tick = playback.position_at(self.timestamp, view.timebase, self.animation_time_mode).tick;
+		if view.tick != tick {
+			view.tick = tick;
+			responses.add(FrontendMessage::UpdateAnimationPlayhead { document_id: id, tick });
+		}
+	}
+
 	pub fn playback_position(&self, document_id: Option<DocumentId>, timebase: Timebase) -> PlaybackPosition {
 		self.playback(document_id).position_at(self.timestamp, timebase, self.animation_time_mode)
 	}
@@ -230,6 +264,19 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 		let timestamp = self.timestamp;
 
 		match message {
+			AnimationMessage::SubscribeView => {
+				self.view_subscribed = true;
+				self.last_view = None;
+				self.refresh_view(portfolio, responses);
+			}
+			AnimationMessage::SetView { document_id, options } => {
+				if portfolio.active_document_id == Some(document_id) && (0.0..=1.).contains(&options.onion_skin.opacity) {
+					self.view_subscribed = true;
+					self.view_options.insert(document_id, options);
+					self.refresh_view(portfolio, responses);
+				}
+			}
+			AnimationMessage::RefreshView => self.refresh_view(portfolio, responses),
 			AnimationMessage::ToggleLivePreview => match self.playback(portfolio.active_document_id).animation_state {
 				AnimationState::Stopped => responses.add(AnimationMessage::EnableLivePreview),
 				AnimationState::Playing { .. } => responses.add(AnimationMessage::DisableLivePreview),
@@ -381,6 +428,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				}
 			}
 		}
+		self.push_playhead(portfolio, responses);
 	}
 
 	advertise_actions!(AnimationMessageDiscriminant;
@@ -436,6 +484,75 @@ mod tests {
 				_ => None,
 			})
 			.expect("SaveDocumentAs should produce a .graphite archive")
+	}
+
+	#[tokio::test]
+	async fn animation_view_round_trip_bounds_rows_and_scrubs_by_tick_across_tabs() {
+		use crate::messages::animation::view::{OnionSkin, SymbolEditPath, TrackSummary};
+		use document_format::animation::{ClipId, DefinitionId, InstanceId};
+		let mut editor = EditorTestUtils::create();
+		let opening = editor.dispatch(PortfolioMessage::OpenLegacyDocumentFile {
+			document_name: None,
+			document_path: None,
+			document_serialized_content: include_str!("../portfolio/document/storage_tests/fixtures/swing.graphite").into(),
+		});
+		assert!(!opening.iter().any(|message| matches!(message, FrontendMessage::UpdateAnimationView { .. })));
+		let document_id = active_doc_id(&editor);
+		let options = AnimationViewOptions {
+			clip_id: Some(ClipId(101)),
+			first_track: 2,
+			track_count: 1,
+			onion_skin: OnionSkin {
+				enabled: true,
+				before: 2,
+				after: 1,
+				opacity: 0.5,
+			},
+			editing: Some(SymbolEditPath {
+				definition_id: DefinitionId(1),
+				instance_path: vec![InstanceId(10)],
+			}),
+		};
+		let request = AnimationMessage::SetView {
+			document_id,
+			options: options.clone(),
+		};
+		let decoded: AnimationMessage = serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+		assert_eq!(decoded, request);
+		let view_from = |messages: Vec<FrontendMessage>| {
+			messages
+				.into_iter()
+				.find_map(|message| match message {
+					FrontendMessage::UpdateAnimationView { view } => Some(*view),
+					_ => None,
+				})
+				.unwrap()
+		};
+		let mut view = view_from(editor.dispatch(decoded));
+		assert_eq!(view.options, options);
+		assert_eq!(view.total_tracks, 5);
+		assert_eq!(view.tracks, [TrackSummary::Slot { slot: "armArt".into(), exposures: 1 }]);
+		assert_eq!(view.onion_samples().collect::<Vec<_>>(), [(1, 1000)]);
+		let json = serde_json::to_string(&view).unwrap();
+		assert!(!json.contains("samplers") && !json.contains("network") && !json.contains("flame"));
+		assert_eq!(serde_json::from_str::<AnimationView>(&json).unwrap(), view);
+		for tick in [12000, 13000, 11000] {
+			let messages = editor.dispatch(AnimationMessage::SetTick { tick });
+			let deltas: Vec<_> = messages
+				.into_iter()
+				.filter(|m| matches!(m, FrontendMessage::UpdateAnimationView { .. } | FrontendMessage::UpdateAnimationPlayhead { .. }))
+				.collect();
+			assert_eq!(deltas, [FrontendMessage::UpdateAnimationPlayhead { document_id, tick }]);
+			view.tick = tick;
+		}
+		assert_eq!(view.onion_samples().collect::<Vec<_>>(), [(-2, 9000), (-1, 10000), (1, 12000)]);
+		editor.new_document().await;
+		let other = view_from(editor.dispatch(AnimationMessage::SetFrameRate { fps: FrameRate { p: 24000, q: 1001 } }));
+		assert_eq!(other.timebase.ticks_per_frame(), 1001);
+		assert_eq!(other.tick, 0);
+		assert!(other.tracks.is_empty() && !other.options.onion_skin.enabled);
+		assert!(editor.dispatch(request).is_empty());
+		assert_eq!(view_from(editor.dispatch(PortfolioMessage::SelectDocument { document_id })), view);
 	}
 
 	#[tokio::test]
