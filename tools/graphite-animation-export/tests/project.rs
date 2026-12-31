@@ -1,5 +1,7 @@
 #[path = "project/acceptance.rs"]
 mod acceptance;
+#[path = "project/advanced.rs"]
+mod advanced;
 #[path = "project/fixture.rs"]
 mod fixture;
 #[path = "project/geometry.rs"]

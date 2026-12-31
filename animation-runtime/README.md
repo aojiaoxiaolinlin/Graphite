@@ -79,6 +79,7 @@ fn load(json: &[u8]) -> Result<Player, Box<dyn std::error::Error>> {
 - 时间键、时长、标记和区间端点用 `u32` 刻度。连续取样使用 `f64`。标量参数可作为曲线输入、直接值或 `scaleBy` 系数。`cubic_bezier` 每段在 `handles` 中给出两个归一化控制点，先反解 X 再求 Y。
 - 子实例在父时间的 `[start, end)` 内可见，默认取 `(parent - start) * rate + offset`。`loop` 折回半开区间，`once` 保持曲线终值和末帧可见性，`fixed` 使用 `offset`。采样器或子片段上的 `timeChannel` 接受宿主显式传入的局部刻度。`set_time("flame", Some(t))` 只推进火焰摆角，`set_time("glow", Some(t))` 控制剑光，传入 `None` 恢复默认映射。
 - `Instance::blend` 从静止姿势按顺序应用各层权重和可选目标列表。宿主指定的离散层决定曝光与子片段，混合后的子参数参与子片段取样。曝光空档使用插槽默认附件，显式 `null` 隐藏。形变先叠加到所选画稿的局部点，再按逆绑定和关节世界变换蒙皮。刚体画稿直接应用插槽世界变换。
+- `Instance::set_rig(&["10"], &inputs)` 设置导出场景内角色 `10` 的皮肤与动作层，根角色使用 `&[]`。Bevy 通过 `AnimationPlayer2d::rig_mut(&["10"])` 访问同一组控制量，编辑器 `sample_timeline` 将它们放在 `rigs["10"]`。例如 `{"skin":"night","layers":{"lower":{"tick":3500,"looping":true},"upper":{"tick":200,"weight":0.75,"parameters":{"wind":1.5}}},"ikWeights":{"wrist":1}}`。独立时钟由宿主逐帧传入，目标点使用既有参数接口，场景中的参数名带实例前缀，如 `10.aimX`。[求值顺序和绑定字段](../node-graph/rfcs/2d-animation-format.md#进阶绑定与实例输入)
 - `Player::markers` 单独查询根片段的 `(from, to]`，循环使用 `u64` 累计刻度。跨圈时先报告上一圈终点，再报告下一圈起点。画面取样和标记查询均由输入直接决定。
 
 [一致性测试](animation-player/tests/swing.rs) 逐项核对 RFC 表格、实例隔离和独立时钟。[取样测试](animation-player/tests/semantics.rs) 覆盖混合、挂点、形变、嵌套和循环边界。[校验测试](animation-player/tests/validation.rs) 覆盖错误资产与非法宿主输入。

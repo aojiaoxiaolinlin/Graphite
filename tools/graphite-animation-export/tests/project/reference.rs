@@ -27,3 +27,12 @@ pub struct Slot {
 	pub attachment: Option<String>,
 	pub contours: Vec<Vec<PathSeg>>,
 }
+
+#[derive(Serialize, Deserialize)]
+pub struct RunSwing {
+	pub sample: Sample,
+	pub aim: [f64; 2],
+	pub controls: serde_json::Value,
+	pub leg: f64,
+	pub wrist: f64,
+}
