@@ -28,12 +28,15 @@ against a live `graphite` (egui) desktop editor process and `graphite-mcp --conn
 import argparse
 import base64
 import json
+import math
 import os
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -58,6 +61,99 @@ def rgb_close(actual: list[int], expected: tuple[int, int, int], tol: int = 6) -
         and abs(actual[1] - expected[1]) <= tol
         and abs(actual[2] - expected[2]) <= tol
     )
+
+
+def decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytearray]:
+    """Minimal stdlib PNG decoder (8-bit RGB/RGBA) for pixel-level export_png vs desktop viewport comparison."""
+    assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n"), "Not a PNG image"
+    pos = 8
+    width = height = bit_depth = color_type = None
+    idat_chunks = []
+    while pos < len(png_bytes):
+        length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        chunk_type = png_bytes[pos + 4 : pos + 8]
+        chunk_data = png_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if chunk_type == b"IHDR":
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk_data)
+            assert bit_depth == 8 and comp == 0 and filt == 0 and interlace == 0, (bit_depth, comp, filt, interlace)
+            assert color_type in (2, 6), f"Unsupported PNG color type {color_type}"
+        elif chunk_type == b"IDAT":
+            idat_chunks.append(chunk_data)
+        elif chunk_type == b"IEND":
+            break
+    assert width is not None and height is not None
+    bpp = 4 if color_type == 6 else 3
+    stride = width * bpp
+    raw = zlib.decompress(b"".join(idat_chunks))
+    out = bytearray(width * height * 4)
+    prev = bytearray(stride)
+
+    def paeth(a: int, b: int, c: int) -> int:
+        p = a + b - c
+        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+        if pa <= pb and pa <= pc:
+            return a
+        return b if pb <= pc else c
+
+    idx = 0
+    for y in range(height):
+        ftype = raw[idx]
+        idx += 1
+        row = bytearray(raw[idx : idx + stride])
+        idx += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + paeth(left, up, up_left)) & 0xFF
+        elif ftype != 0:
+            raise ValueError(f"Unknown PNG filter {ftype}")
+        prev = row
+        row_out = y * width * 4
+        if bpp == 4:
+            out[row_out : row_out + width * 4] = row
+        else:
+            for x in range(width):
+                out[row_out + x * 4 : row_out + x * 4 + 4] = bytes((row[x * 3], row[x * 3 + 1], row[x * 3 + 2], 255))
+    return width, height, out
+
+
+def export_png_pixel_at(mcp: "McpStdioClient", doc_point: list[float], half_extent: float = 4.0) -> list[int]:
+    """Export a tight PNG centered on `doc_point` via MCP `export_png` and return its center RGBA pixel."""
+    x, y = doc_point
+    bounds = [[x - half_extent, y - half_extent], [x + half_extent, y + half_extent]]
+    reply = mcp.request("tools/call", {"name": "export_png", "arguments": {"bounds": bounds, "scaleFactor": 1.0, "includeImage": True}})
+    assert not reply["result"].get("isError"), reply
+    _, image = reply["result"]["content"]
+    assert image["type"] == "image" and image["mimeType"] == "image/png"
+    png_bytes = base64.b64decode(image["data"], validate=True)
+    w, h, rgba = decode_png_rgba(png_bytes)
+    cx, cy = w // 2, h // 2
+    off = (cy * w + cx) * 4
+    return list(rgba[off : off + 4])
+
+
+def draw_desktop_stroke(desktop: "RawDesktopIpcClient", points: list[tuple[list[float], float | None]], *, shift: bool = False):
+    """Drive a multi-point desktop pointer stroke (with optional stylus pressure and Shift modifier)."""
+    first_pos, first_pressure = points[0]
+    last_pos, last_pressure = points[-1]
+    desktop.call_ok("desktop_pointer_step", {"action": "move", "position": first_pos, "leftPressed": False, "pressure": first_pressure, "shift": shift})
+    desktop.call_ok("desktop_pointer_step", {"action": "down", "position": first_pos, "leftPressed": True, "pressure": first_pressure, "shift": shift})
+    for pos, pressure in points[1:]:
+        desktop.call_ok("desktop_pointer_step", {"action": "move", "position": pos, "leftPressed": True, "pressure": pressure, "shift": shift})
+    desktop.call_ok("desktop_pointer_step", {"action": "up", "position": last_pos, "leftPressed": False, "pressure": last_pressure, "shift": shift})
 
 
 class RawDesktopIpcClient:
@@ -258,33 +354,147 @@ def check_swing(mcp, desktop, output):
     symbols = mcp.call_tool("read_symbols")
     assert version(opened) == version(before) == version(symbols)
     assert any(i["id"] == "10" and i["clipId"] == "101" for i in symbols["instances"])
+    assert any(i["id"] == "11" and i["clipId"] == "101" for i in symbols["instances"])
     clip = before["animation"]["clips"]["101"]
     assert clip["samplers"][1]["keys"] == [0, 12000, 24000]
 
-    def sample(tick):
-        return mcp.call_tool("sample_timeline", {"instanceId": 10, "tick": tick})[0]
+    def sample(tick=None, instance_id=10):
+        args = {"instanceId": instance_id}
+        if tick is not None:
+            args["tick"] = tick
+        return mcp.call_tool("sample_timeline", args)
 
-    def presented(state, previous=None):
-        # A metadata-only exposure change refreshes egui while reusing the viewport texture.
+    def presented(state, previous=None, require_view=True):
+        # A metadata-only exposure/override change refreshes egui while reusing the viewport texture.
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             frame = desktop.call_ok("desktop_wait_presented", {"revision": state["revision"]})
             assert version(frame) == version(state)
-            if previous is None or (frame["windowFramesPresented"] > previous["windowFramesPresented"]
-                                    and frame["animationViewsSent"] > previous["animationViewsSent"]):
+            ui_updated = (
+                frame["animationViewsSent"] > previous["animationViewsSent"]
+                if require_view
+                else frame["animationPanelsSent"] > previous["animationPanelsSent"]
+            ) if previous is not None else True
+            if previous is None or (frame["windowFramesPresented"] > previous["windowFramesPresented"] and ui_updated):
                 return frame
             time.sleep(0.03)
         raise AssertionError((previous, frame))
 
-    assert sample(11000)["joints"]["arm"]["local"]["rotation"] < 0 < sample(13000)["joints"]["arm"]["local"]["rotation"]
-    assert sample(12000)["slots"][0]["attachment"] == "smear"
+    # --- Scenario 1a: Desktop timeline scrubbing across frames 11, 12, 13, 14, 20 ---
+    expected_frames = [
+        (11, -1.0 / 12.0, "sleeve", 4000.0),
+        (12, 0.0, "smear", 5000.0),
+        (13, 1.0 / 12.0, "smear", 0.0),
+        (14, 1.0 / 6.0, "sleeve", 1000.0),
+        (20, 2.0 / 3.0, "sleeve", 1000.0),
+    ]
+    for frame_idx, expected_rot, expected_art, expected_glow_tick in expected_frames:
+        tl = desktop.call_ok("desktop_set_timeline", {"frame": frame_idx})
+        assert tl["frame"] == frame_idx and tl["tick"] == frame_idx * 1000, tl
+        # Verify both live-playhead sample (no explicit tick) and explicit tick sample match desktop overlays.
+        live_poses = sample(None, 10)
+        explicit_poses = sample(frame_idx * 1000, 10)
+        assert live_poses == explicit_poses, (frame_idx, live_poses, explicit_poses)
+        assert live_poses[0]["frame"] == frame_idx
+        assert live_poses[0]["slots"][0]["attachment"] == expected_art
+        assert abs(live_poses[0]["joints"]["arm"]["local"]["rotation"] - expected_rot) < 1e-12
+        assert live_poses[3]["tick"] == expected_glow_tick
+        # Verify desktop rig/socket overlays align exactly with sampled sword tip world coordinates for both characters.
+        for inst_id in (10, 11):
+            inst_poses = sample(frame_idx * 1000, inst_id)
+            tip_world = inst_poses[2]["joints"]["tip"]["world"]
+            expected_tip = [tip_world[4], tip_world[5]]
+            overlay_tip = next(
+                s["position"] for s in tl["sockets"] if s["id"] == "tip" and s["instancePath"][0] == inst_id
+            )
+            assert abs(overlay_tip[0] - expected_tip[0]) < 1e-9 and abs(overlay_tip[1] - expected_tip[1]) < 1e-9, (
+                frame_idx, inst_id, overlay_tip, expected_tip
+            )
+    print("[Step 5a] Scrubbed desktop timeline across frames 11/12/13/14/20: desktop playhead, overlays (dual characters), and kernel sampling match")
+
+    # --- Scenario 2a: Timeline drag Busy -> StaleDocument -> MCP glow rhythm & inbetween co-editing ---
+    # Add a visible selectable marker layer so we can also prove MCP animation writes never steal selection.
+    marker_created = mcp.call_tool(
+        "create_shapes",
+        {
+            **version(before),
+            "shapes": [
+                {
+                    "name": "artist_focus_badge",
+                    "fill": "#22aa88",
+                    "geometry": {"type": "rectangle", "center": [-180, -140], "size": [48, 48]},
+                }
+            ],
+        },
+    )
+    badge_id = find_layer(marker_created, "artist_focus_badge")["id"]
+    mcp.call_tool("select_layers", {"layerIds": [badge_id]})
+    doc_sel = wait_geometry_settled(mcp)
+    assert doc_sel["selectedLayerIds"] == [badge_id]
+    before = mcp.call_tool("read_timeline")
+    history = desktop.call_ok("desktop_history_status")
+
+    # Start scrubbing the desktop timeline ruler -> all MCP writes must return Busy and add 0 undo steps!
+    scrub_start = desktop.call_ok("desktop_set_timeline", {"scrubbing": True, "frame": 13})
+    assert scrub_start["isScrubbing"] is True
+    for tool, payload in [
+        ("edit_timeline", {**version(before), "operations": [REDRAW], "requestId": "scrub-busy-tl"}),
+        ("propose_inbetween", {**version(before), **BETWEEN, "requestId": "scrub-busy-inb"}),
+        ("edit_layers", {**version(before), "edits": [{"layerId": badge_id, "fill": "#ffaa00"}], "requestId": "scrub-busy-layer"}),
+    ]:
+        mcp.call_tool(tool, payload, expect_error="Busy")
+    assert desktop.call_ok("desktop_history_status")["historyLen"] == history["historyLen"]
+    scrub_end = desktop.call_ok("desktop_set_timeline", {"scrubbing": False, "frame": 12})
+    assert scrub_end["isScrubbing"] is False
+    print("[Step 5b] Active timeline scrubbing rejected concurrent MCP writes with Busy (0 undo steps added)")
+
+    # MCP adjusts sword glow rhythm on character 10 only (offset=0 instead of 1000) -> selection preserved, single undo restores.
+    rhythm_old_frame = presented(before)
+    rhythm_changed = mcp.call_tool(
+        "edit_timeline",
+        {
+            **version(before),
+            "requestId": "glow-rhythm-shift",
+            "operations": [{"op": "setOverrides", "instanceId": 10, "offsets": [{"path": [20, 30, 40], "offset": 0}]}],
+        },
+    )
+    rhythm_frame = presented(rhythm_changed, rhythm_old_frame, require_view=False)
+    assert sample(12000, 10)[3]["tick"] == 4000.0
+    assert sample(12000, 11)[3]["tick"] == 5000.0
+    assert wait_geometry_settled(mcp)["selectedLayerIds"] == [badge_id], "MCP timeline edit must not steal selection"
+    desktop.call_ok("desktop_zoom_to_fit")
+    wait_geometry_settled(mcp)
+    badge_pres = desktop.call_ok(
+        "desktop_wait_presented",
+        {"revision": rhythm_changed["revision"], "requireFreshFrame": True, "sampleDocumentPoint": [-180.0, -140.0]},
+    )
+    badge_png = export_png_pixel_at(mcp, [-180.0, -140.0])
+    assert rgb_close(badge_pres["pixel"]["rgba"], (0x22, 0xAA, 0x88), tol=8), badge_pres["pixel"]
+    assert rgb_close(badge_pres["pixel"]["rgba"], badge_png, tol=8), (badge_pres["pixel"], badge_png)
+    mcp.call_tool(
+        "edit_timeline",
+        {
+            **version(before),
+            "requestId": "glow-rhythm-stale",
+            "operations": [{"op": "setOverrides", "instanceId": 10, "offsets": [{"path": [20, 30, 40], "offset": 2000}]}],
+        },
+        expect_error="StaleDocument",
+    )
+    rhythm_undone = desktop.call_ok("undo")
+    assert version(rhythm_undone) == version(before)
+    assert sample(12000, 10)[3]["tick"] == 5000.0
+    presented(rhythm_undone, rhythm_frame, require_view=False)
+    print("[Step 5c] MCP glow rhythm override updated character 10 independently, preserved selection, rejected stale write, and reverted via 1 desktop undo")
+
+    # Propose inbetween + accept + redraw + replay + StaleDocument + G2DA export + single desktop undo
     history = desktop.call_ok("desktop_history_status")
     args = {**version(before), **BETWEEN, "requestId": "preview-swing"}
     proposal = preview(mcp, args, output / "swing.png")
     assert [proposal[k]["attachment"] for k in ("start", "original", "candidate", "end")] == ["sleeve", "smear", "sleeve", "smear"]
     assert mcp.call_tool("read_timeline") == before
     assert desktop.call_ok("desktop_history_status")["historyLen"] == history["historyLen"]
-    print(f"[Step 5] swing.graphite keys={clip['samplers'][1]['keys']}, swing.png generated, preview added 0 undo steps")
+    assert wait_geometry_settled(mcp)["selectedLayerIds"] == [badge_id]
+    print(f"[Step 5d] swing.graphite keys={clip['samplers'][1]['keys']}, swing.png generated, preview added 0 undo steps")
     for key, payload, replacement in [
         ("accept", proposal["accept"], "sleeve"),
         ("redraw", {**version(before), "operations": [REDRAW]}, "redrawn"),
@@ -294,7 +504,8 @@ def check_swing(mcp, desktop, output):
         changed = mcp.call_tool("edit_timeline", edit)
         assert changed["revision"] != before["revision"] and not changed["replayed"]
         frame = presented(changed, old_frame)
-        assert [sample(t)["slots"][0]["attachment"] for t in (11999, 12000, 12999, 13000, 14000)] == ["sleeve", replacement, replacement, "smear", "sleeve"]
+        assert [sample(t, 10)[0]["slots"][0]["attachment"] for t in (11999, 12000, 12999, 13000, 14000)] == ["sleeve", replacement, replacement, "smear", "sleeve"]
+        assert wait_geometry_settled(mcp)["selectedLayerIds"] == [badge_id], f"MCP {key} must not steal artist selection"
         replay = mcp.call_tool("edit_timeline", edit)
         assert replay["replayed"] and version(replay) == version(changed)
         mcp.call_tool("edit_timeline", {**edit, "requestId": key + "-stale"}, expect_error="StaleDocument")
@@ -307,8 +518,155 @@ def check_swing(mcp, desktop, output):
         assert version(restored) == version(before)
         assert mcp.call_tool("read_timeline") == before
         presented(restored, frame)
-        print(f"[Step 5] {key} [12000,13000)={replacement}, UI updates={frame['animationViewsSent']}, "
-              f"window frame={frame['windowFramesPresented']}, replayed once, desktop undo restored original exposure and revision")
+        print(f"[Step 5d] {key} [12000,13000)={replacement}, UI updates={frame['animationViewsSent']}, "
+              f"window frame={frame['windowFramesPresented']}, selection preserved, replayed once, desktop undo restored original exposure")
+
+    # --- Scenario 1b: Onion-skin (before=2, after=2) pressure freehand redraw of Frame 12, undo, redo, byte-identical save/reopen ---
+    # Bind vector attachments (`sleeve` and `smear`) to definition 1's `armArt` slot so onion skin renders real contours.
+    doc_pre_art = wait_geometry_settled(mcp)
+    art_batch = mcp.call_tool(
+        "apply_document_batch",
+        {
+            **version(doc_pre_art),
+            "operations": [
+                {
+                    "op": "createShapes",
+                    "shapes": [
+                        {
+                            "name": "sleeve_art",
+                            "clientId": "sleeve_art",
+                            "fill": "#4488cc",
+                            "geometry": {"type": "rectangle", "center": [0, -10], "size": [32, 20]},
+                        },
+                        {
+                            "name": "smear_art",
+                            "clientId": "smear_art",
+                            "fill": "#ee6644",
+                            "geometry": {"type": "rectangle", "center": [-5, -24], "size": [68, 46]},
+                        },
+                    ],
+                },
+                {
+                    "op": "groupLayers",
+                    "clientId": "char_src",
+                    "name": "char_src",
+                    "layerIds": ["$sleeve_art", "$smear_art"],
+                },
+            ],
+        },
+    )
+    char_src_id = art_batch["refs"]["char_src"]
+    sleeve_layer_id = int(art_batch["refs"]["sleeve_art"])
+    smear_layer_id = int(art_batch["refs"]["smear_art"])
+    desktop.call_ok("desktop_bind_definition_source", {"definitionId": 1, "layerId": int(char_src_id)})
+    tl_now = mcp.call_tool("read_timeline")
+    rig1 = json.loads(json.dumps(tl_now["animation"]["definitions"]["1"]["rig"]))
+    rig1["slots"][0]["attachments"]["sleeve"] = sleeve_layer_id
+    rig1["slots"][0]["attachments"]["smear"] = smear_layer_id
+    mcp.call_tool(
+        "edit_timeline",
+        {
+            **version(tl_now),
+            "operations": [{"op": "setRig", "definitionId": 1, "rig": rig1}],
+        },
+    )
+    desktop.call_ok("desktop_zoom_to_fit")
+
+    # Enable onion skin (before=2, after=2, opacity=0.45) and capture frame 11's +1 onion contour (which shows frame 12 "smear").
+    onion_cfg = {"enabled": True, "before": 2, "after": 2, "opacity": 0.45}
+    tl_f11_before = desktop.call_ok("desktop_set_timeline", {"frame": 11, "onionSkin": onion_cfg})
+    smear_onion_before = next(
+        c["pathSvg"] for c in tl_f11_before["onionContours"] if c["instancePath"] == [10] and c["frameOffset"] == 1
+    )
+    tl_f12 = desktop.call_ok("desktop_set_timeline", {"frame": 12, "onionSkin": onion_cfg})
+    f12_offsets = sorted({c["frameOffset"] for c in tl_f12["onionContours"] if c["instancePath"] == [10]})
+    assert f12_offsets == [-2, -1, 1, 2], f"Expected all 4 onion-skin offsets at frame 12, got {f12_offsets}"
+
+    # Draw a variable-pressure freehand stroke on the desktop canvas while onion skin is enabled.
+    desktop.call_ok("desktop_activate_tool", {"tool": "freehand"})
+    desktop.call_ok("desktop_freehand_options", {"smooth": True, "pressureWidth": True, "lineWeight": 22.0})
+    pressure_pts = [
+        ([30.0 + (i / 20.0) * 140.0, 70.0 + math.sin(i / 20.0 * math.pi) * 24.0], 0.2 + 0.8 * math.sin(i / 20.0 * math.pi))
+        for i in range(21)
+    ]
+    draw_desktop_stroke(desktop, pressure_pts)
+    doc_after_stroke = wait_geometry_settled(mcp)
+    assert len(doc_after_stroke["selectedLayerIds"]) == 1, doc_after_stroke["selectedLayerIds"]
+    redrawn_layer_id = doc_after_stroke["selectedLayerIds"][0]
+    stroke_topo = desktop.call_ok("desktop_inspect_topology", {"layerId": redrawn_layer_id})
+    assert stroke_topo["closed"] is True and stroke_topo["anchorCount"] >= 4, stroke_topo
+
+    # Move the drawn pressure contour into definition 1's source group, bind as "redrawn", then redraw frame 12.
+    mcp.call_tool(
+        "move_layers",
+        {
+            **version(doc_after_stroke),
+            "layerIds": [redrawn_layer_id],
+            "parentId": char_src_id,
+            "preserveVisualTransform": False,
+        },
+    )
+    tl_bind = mcp.call_tool("read_timeline")
+    rig_redrawn = json.loads(json.dumps(tl_bind["animation"]["definitions"]["1"]["rig"]))
+    rig_redrawn["slots"][0]["attachments"]["redrawn"] = int(redrawn_layer_id)
+    bound_redrawn = mcp.call_tool(
+        "edit_timeline",
+        {
+            **version(tl_bind),
+            "operations": [{"op": "setRig", "definitionId": 1, "rig": rig_redrawn}],
+        },
+    )
+    redrawn_out = mcp.call_tool(
+        "edit_timeline",
+        {
+            **version(bound_redrawn),
+            "operations": [REDRAW],
+        },
+    )
+    assert sample(12000, 10)[0]["slots"][0]["attachment"] == "redrawn"
+    assert sample(13000, 10)[0]["slots"][0]["attachment"] == "smear"
+    tl_f11_after = desktop.call_ok("desktop_set_timeline", {"frame": 11, "onionSkin": onion_cfg})
+    smear_onion_after = next(
+        c["pathSvg"] for c in tl_f11_after["onionContours"] if c["instancePath"] == [10] and c["frameOffset"] == 1
+    )
+    assert smear_onion_after != smear_onion_before, "Onion-skin +1 contour at frame 11 must update to the redrawn pressure contour"
+
+    # Single desktop undo restores original "smear" frame and exact original onion-skin contour.
+    desktop.call_ok("undo")
+    assert sample(12000, 10)[0]["slots"][0]["attachment"] == "smear"
+    tl_f11_undone = desktop.call_ok("desktop_set_timeline", {"frame": 11, "onionSkin": onion_cfg})
+    smear_onion_undone = next(
+        c["pathSvg"] for c in tl_f11_undone["onionContours"] if c["instancePath"] == [10] and c["frameOffset"] == 1
+    )
+    assert smear_onion_undone == smear_onion_before, "Single undo must restore original frame 12 onion-skin contour"
+
+    # Redo restores "redrawn", then save -> reopen -> save must be byte-for-byte identical!
+    desktop.call_ok("redo")
+    assert sample(12000, 10)[0]["slots"][0]["attachment"] == "redrawn"
+    saved_a = output / "swing_redrawn_a.graphite"
+    saved_b = output / "swing_redrawn_b.graphite"
+    saved_c = output / "swing_redrawn_c.graphite"
+    # First save migrates legacy JSON swing.graphite into a GDD archive (setting commit_hash on reopen);
+    # subsequent GDD save -> reopen -> save must be strictly byte-for-byte identical.
+    mcp.call_tool("save_document", {"path": str(saved_a)})
+    desktop.call_ok("desktop_reopen_file", {"path": str(saved_a)})
+    wait_geometry_settled(mcp)
+    assert sample(12000, 10)[0]["slots"][0]["attachment"] == "redrawn"
+    assert sample(13000, 10)[0]["slots"][0]["attachment"] == "smear"
+    tl_f11_reopened = desktop.call_ok("desktop_set_timeline", {"frame": 11, "onionSkin": onion_cfg})
+    smear_onion_reopened = next(
+        c["pathSvg"] for c in tl_f11_reopened["onionContours"] if c["instancePath"] == [10] and c["frameOffset"] == 1
+    )
+    assert smear_onion_reopened == smear_onion_after, "Reopened project must preserve exact onion-skin contour"
+    mcp.call_tool("save_document", {"path": str(saved_b)})
+    desktop.call_ok("desktop_reopen_file", {"path": str(saved_b)})
+    wait_geometry_settled(mcp)
+    mcp.call_tool("save_document", {"path": str(saved_c)})
+    bytes_b = saved_b.read_bytes()
+    bytes_c = saved_c.read_bytes()
+    assert bytes_b == bytes_c, f"GDD save -> reopen -> save mismatch: {len(bytes_b)} vs {len(bytes_c)} bytes"
+    print(f"[Step 5e] Onion-skin pressure redraw of F12 verified: closed anchors={stroke_topo['anchorCount']}, "
+          f"1-step undo/redo restored exact contour, save->reopen->save byte-identical ({len(bytes_b)} bytes)")
 
 
 def check_vector(mcp, output):
@@ -355,6 +713,153 @@ def check_vector(mcp, output):
     mcp.call_tool("undo")
     assert mcp.call_tool("read_timeline") == original
     print(f"[Step 6] contour.png, {len(expected)} points including cubic handles match the accepted pose, rig + clip restored by one undo")
+
+
+def check_vector_topology_desktop(mcp: McpStdioClient, desktop: RawDesktopIpcClient, output: Path):
+    """Scenario 3: Vector intersection splitting, shared boundary, independent per-region fills, undo & save/reopen."""
+    mcp.call_tool("new_document", {"name": "Vector topology E2E"})
+    wait_geometry_settled(mcp)
+    desktop.call_ok("desktop_activate_tool", {"tool": "freehand"})
+    desktop.call_ok("desktop_freehand_options", {"smooth": False, "pressureWidth": False, "splitIntersections": True, "lineWeight": 4.0})
+
+    # 1. Draw a closed square loop (100,100) -> (300,100) -> (300,300) -> (100,300) -> (100,100)
+    loop_pts = [([100.0, 100.0], None), ([300.0, 100.0], None), ([300.0, 300.0], None), ([100.0, 300.0], None), ([100.0, 100.0], None)]
+    draw_desktop_stroke(desktop, loop_pts, shift=False)
+    doc1 = wait_geometry_settled(mcp)
+    assert len(doc1["layers"]) == 1, doc1["layers"]
+    layer_id = doc1["layers"][0]["id"]
+    mcp.call_tool("select_layers", {"layerIds": [layer_id]})
+    wait_geometry_settled(mcp)
+    topo_before_split = desktop.call_ok("desktop_inspect_topology", {"layerId": layer_id})
+    assert topo_before_split["regionCount"] == 1, topo_before_split
+
+    # 2. Shift-append a crossing vertical stroke: x=200, y=80..320 -> auto-splits into 2 adjacent regions with shared boundary.
+    draw_desktop_stroke(desktop, [([200.0, 80.0], None), ([200.0, 320.0], None)], shift=True)
+    doc_split = wait_geometry_settled(mcp)
+    assert len(doc_split["layers"]) == 1
+    topo_split = desktop.call_ok("desktop_inspect_topology", {"layerId": layer_id})
+    assert topo_split["regionCount"] == 2, topo_split
+    assert len(topo_split["sharedSegments"]) == 1, topo_split
+    assert topo_split["maxSharedBoundaryGap"] < 1e-12, topo_split
+
+    # Sort regions deterministically by interior X (left vs right)
+    regions = sorted(topo_split["regions"], key=lambda r: r["interiorPoint"][0])
+    face_a_id, pt_a = regions[0]["id"], regions[0]["interiorPoint"]
+    face_b_id, pt_b = regions[1]["id"], regions[1]["interiorPoint"]
+
+    # 3. Independently fill both adjacent regions via FillTool on the desktop canvas.
+    color_a, rgb_a = "#e63946", (0xE6, 0x39, 0x46)
+    color_b, rgb_b = "#1d4ed8", (0x1D, 0x4E, 0xD8)
+    desktop.call_ok("desktop_zoom_to_fit")
+    wait_geometry_settled(mcp)
+    desktop.call_ok("desktop_activate_tool", {"tool": "fill"})
+    for color_hex, pt in [(color_a, pt_a), (color_b, pt_b)]:
+        desktop.call_ok("desktop_set_working_color", {"color": color_hex})
+        desktop.call_ok("desktop_pointer_step", {"action": "move", "position": pt, "leftPressed": False})
+        desktop.call_ok("desktop_pointer_step", {"action": "down", "position": pt, "leftPressed": True})
+        desktop.call_ok("desktop_pointer_step", {"action": "up", "position": pt, "leftPressed": False})
+    doc_filled = wait_geometry_settled(mcp)
+    topo_filled = desktop.call_ok("desktop_inspect_topology", {"layerId": layer_id})
+    fill_by_id = {r["id"]: r["fill"] for r in topo_filled["regions"]}
+    assert fill_by_id[face_a_id] == color_a and fill_by_id[face_b_id] == color_b, fill_by_id
+
+    # Verify presented desktop viewport pixels match both region colors AND export_png pixels!
+    pres_a = desktop.call_ok("desktop_wait_presented", {"revision": doc_filled["revision"], "requireFreshFrame": True, "sampleDocumentPoint": pt_a})
+    pres_b = desktop.call_ok("desktop_wait_presented", {"revision": doc_filled["revision"], "requireFreshFrame": False, "sampleDocumentPoint": pt_b})
+    assert rgb_close(pres_a["pixel"]["rgba"], rgb_a, tol=8), pres_a["pixel"]
+    assert rgb_close(pres_b["pixel"]["rgba"], rgb_b, tol=8), pres_b["pixel"]
+    png_a = export_png_pixel_at(mcp, pt_a)
+    png_b = export_png_pixel_at(mcp, pt_b)
+    assert rgb_close(png_a, rgb_a, tol=8) and rgb_close(png_b, rgb_b, tol=8), (png_a, png_b)
+
+    # 4. Drag a shared-boundary anchor with the desktop Path tool -> verify 0 seam gap, stable region IDs & fills!
+    shared_seg = topo_filled["sharedSegments"][0]
+    anchor_id = shared_seg["startAnchor"]
+    anchor_pos = shared_seg["startPos"]
+    dragged_pos = [anchor_pos[0] + 24.0, anchor_pos[1]]
+    mcp.call_tool("select_layers", {"layerIds": [layer_id]})
+    wait_geometry_settled(mcp)
+    desktop.call_ok("desktop_activate_tool", {"tool": "path"})
+    desktop.call_ok("desktop_pointer_step", {"action": "move", "position": anchor_pos, "leftPressed": False})
+    desktop.call_ok("desktop_pointer_step", {"action": "down", "position": anchor_pos, "leftPressed": True})
+    desktop.call_ok("desktop_pointer_step", {"action": "move", "position": dragged_pos, "leftPressed": True})
+    desktop.call_ok("desktop_pointer_step", {"action": "up", "position": dragged_pos, "leftPressed": False})
+    doc_dragged = wait_geometry_settled(mcp)
+    topo_dragged = desktop.call_ok("desktop_inspect_topology", {"layerId": layer_id})
+    assert topo_dragged["regionCount"] == 2, topo_dragged
+    assert topo_dragged["maxSharedBoundaryGap"] < 1e-12, topo_dragged
+    dragged_fills = {r["id"]: r["fill"] for r in topo_dragged["regions"]}
+    assert dragged_fills[face_a_id] == color_a and dragged_fills[face_b_id] == color_b, dragged_fills
+    dragged_seg = topo_dragged["sharedSegments"][0]
+    moved_pos = dragged_seg["startPos"] if dragged_seg["startAnchor"] == anchor_id else dragged_seg["endPos"]
+    assert abs(moved_pos[0] - anchor_pos[0]) > 10.0, (anchor_pos, moved_pos)
+
+    # 5. Single-step undo chain: undo drag -> undo Fill B -> undo Fill A -> undo crossing split -> 1 unsplit region.
+    desktop.call_ok("undo")
+    wait_geometry_settled(mcp)
+    topo_u1 = desktop.call_ok("desktop_inspect_topology", {"layerId": layer_id})
+    assert {r["id"]: r["fill"] for r in topo_u1["regions"]} == {face_a_id: color_a, face_b_id: color_b}
+    u1_seg = topo_u1["sharedSegments"][0]
+    u1_pos = u1_seg["startPos"] if u1_seg["startAnchor"] == anchor_id else u1_seg["endPos"]
+    assert abs(u1_pos[0] - anchor_pos[0]) < 1.0, (anchor_pos, u1_pos)
+
+    desktop.call_ok("undo")
+    wait_geometry_settled(mcp)
+    topo_u2 = desktop.call_ok("desktop_inspect_topology", {"layerId": layer_id})
+    assert {r["id"]: r["fill"] for r in topo_u2["regions"]} == {face_a_id: color_a, face_b_id: None}
+
+    desktop.call_ok("undo")
+    wait_geometry_settled(mcp)
+    topo_u3 = desktop.call_ok("desktop_inspect_topology", {"layerId": layer_id})
+    assert {r["id"]: r["fill"] for r in topo_u3["regions"]} == {face_a_id: None, face_b_id: None}
+
+    desktop.call_ok("undo")
+    wait_geometry_settled(mcp)
+    topo_u4 = desktop.call_ok("desktop_inspect_topology", {"layerId": layer_id})
+    assert topo_u4["regionCount"] == 1, f"Expected 1 unsplit region after undoing crossing stroke, got {topo_u4}"
+
+    # Redo all 4 steps back to the dragged, independently-filled topology before save & reopen.
+    for _ in range(4):
+        desktop.call_ok("redo")
+    doc_redone = wait_geometry_settled(mcp)
+    topo_redone = desktop.call_ok("desktop_inspect_topology", {"layerId": layer_id})
+    assert topo_redone["regionCount"] == 2 and topo_redone["maxSharedBoundaryGap"] < 1e-12
+    assert {r["id"]: r["fill"] for r in topo_redone["regions"]} == {face_a_id: color_a, face_b_id: color_b}
+
+    # 6. Save -> reopen -> verify preserved topology, region fills, and live point-by-point editability after reopen!
+    topo_path = output / "vector_topology.graphite"
+    mcp.call_tool("save_document", {"path": str(topo_path)})
+    desktop.call_ok("desktop_reopen_file", {"path": str(topo_path)})
+    doc_reopened = wait_geometry_settled(mcp)
+    reopened_layer_id = doc_reopened["layers"][0]["id"]
+    topo_reopened = desktop.call_ok("desktop_inspect_topology", {"layerId": reopened_layer_id})
+    assert topo_reopened["regionCount"] == 2 and topo_reopened["maxSharedBoundaryGap"] < 1e-12, topo_reopened
+    assert {r["id"]: r["fill"] for r in topo_reopened["regions"]} == {face_a_id: color_a, face_b_id: color_b}
+
+    # Verify point-by-point editing of the shared boundary still works after reopen with zero gap!
+    reopen_seg = topo_reopened["sharedSegments"][0]
+    reopen_anchor = reopen_seg["startAnchor"]
+    reopen_pos = reopen_seg["startPos"]
+    mcp.call_tool(
+        "edit_layers",
+        {
+            **version(doc_reopened),
+            "edits": [
+                {
+                    "layerId": reopened_layer_id,
+                    "anchors": [{"id": reopen_anchor, "position": [reopen_pos[0] - 12.0, reopen_pos[1]]}],
+                }
+            ],
+        },
+    )
+    wait_geometry_settled(mcp)
+    topo_post_reopen_edit = desktop.call_ok("desktop_inspect_topology", {"layerId": reopened_layer_id})
+    assert topo_post_reopen_edit["regionCount"] == 2 and topo_post_reopen_edit["maxSharedBoundaryGap"] < 1e-12
+    moved_seg = next(s for s in topo_post_reopen_edit["sharedSegments"] if s["startAnchor"] == reopen_anchor)
+    assert abs(moved_seg["startPos"][0] - (reopen_pos[0] - 12.0)) < 1e-6, (reopen_pos, moved_seg)
+    assert {r["id"]: r["fill"] for r in topo_post_reopen_edit["regions"]} == {face_a_id: color_a, face_b_id: color_b}
+    print(f"[Step 7] Vector topology E2E verified: split -> independent fills ({color_a}/{color_b}) matched desktop & export_png, "
+          f"shared-boundary drag gap={topo_dragged['maxSharedBoundaryGap']:.2e}, 4-step undo/redo, save->reopen editable with gap={topo_post_reopen_edit['maxSharedBoundaryGap']:.2e}")
 
 
 def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path, output: Path | None):
@@ -558,6 +1063,11 @@ def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path, output: Path
             assert rgb_close(presented_recolor["pixel"]["rgba"], TARGET_RGB), (
                 f"Expected presented desktop pixel near {TARGET_COLOR}, got {presented_recolor['pixel']}"
             )
+            # Verify desktop presented pixel agrees with MCP export_png at the same document point.
+            exported_recolor_rgba = export_png_pixel_at(mcp, sample_point)
+            assert rgb_close(exported_recolor_rgba, TARGET_RGB, tol=8), (
+                f"Expected export_png pixel near {TARGET_COLOR}, got {exported_recolor_rgba}"
+            )
 
             # Verify tip position and selectedLayerIds still match post-drag snapshot.
             doc_after_recolor = wait_geometry_settled(mcp)
@@ -613,6 +1123,7 @@ def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path, output: Path
             artifacts.mkdir(parents=True, exist_ok=True)
             check_swing(mcp, desktop_ipc, artifacts)
             check_vector(mcp, artifacts)
+            check_vector_topology_desktop(mcp, desktop_ipc, artifacts)
             print(f"PASS: Desktop egui IPC acceptance succeeded in {time.perf_counter() - t0:.2f}s")
         finally:
             if mcp is not None:

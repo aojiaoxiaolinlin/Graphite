@@ -281,6 +281,9 @@ fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout
 
 	let lane_rect = Rect::from_min_max(pos2(layout.lane_min_x, rect.min.y), rect.max);
 	let response = ui.interact(lane_rect, id, Sense::click_and_drag());
+	if response.drag_started() {
+		cx.commands.push(AnimationMessage::SetScrubbing { scrubbing: true }.into());
+	}
 	if (response.clicked() || response.dragged())
 		&& let Some(pointer) = response.interact_pointer_pos()
 	{
@@ -289,6 +292,9 @@ fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout
 		if next_tick != current_tick {
 			cx.commands.push(AnimationMessage::SetTick { tick: next_tick }.into());
 		}
+	}
+	if response.drag_stopped() {
+		cx.commands.push(AnimationMessage::SetScrubbing { scrubbing: false }.into());
 	}
 
 	draw_frame_ticks(ui, lane_rect, layout, COLOR_8_UPPERGRAY, COLOR_C_BRIGHTGRAY);
@@ -922,6 +928,41 @@ mod tests {
 		click_at(&mut h, first_child_toggle);
 		let second_child_toggle = pos2(30., TOOLBAR_HEIGHT + RULER_HEIGHT + ROW_HEIGHT * 3. + CHILD_RULER_HEIGHT + 12.);
 		click_at(&mut h, second_child_toggle);
+	}
+
+	#[test]
+	fn ruler_drag_emits_scrubbing_busy_boundaries() {
+		let mut h = harness();
+		h.step();
+
+		let content_rect = Rect::from_min_max(pos2(0., TOOLBAR_HEIGHT), PANEL.max);
+		let layout = TrackLayout::new(content_rect, 24_000, 1_000);
+		let ruler_y = TOOLBAR_HEIGHT + RULER_HEIGHT * 0.5;
+		let start_pos = pos2(layout.x_for_tick(11_000), ruler_y);
+		let end_pos = pos2(layout.x_for_tick(14_000), ruler_y);
+
+		h.state_mut().commands.clear();
+		h.hover_at(start_pos);
+		h.drag_at(start_pos);
+		h.step();
+		h.hover_at(end_pos);
+		h.step();
+		assert!(
+			h.state().commands.contains(&AnimationMessage::SetScrubbing { scrubbing: true }.into()),
+			"starting a timeline ruler drag must signal SetScrubbing(true)"
+		);
+		assert!(
+			h.state().commands.contains(&AnimationMessage::SetTick { tick: 14_000 }.into()),
+			"dragging the ruler must scrub to the target tick"
+		);
+
+		h.state_mut().commands.clear();
+		h.drop_at(end_pos);
+		h.step();
+		assert!(
+			h.state().commands.contains(&AnimationMessage::SetScrubbing { scrubbing: false }.into()),
+			"stopping a timeline ruler drag must signal SetScrubbing(false)"
+		);
 	}
 
 	#[test]

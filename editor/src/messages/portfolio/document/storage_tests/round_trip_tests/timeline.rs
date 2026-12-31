@@ -96,6 +96,11 @@ async fn animation_wire_edits_share_the_lock_replay_cache_and_one_undo_step() {
 	editor.dispatch(DocumentMessage::StartTransaction);
 	assert_eq!(editor.editor.edit_timeline(&request).unwrap_err().code(), "Busy");
 	editor.dispatch(DocumentMessage::AbortTransaction);
+	// Active timeline playhead scrubbing must also reject concurrent MCP writes with Busy without adding undo steps.
+	editor.dispatch(AnimationMessage::SetScrubbing { scrubbing: true });
+	editor.dispatch(AnimationMessage::SetTick { tick: 13_000 });
+	assert_eq!(editor.editor.edit_timeline(&request).unwrap_err().code(), "Busy");
+	editor.dispatch(AnimationMessage::SetScrubbing { scrubbing: false });
 	let (messages, first) = editor.editor.edit_timeline(&request).unwrap();
 	assert!(!first.replayed);
 	assert!(messages.iter().any(|message| matches!(message, FrontendMessage::UpdateAnimationView { .. })));

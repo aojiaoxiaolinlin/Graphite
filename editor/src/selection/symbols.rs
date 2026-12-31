@@ -151,6 +151,7 @@ impl Editor {
 		messages.push(DocumentMessage::EndTransaction.into());
 		messages.push(DocumentMessage::DocumentStructureChanged.into());
 		messages.push(AnimationMessage::RefreshView.into());
+		messages.push(OverlaysMessage::Draw.into());
 		messages.push(NodeGraphMessage::RunDocumentGraph.into());
 		messages.push(NodeGraphMessage::SendGraph.into());
 		frontend.extend(self.handle_message(Message::Batched {

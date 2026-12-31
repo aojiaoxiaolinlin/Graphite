@@ -27,6 +27,8 @@ pub enum AnimationMessage {
 	SetTimebase { ticks_per_second: u32, fps: FrameRate },
 	SetFrameRate { fps: FrameRate },
 	SetTick { tick: u64 },
+	/// Marks whether the user is actively dragging the timeline playhead on the active document (blocks concurrent MCP writes with `Busy`).
+	SetScrubbing { scrubbing: bool },
 	SetFrame { frame: u64 },
 	SetFrameIndex { frame: f64 },
 	SetTime { time: f64 },

@@ -8,10 +8,16 @@ use super::DesktopWrapperMessageDispatcher;
 use super::intercept_frontend_message::intercept_frontend_message;
 use super::messages::DesktopFrontendMessage;
 use glam::DVec2;
+use graphite_editor::messages::animation::panel::{ClipId, DefinitionId};
 use graphite_editor::messages::animation::request::AnimationRequest;
+use graphite_editor::messages::animation::view::OnionSkin;
 use graphite_editor::messages::input_mapper::utility_types::keyboard::ModifierKeys;
 use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPointerState, MouseKeys};
+use graphite_editor::messages::portfolio::document::overlays::animation_overlays::build_animation_overlays;
+use graphite_editor::messages::portfolio::document::overlays::utility_types::AnimationOverlayElement;
 use graphite_editor::messages::prelude::*;
+use graphite_editor::messages::tool::common_functionality::stroke_options::StrokeOptionsUpdate;
+use graphite_editor::messages::tool::tool_messages::freehand_tool::FreehandOptionsUpdate;
 use graphite_editor::selection::{
 	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DocumentSnapshot, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers,
 	MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, SelectionError, WriteOutcome,
@@ -69,6 +75,7 @@ pub enum DragTool {
 	Rectangle,
 	Ellipse,
 	Freehand,
+	Fill,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -424,6 +431,10 @@ impl DesktopWrapper {
 					position: DVec2,
 					#[serde(default)]
 					left_pressed: bool,
+					#[serde(default)]
+					pressure: Option<f64>,
+					#[serde(default)]
+					shift: bool,
 				}
 				let args: Args = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_pointer_step: {e}"))))?;
 				let (_, document) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;
@@ -432,9 +443,10 @@ impl DesktopWrapper {
 				let editor_mouse_state = EditorPointerState {
 					editor_position,
 					mouse_keys,
+					pressure: args.pressure,
 					..Default::default()
 				};
-				let modifier_keys = ModifierKeys::empty();
+				let modifier_keys = if args.shift { ModifierKeys::SHIFT } else { ModifierKeys::empty() };
 				let msg: Message = match args.action {
 					PointerActionKind::Move => InputPreprocessorMessage::PointerMove {
 						editor_mouse_state,
@@ -446,6 +458,7 @@ impl DesktopWrapper {
 						editor_mouse_state: EditorPointerState {
 							editor_position,
 							mouse_keys: MouseKeys::LEFT,
+							pressure: args.pressure,
 							..Default::default()
 						},
 						modifier_keys,
@@ -455,6 +468,7 @@ impl DesktopWrapper {
 						editor_mouse_state: EditorPointerState {
 							editor_position,
 							mouse_keys: MouseKeys::empty(),
+							pressure: args.pressure,
 							..Default::default()
 						},
 						modifier_keys,
@@ -471,6 +485,216 @@ impl DesktopWrapper {
 					})),
 					messages,
 				))
+			}
+			"desktop_set_working_color" => {
+				#[derive(Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct Args {
+					color: String,
+				}
+				let args: Args = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_set_working_color: {e}"))))?;
+				let messages = self.editor.select_working_color_hex(&args.color).map_err(|e| wrap_err(IpcError::from_selection(e)))?;
+				Ok((IpcDispatchOutcome::Immediate(serde_json::json!({ "ok": true })), messages))
+			}
+			"desktop_freehand_options" => {
+				#[derive(Default, Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct Args {
+					smooth: Option<bool>,
+					pressure_width: Option<bool>,
+					split_intersections: Option<bool>,
+					line_weight: Option<f64>,
+				}
+				let args: Args = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_freehand_options: {e}"))))?;
+				let mut messages = Vec::new();
+				if let Some(smooth) = args.smooth {
+					messages.extend(self.editor.handle_message(ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+						options: FreehandOptionsUpdate::Smooth(smooth),
+					})));
+				}
+				if let Some(pressure_width) = args.pressure_width {
+					messages.extend(self.editor.handle_message(ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+						options: FreehandOptionsUpdate::PressureWidth(pressure_width),
+					})));
+				}
+				if let Some(split_intersections) = args.split_intersections {
+					messages.extend(self.editor.handle_message(ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+						options: FreehandOptionsUpdate::SplitIntersections(split_intersections),
+					})));
+				}
+				if let Some(weight) = args.line_weight {
+					messages.extend(self.editor.handle_message(ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+						options: FreehandOptionsUpdate::StrokeOption(StrokeOptionsUpdate::LineWeight(weight)),
+					})));
+				}
+				Ok((IpcDispatchOutcome::Immediate(serde_json::json!({ "ok": true })), messages))
+			}
+			"desktop_set_timeline" => {
+				#[derive(Default, Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct Args {
+					tick: Option<u64>,
+					frame: Option<u64>,
+					scrubbing: Option<bool>,
+					onion_skin: Option<OnionSkin>,
+					clip_id: Option<u64>,
+				}
+				let args: Args = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_set_timeline: {e}"))))?;
+				let (doc_id, _) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;
+				let mut messages = Vec::new();
+				if let Some(scrubbing) = args.scrubbing {
+					messages.extend(self.editor.handle_message(AnimationMessage::SetScrubbing { scrubbing }));
+				}
+				if args.onion_skin.is_some() || args.clip_id.is_some() {
+					let mut options = self.editor.animation_handler().view_options(doc_id);
+					if let Some(onion_skin) = args.onion_skin {
+						options.onion_skin = onion_skin;
+					}
+					if let Some(clip_id) = args.clip_id {
+						options.clip_id = Some(ClipId(clip_id));
+					}
+					messages.extend(self.editor.handle_message(AnimationMessage::SetView { document_id: doc_id, options }));
+				}
+				if let Some(tick) = args.tick {
+					messages.extend(self.editor.handle_message(AnimationMessage::SetTick { tick }));
+				}
+				if let Some(frame) = args.frame {
+					messages.extend(self.editor.handle_message(AnimationMessage::SetFrame { frame }));
+				}
+				let (doc_id, doc) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;
+				let anim_handler = self.editor.animation_handler();
+				let pos = anim_handler.playback_position(Some(doc_id), doc.animation.timebase);
+				let options = anim_handler.view_options(doc_id);
+				let overlays = build_animation_overlays(doc, pos.tick, &options);
+				let mut onion_contours = Vec::new();
+				let mut sockets = Vec::new();
+				let mut joints = Vec::new();
+				let mut active_slots = Vec::new();
+				for overlay in &overlays {
+					let path_ids: Vec<u64> = overlay.instance_path.iter().map(|id| id.0).collect();
+					for elem in &overlay.elements {
+						match elem {
+							AnimationOverlayElement::OnionContour { frame_offset, opacity, path } => {
+								onion_contours.push(serde_json::json!({
+									"instancePath": path_ids,
+									"frameOffset": frame_offset,
+									"opacity": opacity,
+									"pathSvg": path.to_svg(),
+								}));
+							}
+							AnimationOverlayElement::Socket { id, position } => {
+								sockets.push(serde_json::json!({
+									"instancePath": path_ids,
+									"id": id,
+									"position": [position.x, position.y],
+								}));
+							}
+							AnimationOverlayElement::Joint { id, position } => {
+								joints.push(serde_json::json!({
+									"instancePath": path_ids,
+									"id": id,
+									"position": [position.x, position.y],
+								}));
+							}
+							AnimationOverlayElement::ActiveSlot { id, corners } => {
+								active_slots.push(serde_json::json!({
+									"instancePath": path_ids,
+									"id": id,
+									"corners": corners.map(|c| [c.x, c.y]),
+								}));
+							}
+						}
+					}
+				}
+				let summary = serde_json::json!({
+					"documentId": doc_id.0.to_string(),
+					"revision": doc.current_hash().to_string(),
+					"tick": pos.tick,
+					"frame": pos.frame(doc.animation.timebase),
+					"isScrubbing": anim_handler.is_scrubbing(Some(doc_id)),
+					"onionSkin": options.onion_skin,
+					"onionContours": onion_contours,
+					"sockets": sockets,
+					"joints": joints,
+					"activeSlots": active_slots,
+				});
+				Ok((IpcDispatchOutcome::Immediate(summary), messages))
+			}
+			"desktop_bind_definition_source" => {
+				#[derive(Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct Args {
+					definition_id: u64,
+					layer_id: u64,
+				}
+				let args: Args =
+					serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_bind_definition_source: {e}"))))?;
+				let (_, doc) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;
+				let mut next = doc.animation.clone();
+				let Some(def) = next.definitions.get_mut(&DefinitionId(args.definition_id)) else {
+					return Err(wrap_err(IpcError::invalid_params(format!("Unknown definitionId {}", args.definition_id))));
+				};
+				def.layer_id = Some(args.layer_id);
+				let delta = next.attribute_delta().map_err(|e| wrap_err(IpcError::new("AnimationError", e.to_string())))?;
+				let messages = self.editor.handle_message(DocumentMessage::CommitDocumentAttributes {
+					deltas: vec![delta],
+					action: "Bind Definition Source".into(),
+				});
+				let (doc_id, doc) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;
+				Ok((
+					IpcDispatchOutcome::Immediate(serde_json::json!({
+						"documentId": doc_id.0.to_string(),
+						"revision": doc.current_hash().to_string(),
+					})),
+					messages,
+				))
+			}
+			"desktop_inspect_topology" => {
+				#[derive(Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct Args {
+					layer_id: String,
+				}
+				let args: Args = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_inspect_topology: {e}"))))?;
+				let info = self.editor.inspect_layer_topology(&args.layer_id).map_err(|e| wrap_err(IpcError::from_selection(e)))?;
+				Ok((IpcDispatchOutcome::Immediate(info), Vec::new()))
+			}
+			"desktop_reopen_file" => {
+				#[derive(Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct Args {
+					path: PathBuf,
+				}
+				let args: Args = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_reopen_file: {e}"))))?;
+				let content = std::fs::read(&args.path).map_err(|e| wrap_err(IpcError::new("IoError", format!("Failed to read {}: {e}", args.path.display()))))?;
+				let document_name = args.path.file_stem().map(|n| n.to_string_lossy().into_owned());
+				let previous = self.editor.active_document().map(|(id, _)| id);
+				let mut messages = Vec::new();
+				if let Some(prev_id) = previous {
+					messages.extend(self.editor.handle_message(PortfolioMessage::CloseDocument { document_id: prev_id }));
+				}
+				let open_msg = if content.trim_ascii_start().starts_with(b"{") {
+					let document_serialized_content = String::from_utf8(content).map_err(|e| wrap_err(IpcError::new("InvalidDocument", e.to_string())))?;
+					PortfolioMessage::OpenLegacyDocumentFile {
+						document_name,
+						document_path: None,
+						document_serialized_content,
+					}
+				} else {
+					PortfolioMessage::OpenDocumentFile {
+						document_name,
+						document_path: None,
+						content,
+						fresh_identity: false,
+					}
+				};
+				messages.extend(self.editor.handle_message(open_msg));
+				for message in &messages {
+					if let FrontendMessage::DisplayDialog { title, .. } = message {
+						return Err((IpcError::new("InvalidDocument", title.to_string()), messages));
+					}
+				}
+				Ok((IpcDispatchOutcome::WaitOpen { previous }, messages))
 			}
 			"desktop_zoom_to_fit" => {
 				self.ensure_active_document().map_err(wrap_err)?;
@@ -509,6 +733,7 @@ fn activate_tool_message(tool: DragTool) -> ToolMessage {
 		DragTool::Rectangle => ToolMessage::ActivateToolShapeRectangle,
 		DragTool::Ellipse => ToolMessage::ActivateToolShapeEllipse,
 		DragTool::Freehand => ToolMessage::ActivateToolFreehand,
+		DragTool::Fill => ToolMessage::ActivateToolFill,
 	}
 }
 
