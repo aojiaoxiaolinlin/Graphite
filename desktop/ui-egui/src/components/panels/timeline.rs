@@ -1,7 +1,7 @@
 mod curve_editor;
 
 use self::curve_editor::{CurveDragSession, draw_curve_channel};
-use crate::components::editor::{Cx, keep_state, take_state};
+use crate::components::editor::Cx;
 use crate::components::layout::scrollbar::{self, Look};
 use crate::i18n;
 use crate::icons::WorkbenchIcon as Icon;
@@ -184,7 +184,14 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	};
 
 	let id = id.with((document_id, panel.active_clip.as_ref().map(|clip| clip.clip_id), panel.editing.as_ref().map(|edit| &edit.instance_path)));
-	let mut state: TimelineUiState = take_state(ui, id).unwrap_or_default();
+	// Keep track selection and expansion with the clip when the timeline is re-docked
+	// or temporarily absent. A drag or modal must never resume after unmounting.
+	let pass = ui.ctx().cumulative_pass_nr();
+	let (last, mut state) = ui.data_mut(|data| data.remove_temp::<(u64, TimelineUiState)>(id)).unwrap_or_default();
+	if last + 1 < pass {
+		state.active_curve_drag = None;
+		state.sequence_dialog.open = false;
+	}
 	let ticks_per_frame = view.timebase.ticks_per_frame().max(1);
 	let current_tick = view.tick;
 	let current_frame = current_tick / u64::from(ticks_per_frame);
@@ -197,7 +204,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	let Some(clip) = panel.active_clip.as_ref() else {
 		state.sequence_dialog.open = false;
 		controls::empty_state(ui, content_rect, i18n::tr_key(ui.ctx(), "timeline.empty_no_clip"));
-		keep_state(ui, id, state);
+		ui.data_mut(|data| data.insert_temp(id, (pass, state)));
 		return;
 	};
 
@@ -314,7 +321,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	let bar_rect = Rect::from_min_max(pos2(content_rect.min.x, tracks_rect.max.y), content_rect.max);
 	show_exposure_editor_bar(ui, cx, id.with("exposure_bar"), bar_rect, clip, current_tick, view.timebase, ticks_per_frame, &mut state);
 
-	keep_state(ui, id, state);
+	ui.data_mut(|data| data.insert_temp(id, (pass, state)));
 	#[cfg(feature = "interaction-bench")]
 	crate::benchmark::elapsed("timeline", start);
 }
@@ -1054,7 +1061,7 @@ fn show_history(ui: &mut Ui, cx: &mut Cx) {
 }
 
 #[cfg(test)]
-pub(super) fn swing_panel() -> AnimationPanelState {
+pub(crate) fn swing_panel() -> AnimationPanelState {
 	let project: serde_json::Value = serde_json::from_str(include_str!("../../../../../editor/src/messages/portfolio/document/storage_tests/fixtures/swing.graphite")).unwrap();
 	let animation = serde_json::from_value(project["animation"].clone()).unwrap();
 	AnimationPanelState::new(DocumentId(1), "rev-1".into(), &animation, false, Some(ClipId(101)), None)

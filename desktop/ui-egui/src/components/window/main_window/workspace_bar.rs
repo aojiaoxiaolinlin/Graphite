@@ -6,7 +6,7 @@ use egui::{Color32, FontId, Frame, Margin, Rect, Response, RichText, Role, Scrol
 use graphite_editor::messages::animation::AnimationMessage;
 use graphite_editor::messages::animation::panel::{AnimationPanelState, DefinitionId, InstanceId, SymbolInstanceEntry};
 use graphite_editor::messages::animation::view::SymbolEditPath;
-use graphite_editor::messages::portfolio::utility_types::WorkspacePreset;
+use graphite_editor::messages::portfolio::workspace::DesktopWorkspace;
 use graphite_editor::messages::prelude::{Message, WorkspaceMessage};
 use std::collections::BTreeMap;
 
@@ -72,14 +72,27 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx) -> Rect {
 		.show(ui, |ui| {
 			ui.set_min_width(ui.available_width());
 			// Keep the canvas reachable even with very deep paths or multi-line names.
-			ScrollArea::vertical().max_height(3. * tokens::TOOLBAR_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+			ScrollArea::vertical().max_height(4. * tokens::TOOLBAR_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
 				ui.horizontal_wrapped(|ui| {
-					for (preset, key) in [(WorkspacePreset::Drawing, "workspace.drawing"), (WorkspacePreset::Animation, "workspace.animation")] {
-						let active = portfolio.panel_layout.preset == preset;
+					let current = portfolio.panel_layout.desktop_workspace();
+					for (preset, key) in [
+						(DesktopWorkspace::Drawing, "workspace.drawing"),
+						(DesktopWorkspace::Animation, "workspace.animation"),
+						(DesktopWorkspace::Rigging, "workspace.rigging"),
+						(DesktopWorkspace::Export, "workspace.export"),
+					] {
+						let active = current == preset;
 						if controls::compact_button(ui, translate(locale, key), active).clicked() && !active {
-							cx.commands.push(WorkspaceMessage::SwitchWorkspace { preset }.into());
+							cx.commands.push(WorkspaceMessage::SwitchDesktopWorkspace { preset }.into());
 						}
 					}
+					let width = ui.max_rect().width() + 16.;
+					let available = if cx.stores.ai_workbench.open {
+						width - crate::components::panels::ai_workbench::drawer_width(width)
+					} else {
+						width
+					};
+					super::panel_subdivision::narrow_toggle(ui, &portfolio.panel_layout, available);
 					let Some(panel) = panel else { return };
 					ui.separator();
 					if let Some(view) = portfolio.animation_views.get(&panel.document_id)

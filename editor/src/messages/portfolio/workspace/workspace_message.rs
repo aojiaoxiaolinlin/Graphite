@@ -44,6 +44,9 @@ pub enum WorkspaceMessage {
 	SwitchWorkspace {
 		preset: WorkspacePreset,
 	},
+	SwitchDesktopWorkspace {
+		preset: super::DesktopWorkspace,
+	},
 	ResetWorkspaceLayout,
 	SetPanelGroupSizes {
 		/// Path of child indices from the root to the split node whose children's sizes are being set.

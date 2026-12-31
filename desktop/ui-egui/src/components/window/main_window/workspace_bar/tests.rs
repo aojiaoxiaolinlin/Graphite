@@ -112,18 +112,18 @@ fn top_bar_navigates_the_active_path_and_switches_only_the_dock_tree() {
 		h.run();
 		assert_eq!(h.state().commands, [command]);
 	}
-	for (label, preset) in [("Animation", WorkspacePreset::Animation), ("Drawing", WorkspacePreset::Drawing)] {
+	for (label, preset) in [("Animation", DesktopWorkspace::Animation), ("Drawing", DesktopWorkspace::Drawing)] {
 		h.state_mut().commands.clear();
 		h.get_by_label(label).click();
 		h.run();
-		assert_eq!(h.state().commands, [Message::from(WorkspaceMessage::SwitchWorkspace { preset })]);
-		h.state_mut().stores.portfolio.panel_layout.switch_preset(preset);
+		assert_eq!(h.state().commands, [Message::from(WorkspaceMessage::SwitchDesktopWorkspace { preset })]);
+		h.state_mut().stores.portfolio.panel_layout.switch_desktop_workspace(preset).unwrap();
 		h.step();
 		h.run();
 		editor::frame(&h.ctx, |frame| {
 			let panel = |kind| frame.panels.iter().find(|p| p.active == Some(kind)).map(|p| p.body);
 			let canvas = panel(PanelType::Document).unwrap();
-			if preset == WorkspacePreset::Animation {
+			if preset == DesktopWorkspace::Animation {
 				let library = panel(PanelType::Symbols).unwrap();
 				let timeline = panel(PanelType::Timeline).unwrap();
 				assert!(timeline.top() > canvas.bottom() && library.left() > canvas.right());
@@ -196,6 +196,115 @@ fn mixed_names_and_window_drag_survive_locale_size_and_scale_changes() {
 				}
 				assert!(h.state().commands.contains(&Message::from(EditorCommand::AppWindowDrag {})));
 			}
+		}
+	}
+}
+
+#[test]
+fn four_workspaces_keep_the_path_and_fold_the_inspector_without_changing_docks() {
+	let mut h = window(true);
+	for &locale in Locale::ALL {
+		i18n::set_context_locale(&h.ctx, locale);
+		for scale in [1., 1.25, 1.5, 2.] {
+			h.set_pixels_per_point(scale);
+			h.step();
+			for width in [320., 480., 800., 1280.] {
+				h.set_size(vec2(width, 850.));
+				h.step();
+				h.run();
+				for (preset, key) in [
+					(DesktopWorkspace::Animation, "workspace.animation"),
+					(DesktopWorkspace::Rigging, "workspace.rigging"),
+					(DesktopWorkspace::Export, "workspace.export"),
+					(DesktopWorkspace::Drawing, "workspace.drawing"),
+				] {
+					h.state_mut().commands.clear();
+					let button = h.get_by_role_and_label(egui::Role::Button, translate(locale, key));
+					assert!(button.rect().right() <= width);
+					button.click();
+					h.run();
+					assert_eq!(h.state().commands, [Message::from(WorkspaceMessage::SwitchDesktopWorkspace { preset })]);
+					h.state_mut().stores.portfolio.panel_layout.switch_desktop_workspace(preset).unwrap();
+					h.step();
+					h.run();
+					assert!((h.output().pixels_per_point - scale).abs() < 0.001);
+					let store = &h.state().stores.portfolio;
+					assert_eq!(store.animation_views[&DOC].tick, 12000);
+					assert_eq!(store.animation_panels[&DOC].editing, Some(path(4, &[10, 20, 30, 40])));
+					h.get_by_label("glow");
+					let narrow = width < 720.;
+					let docks = store.panel_layout.clone();
+					let inspector = || {
+						editor::frame(&h.ctx, |frame| {
+							let panel = |kind| frame.panels.iter().find(|p| p.active == Some(kind)).map(|p| p.body);
+							let canvas = panel(PanelType::Document).unwrap();
+							assert!(canvas.width() >= width * 0.5 && canvas.is_positive());
+							if preset != DesktopWorkspace::Drawing {
+								assert!(panel(PanelType::Timeline).unwrap().top() > canvas.bottom());
+							}
+							panel(PanelType::Inspector)
+						})
+					};
+					let area = inspector();
+					if narrow {
+						assert!(area.is_none());
+						for open in [true, false] {
+							h.get_by_role_and_label(egui::Role::Button, translate(locale, "workspace.panels")).click();
+							h.run();
+							assert_eq!(h.state().stores.portfolio.panel_layout, docks);
+							let visible = editor::frame(&h.ctx, |frame| frame.panels.iter().any(|p| matches!(p.active, Some(PanelType::Inspector | PanelType::Symbols))));
+							assert_eq!(visible, open);
+						}
+					} else if matches!(preset, DesktopWorkspace::Rigging | DesktopWorkspace::Export) {
+						let label = if preset == DesktopWorkspace::Rigging { "rig.hierarchy" } else { "export.diagnostics" };
+						let rect = h.get_by_label(translate(locale, label)).rect();
+						assert!(area.unwrap().expand(1.).contains_rect(rect), "{preset:?} {width} {scale} {locale:?} {rect:?} {area:?}");
+					}
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn folded_docks_still_allow_access_to_the_layers_group() {
+	let mut h = window(true);
+	h.set_size(vec2(480., 800.));
+	h.step();
+	h.run();
+	let original = h.state().stores.portfolio.panel_layout.clone();
+	h.get_by_role_and_label(egui::Role::Button, "Panels").click();
+	h.run();
+	h.get_by_role_and_label(egui::Role::ComboBox, "Panels").click();
+	h.run();
+	h.get_by_label("Layers").click();
+	h.run();
+	editor::frame(&h.ctx, |frame| assert!(frame.panels.iter().any(|p| p.active == Some(PanelType::Layers))));
+	assert_eq!(h.state().stores.portfolio.panel_layout, original);
+}
+
+#[test]
+fn timeline_curve_selection_survives_unmount_and_redocking() {
+	let mut h = window(true);
+	h.set_size(vec2(1280., 1240.));
+	let store = &mut h.state_mut().stores.portfolio;
+	store.animation_panels.insert(DOC, Box::new(crate::components::panels::timeline::swing_panel()));
+	store.animation_views.get_mut(&DOC).unwrap().options = AnimationViewOptions {
+		clip_id: Some(ClipId(101)),
+		..Default::default()
+	};
+	store.panel_layout.switch_desktop_workspace(DesktopWorkspace::Animation).unwrap();
+	h.step();
+	h.run();
+	h.get_by_role_and_label(egui::Role::Button, "arm.rotation").click();
+	h.run();
+	for preset in [DesktopWorkspace::Drawing, DesktopWorkspace::Rigging, DesktopWorkspace::Export, DesktopWorkspace::Animation] {
+		h.state_mut().stores.portfolio.panel_layout.switch_desktop_workspace(preset).unwrap();
+		h.step();
+		h.run();
+		if preset != DesktopWorkspace::Drawing {
+			// The footer echoes the selected curve even if the tracks are scrolled.
+			h.get_by_role_and_label(egui::Role::Label, "arm.rotation");
 		}
 	}
 }

@@ -1,0 +1,288 @@
+use super::*;
+use crate::components::editor::Editor;
+use crate::{SequenceExportFormat, i18n, theme};
+use egui::Role;
+use egui_kittest::{Harness, kittest::Queryable};
+use graphite_editor::messages::animation::AnimationMessage;
+use graphite_editor::messages::animation::contract::{RigGizmoDelta, RigGizmoMessage};
+use graphite_editor::messages::animation::panel::ClipId;
+use graphite_editor::messages::frontend::utility_types::DocumentInfo;
+use graphite_editor::messages::portfolio::document::overlays::utility_types::OverlaysType;
+use graphite_editor::messages::prelude::{DocumentId, DocumentMessage};
+
+const DOC: DocumentId = DocumentId(52);
+
+fn harness(workspace: DesktopWorkspace, locale: Locale) -> Harness<'static, Editor> {
+	let mut project: serde_json::Value = serde_json::from_str(include_str!("../../../../../../editor/src/messages/portfolio/document/storage_tests/fixtures/swing.graphite")).unwrap();
+	let rig = &mut project["animation"]["definitions"]["1"]["rig"];
+	rig["parameters"]["x"] = serde_json::json!({"type":"scalar","default":11,"range":[-20,20]});
+	rig["parameters"]["y"] = serde_json::json!({"type":"scalar","default":7,"range":[-20,20]});
+	rig["skins"] = serde_json::json!({"winter":{"armArt":"redrawn"}});
+	rig["joints"] = serde_json::json!([
+		{"id":"wrist","parent":"elbow","rest":{"translation":[8,0]}},
+		{"id":"arm"},
+		{"id":"elbow","parent":"arm","rest":{"translation":[8,0]}},
+		{"id":"tip","parent":"wrist","rest":{"translation":[5,0]}}
+	]);
+	rig["twoBoneIk"] = serde_json::json!([{"root":"arm","mid":"elbow","tip":"wrist","clockwise":true,"target":{"x":"x","y":"y"}}]);
+	rig["slots"][0]["deformations"] = serde_json::json!({"sleeve":{
+		"pointCount":3,"skin":{
+			"inverseBind":[[1,0,0,1,-16,0],[1,0,0,1,0,0],[1,0,0,1,-8,0],[1,0,0,1,-21,0]],
+			"bend":{"joints":[1,2],"from":[0,0],"to":[8,0]},
+			"mesh":{"vertices":[[0,0],[8,1],[4,3]],"triangles":[[[0,1,2]]],"scaleRange":[0.5,2]}
+		}
+	}});
+	let animation = serde_json::from_value(project["animation"].take()).unwrap();
+	let panel = AnimationPanelState::new(DOC, "rev-1".into(), &animation, false, Some(ClipId(101)), None);
+	let mut editor = Editor::default();
+	let store = &mut editor.stores.portfolio;
+	store.documents.push(DocumentInfo {
+		id: DOC,
+		name: "swing".into(),
+		path: None,
+		is_saved: true,
+		session: None,
+		session_token: None,
+	});
+	store.animation_views.insert(
+		DOC,
+		Box::new(AnimationView {
+			document_id: DOC,
+			timebase: panel.timebase,
+			tick: 12_000,
+			options: graphite_editor::messages::animation::view::AnimationViewOptions {
+				clip_id: Some(ClipId(101)),
+				..Default::default()
+			},
+			total_tracks: 0,
+			tracks: vec![],
+		}),
+	);
+	store.animation_panels.insert(DOC, Box::new(panel));
+	store.panel_layout.switch_desktop_workspace(workspace).unwrap();
+	Harness::builder()
+		.with_size(vec2(360., 1270.))
+		.with_context_setup(move |ctx| {
+			ctx.set_fonts(theme::font_definitions());
+			theme::register(ctx);
+			i18n::set_context_locale(ctx, locale);
+		})
+		.build_ui_state(
+			|ui, editor: &mut Editor| {
+				show(
+					ui,
+					&mut Cx {
+						stores: &mut editor.stores,
+						commands: &mut editor.commands,
+					},
+				);
+			},
+			editor,
+		)
+}
+
+#[test]
+fn rig_uses_selected_placement_and_revision_for_pose_commits() {
+	for &locale in Locale::ALL {
+		let mut h = harness(DesktopWorkspace::Rigging, locale);
+		let tr = |key| translate(locale, key);
+		h.run();
+		h.check_accessibility();
+		h.get_by_label("#11").click();
+		h.run();
+		h.get_by_label(tr("rig.hide")).click();
+		h.run();
+		assert!(
+			h.state().commands.contains(
+				&DocumentMessage::SetOverlaysVisibility {
+					visible: false,
+					overlays_type: Some(OverlaysType::AnimationRig)
+				}
+				.into()
+			)
+		);
+		h.get_by_role_and_label(Role::Button, "elbow").click();
+		h.run();
+		h.get_by_role_and_label(Role::SpinButton, tr("rig.rotation")).set_value_accesskit(30.);
+		h.run();
+		h.get_by_label(tr("rig.key")).click();
+		h.run();
+		let commit = h
+			.state()
+			.commands
+			.iter()
+			.find_map(|m| match m {
+				Message::Animation(AnimationMessage::RigGizmo {
+					message: RigGizmoMessage::Commit(commit),
+				}) => Some(commit),
+				_ => None,
+			})
+			.unwrap();
+		assert_eq!(commit.instance_path, [InstanceId(11)]);
+		assert_eq!(commit.transaction.revision, "rev-1");
+		assert_eq!((commit.clip_id, commit.tick, commit.record_keyframe), (ClipId(101), 12000, true));
+		assert!(matches!(&commit.delta,RigGizmoDelta::JointRotation {joint_id,rotation_radians} if joint_id=="elbow" && (*rotation_radians-30_f64.to_radians()).abs()<1e-8));
+		h.get_by_label(tr("rig.ccw")).click();
+		h.run();
+		h.get_by_label(tr("rig.pole_preview"));
+		h.get_by_label(tr("rig.cw")).click();
+		h.run();
+		h.get_by_role_and_label(Role::SpinButton, "x").set_value_accesskit(14.);
+		h.run();
+		h.get_by_role_and_label(Role::SpinButton, tr("rig.weight")).set_value_accesskit(0.5);
+		h.run();
+		h.get_by_label(tr("rig.apply")).click();
+		h.run();
+		assert!(h.state().commands.iter().any(|message| {
+			let Message::Animation(AnimationMessage::RigGizmo {
+				message: RigGizmoMessage::Commit(commit),
+			}) = message
+			else {
+				return false;
+			};
+			matches!(&commit.delta, RigGizmoDelta::TwoBoneIkTarget {tip_joint_id, target_local:[14., 7.], weight:Some(0.5)} if tip_joint_id == "wrist")
+		}));
+		for key in ["rig.mesh", "rig.weights"] {
+			h.get_by_label(tr(key)).click();
+			h.run();
+		}
+		h.get_by_label(&format!("3 {} · 1 {}", tr("rig.vertices"), tr("rig.triangles")));
+		h.get_by_label(&format!("elbow · {} 100.0%", tr("rig.peak")));
+	}
+}
+
+#[test]
+fn export_preview_and_exact_step_use_the_desktop_requests() {
+	for &locale in Locale::ALL {
+		let mut h = harness(DesktopWorkspace::Export, locale);
+		let tr = |key| translate(locale, key);
+		h.run();
+		h.check_accessibility();
+		h.get_by_label(tr("action.export_g2da")).click();
+		h.run();
+		assert_eq!(h.state_mut().stores.portfolio.export_g2da.take(), Some(DOC));
+		h.get_by_role_and_label(Role::Slider, "wind").set_value_accesskit(2.);
+		h.run();
+		h.get_by_label("0.500");
+		h.get_by_label("winter").click();
+		h.run();
+		h.get_by_label("armArt → redrawn");
+		h.get_by_label(tr("export.reset")).click();
+		h.run();
+		h.get_by_label("armArt → smear");
+		h.get_by_label("0.250");
+		assert!(h.state().commands.is_empty());
+
+		h.get_by_label(tr("timeline.seq_format_png")).click();
+		h.run();
+		h.get_by_role_and_label(Role::SpinButton, tr("export.step")).set_value_accesskit(2.);
+		h.run();
+		h.get_by_role_and_label(Role::SpinButton, tr("export.start")).set_value_accesskit(3.);
+		h.run();
+		h.get_by_label(tr("export.bad_start"));
+		h.get_by_label(tr("timeline.seq_choose_folder")).click();
+		h.run();
+		assert!(h.state().stores.portfolio.export_sequence.is_none());
+		h.get_by_role_and_label(Role::SpinButton, tr("export.start")).set_value_accesskit(4.);
+		h.run();
+		h.get_by_label(tr("timeline.seq_choose_folder")).click();
+		h.run();
+		let png = h.state_mut().stores.portfolio.export_sequence.take().unwrap();
+		assert!(png.transparent_background);
+		assert_eq!(png.format, SequenceExportFormat::Png);
+		assert_eq!((png.start_frame, png.end_frame, png.fps), (2, 11, 12));
+		assert_eq!(png.clip_name, "10/101");
+		for key in ["timeline.seq_format_svg", "export.scene", "timeline.seq_choose_folder"] {
+			h.get_by_label(tr(key)).click();
+			h.run();
+		}
+		let svg = h.state_mut().stores.portfolio.export_sequence.take().unwrap();
+		assert_eq!(svg.format, SequenceExportFormat::Svg);
+		assert_eq!(svg.clip_name, "scene");
+		h.get_by_role_and_label(Role::ComboBox, tr("export.clip")).click();
+		h.run();
+		h.get_by_label("sword · sword #103").click();
+		h.run();
+		assert!(matches!(h.state().commands.as_slice(),[Message::Animation(AnimationMessage::SetView {document_id:DOC,options})] if options.clip_id==Some(ClipId(103))));
+	}
+}
+
+#[test]
+fn hidden_exposures_override_skins_and_only_active_meshes_are_drawn() {
+	let h = harness(DesktopWorkspace::Export, Locale::EnUs);
+	let mut clip = h.state().stores.portfolio.animation_panels[&DOC].active_clip.clone().unwrap();
+	let params = Parameters::new();
+	let mesh = &clip.rig.meshes[0];
+	assert!(preview::Pose::sample(&clip, &params, 11_999, None).visible(mesh));
+	assert!(!preview::Pose::sample(&clip, &params, 12_000, None).visible(mesh));
+	assert!(!preview::Pose::sample(&clip, &params, 11_999, Some("winter")).visible(mesh));
+	clip.slots[0].exposures[0].attachment = None;
+	assert_eq!(preview::Pose::sample(&clip, &params, 12_000, Some("winter")).slots[0].1, None);
+}
+
+#[test]
+fn changing_tick_discards_uncommitted_ik_and_playback_disables_keys() {
+	let mut h = harness(DesktopWorkspace::Rigging, Locale::EnUs);
+	h.run();
+	h.get_by_role_and_label(Role::SpinButton, "x").set_value_accesskit(14.);
+	h.run();
+	h.state_mut().stores.portfolio.animation_views.get_mut(&DOC).unwrap().tick = 11_000;
+	h.step();
+	h.run();
+	h.get_by_label("Apply IK target and blend").click();
+	h.run();
+	assert!(h.state().commands.iter().any(|message| {
+		let Message::Animation(AnimationMessage::RigGizmo {
+			message: RigGizmoMessage::Commit(commit),
+		}) = message
+		else {
+			return false;
+		};
+		commit.tick == 11_000 && matches!(commit.delta, RigGizmoDelta::TwoBoneIkTarget { target_local: [11., 7.], .. })
+	}));
+	h.state_mut().stores.portfolio.animation_panels.get_mut(&DOC).unwrap().playing = true;
+	h.state_mut().commands.clear();
+	h.step();
+	h.run();
+	h.get_by_label("Key rotation").click();
+	h.run();
+	assert!(!h.state().commands.iter().any(|m| matches!(m, Message::Animation(AnimationMessage::RigGizmo { .. }))));
+}
+
+#[test]
+fn a_single_unplaced_definition_exports_by_clip_id_and_multiple_require_a_scene() {
+	let mut h = harness(DesktopWorkspace::Export, Locale::EnUs);
+	h.state_mut().stores.portfolio.animation_panels.get_mut(&DOC).unwrap().instances.clear();
+	h.step();
+	h.run();
+	h.get_by_label(translate(Locale::EnUs, "export.no_placement"));
+	h.get_by_label(translate(Locale::EnUs, "action.export_g2da")).click();
+	h.run();
+	assert_eq!(h.state().stores.portfolio.export_g2da, None);
+	let panel = h.state_mut().stores.portfolio.animation_panels.get_mut(&DOC).unwrap();
+	panel.definitions.truncate(1);
+	panel.clips.truncate(1);
+	h.step();
+	h.run();
+	h.get_by_label("PNG Sequence").click();
+	h.run();
+	h.get_by_label("Choose Folder & Export…").click();
+	h.run();
+	assert_eq!(h.state().stores.portfolio.export_sequence.as_ref().unwrap().clip_name, "101");
+}
+
+#[test]
+fn export_follows_the_placement_selected_for_rigging() {
+	let mut h = harness(DesktopWorkspace::Rigging, Locale::EnUs);
+	h.run();
+	h.get_by_label("#11").click();
+	h.run();
+	h.state_mut().stores.portfolio.panel_layout.switch_desktop_workspace(DesktopWorkspace::Export).unwrap();
+	h.step();
+	h.run();
+	h.get_by_label("PNG Sequence").click();
+	h.run();
+	h.get_by_label("Choose Folder & Export…").click();
+	h.run();
+	assert_eq!(h.state().stores.portfolio.export_sequence.as_ref().unwrap().clip_name, "11/101");
+}

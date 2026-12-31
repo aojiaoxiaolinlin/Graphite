@@ -9,7 +9,8 @@ use egui::{Align2, Atom, AtomExt, Color32, ContainerAtom, CursorIcon, Direction,
 use graphite_desktop_ui_types::MULTICLICK_TIMEOUT;
 use graphite_editor::messages::context_menu::ContextMenuArea;
 use graphite_editor::messages::layout::utility_types::tooltip_markdown::escape_markdown;
-use graphite_editor::messages::portfolio::utility_types::{PanelGroupState, PanelLayoutSubdivision, PanelType, SplitChild};
+use graphite_editor::messages::portfolio::utility_types::{PanelGroupId, PanelGroupState, PanelLayoutSubdivision, PanelType, SplitChild, WorkspacePanelLayout};
+use graphite_editor::messages::portfolio::workspace::DesktopWorkspace;
 use graphite_wasm_wrapper::EditorCommand;
 
 const GUTTER: f32 = 4.;
@@ -64,9 +65,77 @@ struct GutterDrag {
 	moved: bool,
 }
 
+// Collapse side groups into a single selectable drawer. The document and visible
+// timeline stay mounted and the underlying dock order and sizes stay untouched.
+fn compact_groups(layout: &WorkspacePanelLayout, width: f32) -> Option<(Id, Vec<PanelGroupId>)> {
+	if width >= 720. || layout.focus_document {
+		return None;
+	}
+	let mut groups = layout.root.all_group_ids();
+	groups.retain(|id| layout.panel_group(*id).is_some_and(|state| !is_document_group(state) && !state.is_visible(PanelType::Timeline)));
+	(!groups.is_empty()).then(|| (Id::unique(("compact-panels", layout.desktop_workspace())), groups))
+}
+
+fn selected_group(ui: &Ui, key: Id, groups: &[PanelGroupId]) -> PanelGroupId {
+	ui.data(|data| data.get_temp(key.with("group"))).filter(|id| groups.contains(id)).unwrap_or(groups[0])
+}
+
+pub(super) fn narrow_toggle(ui: &mut Ui, layout: &WorkspacePanelLayout, width: f32) {
+	let Some((id, groups)) = compact_groups(layout, width) else { return };
+	let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
+	if controls::compact_button(ui, crate::i18n::tr_key(ui.ctx(), "workspace.panels"), open).clicked() {
+		open = !open;
+		ui.data_mut(|data| data.insert_temp(id, open));
+	}
+	if open && groups.len() > 1 {
+		let mut selected = selected_group(ui, id, &groups);
+		let ctx = ui.ctx().clone();
+		let label = |group| {
+			layout
+				.panel_group(group)
+				.and_then(PanelGroupState::active_panel_type)
+				.map_or("", |panel| panel_name(&ctx, panel, layout.desktop_workspace()))
+		};
+		egui::ComboBox::from_id_salt(id.with("picker"))
+			.selected_text(label(selected))
+			.show_ui(ui, |ui| {
+				for group in groups {
+					ui.selectable_value(&mut selected, group, label(group));
+				}
+			})
+			.response
+			.accessible_name(crate::i18n::tr_key(ui.ctx(), "workspace.panels"));
+		ui.data_mut(|data| data.insert_temp(id.with("group"), selected));
+	}
+}
+
 pub(crate) fn show_root(ui: &mut Ui, cx: &mut Cx) {
 	let rect = ui.max_rect();
-	let root = cx.stores.portfolio.panel_layout.root.clone();
+	let layout = &cx.stores.portfolio.panel_layout;
+	// Project narrow windows onto a single column without rewriting the saved dock tree.
+	if let Some((id, groups)) = compact_groups(layout, rect.width()) {
+		let open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
+		let group = |panel| {
+			let id = layout.find_panel(panel)?;
+			Some((id, layout.panel_group(id)?.clone()))
+		};
+		if let Some((doc, state)) = group(PanelType::Document) {
+			let selected = selected_group(ui, id, &groups);
+			let inspector = layout.panel_group(selected).filter(|_| open).cloned();
+			let timeline = group(PanelType::Timeline).filter(|(_, state)| state.is_visible(PanelType::Timeline));
+			let end = if timeline.is_some() { rect.bottom() - rect.height() * 0.28 } else { rect.bottom() };
+			let top = if inspector.is_some() { rect.top() + (end - rect.top()) * 0.48 } else { end };
+			show_group(ui, cx, doc.0, &state, rect.with_max_y(top));
+			if let Some(state) = inspector {
+				show_group(ui, cx, selected.0, &state, rect.with_min_y((top + GUTTER).min(end)).with_max_y(end));
+			}
+			if let Some((id, state)) = timeline {
+				show_group(ui, cx, id.0, &state, rect.with_min_y((end + GUTTER).min(rect.bottom())));
+			}
+			return;
+		}
+	}
+	let root = layout.root.clone();
 	show(ui, cx, &root, rect, &mut Vec::new());
 }
 
@@ -79,7 +148,7 @@ fn show(ui: &mut Ui, cx: &mut Cx, subdivision: &PanelLayoutSubdivision, rect: Re
 		PanelLayoutSubdivision::PanelGroup { id, state } => show_group(ui, cx, id.0, state, rect),
 		PanelLayoutSubdivision::Split { children } => {
 			let horizontal = split_path.len().is_multiple_of(2);
-			let split_id = Id::unique(("panel-split", cx.stores.portfolio.panel_layout.preset, split_path.as_slice()));
+			let split_id = Id::unique(("panel-split", cx.stores.portfolio.panel_layout.desktop_workspace(), split_path.as_slice()));
 			let overrides_id = split_id.with("overrides");
 			let mut overrides = take_state::<SizeOverrides>(ui, overrides_id).filter(|overrides| overrides.base.iter().eq(children.iter().map(|child| &child.size)));
 
@@ -393,7 +462,7 @@ fn show_group(ui: &mut Ui, cx: &mut Cx, group: u64, state: &PanelGroupState, rec
 			.tabs
 			.iter()
 			.map(|tab| TabLabel {
-				name: panel_name(ui.ctx(), *tab).to_string(),
+				name: panel_name(ui.ctx(), *tab, cx.stores.portfolio.panel_layout.desktop_workspace()).to_string(),
 				..Default::default()
 			})
 			.collect();
@@ -452,12 +521,16 @@ fn show_group(ui: &mut Ui, cx: &mut Cx, group: u64, state: &PanelGroupState, rec
 	}
 }
 
-fn panel_name(ctx: &egui::Context, panel: PanelType) -> &'static str {
+fn panel_name(ctx: &egui::Context, panel: PanelType, workspace: DesktopWorkspace) -> &'static str {
 	let key = match panel {
 		PanelType::Welcome => "panel.welcome",
 		PanelType::Document => "panel.document",
 		PanelType::Layers => "panel.layers",
-		PanelType::Inspector => "panel.inspector",
+		PanelType::Inspector => match workspace {
+			DesktopWorkspace::Rigging => "rig.title",
+			DesktopWorkspace::Export => "export.title",
+			_ => "panel.inspector",
+		},
 		PanelType::Data => "panel.data",
 		PanelType::Collaboration => "panel.collaboration",
 		PanelType::History => "panel.history",
