@@ -169,6 +169,7 @@ impl AnimationMessageHandler {
 		if self.last_view.as_ref() != Some(&view) {
 			self.last_view = Some(view.clone());
 			responses.add(FrontendMessage::UpdateAnimationView { view: Box::new(view) });
+			responses.add(OverlaysMessage::Draw);
 		}
 	}
 
@@ -204,6 +205,10 @@ impl AnimationMessageHandler {
 
 	pub fn animation_time_mode(&self) -> AnimationTimeMode {
 		self.animation_time_mode
+	}
+
+	pub(crate) fn view_options(&self, document_id: DocumentId) -> AnimationViewOptions {
+		self.view_options.get(&document_id).cloned().unwrap_or_default()
 	}
 
 	fn playback(&self, document_id: Option<DocumentId>) -> Playback {
@@ -274,6 +279,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 					self.view_subscribed = true;
 					self.view_options.insert(document_id, options);
 					self.refresh_view(portfolio, responses);
+					responses.add(OverlaysMessage::Draw);
 				}
 			}
 			AnimationMessage::RefreshView => self.refresh_view(portfolio, responses),
@@ -324,6 +330,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				}
 
 				responses.add(PortfolioMessage::SubmitActiveGraphRender);
+				responses.add(OverlaysMessage::Draw);
 				// Update the restart and pause/play buttons
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}
@@ -335,6 +342,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 							playback.seek(PlaybackPosition::exact(u64::from(tick)), timestamp);
 						}
 						responses.add(PortfolioMessage::SubmitActiveGraphRender);
+						responses.add(OverlaysMessage::Draw);
 						responses.add(PortfolioMessage::UpdateDocumentWidgets);
 					}
 					Err(error) => {
@@ -360,6 +368,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				}
 
 				responses.add(PortfolioMessage::SubmitActiveGraphRender);
+				responses.add(OverlaysMessage::Draw);
 				// Update the restart and pause/play buttons
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}
@@ -390,6 +399,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 					&& playback.is_playing()
 				{
 					responses.add(PortfolioMessage::SubmitActiveGraphRender);
+					responses.add(OverlaysMessage::Draw);
 					if playback.live_preview_recently_zero {
 						// Update the restart and pause/play buttons
 						responses.add(PortfolioMessage::UpdateDocumentWidgets);
@@ -411,6 +421,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				}
 
 				responses.add(PortfolioMessage::SubmitActiveGraphRender);
+				responses.add(OverlaysMessage::Draw);
 				// Update the restart and pause/play buttons
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}

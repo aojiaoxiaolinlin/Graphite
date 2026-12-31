@@ -3,6 +3,7 @@
 
 mod sample;
 mod skin;
+pub(crate) use sample::evaluate_timeline;
 pub use sample::{JointPose, Pose, SampleTimeline, SlotPose};
 pub use skin::ContourPose;
 

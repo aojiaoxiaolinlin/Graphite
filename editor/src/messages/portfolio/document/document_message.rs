@@ -98,6 +98,9 @@ pub enum DocumentMessage {
 	GridOverlays {
 		context: OverlayContext,
 	},
+	AnimationOverlays {
+		context: OverlayContext,
+	},
 	GridVisibility {
 		visible: bool,
 	},

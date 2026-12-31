@@ -22,6 +22,7 @@ use crate::messages::portfolio::document::graph_operation::utility_types::{Modif
 use crate::messages::portfolio::document::inspector::inspector_message_handler::InspectorMessageContext;
 use crate::messages::portfolio::document::node_graph::NodeGraphMessageContext;
 use crate::messages::portfolio::document::node_graph::document_node_definitions::DefinitionIdentifier;
+use crate::messages::portfolio::document::overlays::animation_overlays::animation_overlay;
 use crate::messages::portfolio::document::overlays::grid_overlays::{grid_overlay, overlay_options};
 use crate::messages::portfolio::document::overlays::utility_types::{OverlaysType, OverlaysVisibilitySettings, Pivot};
 use crate::messages::portfolio::document::utility_types::document_metadata::{DocumentMetadata, LayerNodeIdentifier};
@@ -81,6 +82,7 @@ pub struct DocumentMessageContext<'a> {
 	pub layers_panel_open: bool,
 	pub inspector_open: bool,
 	pub viewport: &'a ViewportMessageHandler,
+	pub animation: &'a AnimationMessageHandler,
 	pub resource_storage: &'a ResourceStorageMessageHandler,
 	pub fonts: &'a FontsMessageHandler,
 }
@@ -344,6 +346,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 			inspector_open,
 			resource_storage,
 			fonts,
+			animation,
 		} = context;
 
 		match message {
@@ -935,6 +938,9 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				if self.snapping_state.grid_visible {
 					grid_overlay(self, &mut overlay_context)
 				}
+			}
+			DocumentMessage::AnimationOverlays { context: mut overlay_context } => {
+				animation_overlay(self, document_id, animation, &mut overlay_context);
 			}
 			DocumentMessage::CommitDocumentAttributes { deltas, action } => {
 				// Like any other edit, one made while a step in the history is previewed goes on from that step
@@ -1825,6 +1831,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 						visibility_settings.curvature_comb = visible;
 						responses.add(PortfolioMessage::UpdateDocumentWidgets);
 					}
+					OverlaysType::AnimationRig => visibility_settings.animation_rig = visible,
 				}
 
 				responses.add(EventMessage::ToolAbort);
@@ -2300,6 +2307,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 					});
 					// Likewise what a guide drag holds, or a press would pick up, as the view moves beneath the pointer
 					responses.add(GuideDragMessage::Refresh);
+					responses.add(OverlaysMessage::Draw);
 					responses.add(NodeGraphMessage::RunDocumentGraph);
 				} else {
 					// The artwork behind the graph can be navigated too, so rerender it if its view changed
@@ -2794,7 +2802,12 @@ impl DocumentMessageHandler {
 		let Some(storage) = self.history.storage() else { return };
 
 		match storage.animation() {
-			Ok(animation) => self.animation = animation,
+			Ok(animation) => {
+				if self.animation != animation {
+					self.animation = animation;
+					responses.add(OverlaysMessage::Draw);
+				}
+			}
 			Err(error) => log::error!("Reading document animation failed: {error}"),
 		}
 		if self.guides.read_from(storage.registry()) {
@@ -4348,6 +4361,13 @@ impl DocumentMessageHandler {
 				settings.transform_measurement,
 				false,
 				"Shows the distance, angle, or scale factor while grabbing, rotating, or scaling with the G, R, or S keys.",
+			),
+			checkbox(
+				"Animation Rig",
+				OverlaysType::AnimationRig,
+				settings.animation_rig,
+				false,
+				"Shows active symbol bones, joints, named sockets, and active slot bounds.",
 			),
 			vec![TextLabel::new("Pen & Path Tools").widget_instance()],
 			checkbox("Path", OverlaysType::Path, settings.path, false, ""),

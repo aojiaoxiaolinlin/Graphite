@@ -1,3 +1,4 @@
+pub mod animation_overlays;
 pub mod document_view;
 pub mod grid_overlays;
 pub mod guide_overlays;
