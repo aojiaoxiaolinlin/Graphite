@@ -13,9 +13,9 @@ pub use animation_asset::{AssetCodec, Binary, FillRule, Json, Precision, Value};
 pub use animation_player::{DAffine2, DVec2, LayerInput, MeshFallback, MeshPose, Player, RigInputs, SampleScratch};
 pub use asset::{CompiledAnimation, CompiledAnimationLoader};
 pub use components::{
-	AnimationMarkerEvent, AnimationMeshSlots, AnimationPlayer2d, AnimationPoseState, AnimationSlotSurface, AnimationSocketTracker, RetessellationReason,
-	SampledPose, SampledSlot, SampledTransform, SlotMeshMode, SlotRenderBinding, SocketTarget,
+	AnimationMarkerEvent, AnimationMeshSlots, AnimationPlayer2d, AnimationPoseState, AnimationSlotSurface, AnimationSocketFollower, AnimationSocketTracker,
+	AnimationTrack, RetessellationReason, SampledPose, SampledSlot, SampledTransform, SlotMeshMode, SlotRenderBinding, SocketTarget,
 };
 pub use error::AnimationBevyError;
 pub use plugin::{AnimationBevyConfig, AnimationBevyPlugin, AnimationSystemSet, affine_to_bevy_transform};
-pub use tessellation::{BuiltSlotMesh, build_slot_mesh};
+pub use tessellation::{BuiltSlotMesh, BuiltSlotMeshMeta, MeshBuildScratch, build_slot_mesh};
