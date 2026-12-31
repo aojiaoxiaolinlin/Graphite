@@ -1,5 +1,6 @@
 mod animation_message;
 mod animation_message_handler;
+pub mod contract;
 pub mod panel;
 pub mod request;
 pub mod view;

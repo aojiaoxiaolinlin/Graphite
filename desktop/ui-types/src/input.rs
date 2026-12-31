@@ -1,5 +1,5 @@
 use winit::dpi::PhysicalPosition;
-use winit::event::{ElementState, KeyEvent};
+use winit::event::{ElementState, Ime, KeyEvent};
 use winit::keyboard::{Key, KeyLocation, ModifiersState, PhysicalKey, SmolStr};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -31,6 +31,11 @@ impl InputEvent {
 
 	pub fn window_focused(focused: bool) -> InputEventBuilder {
 		InputEventBuilder::new(InputEventKind::WindowFocused(focused))
+	}
+
+	/// An IME lifecycle, preedit composition, or text commit event bridged from the host window.
+	pub fn ime(action: impl Into<ImeAction>) -> InputEventBuilder {
+		InputEventBuilder::new(InputEventKind::Ime(action.into()))
 	}
 
 	/// Something from another application being dragged over the window.
@@ -242,7 +247,57 @@ pub enum InputEventKind {
 		action: KeyAction,
 	},
 	WindowFocused(bool),
+	Ime(ImeAction),
 	Drag(DragAction),
+}
+
+/// Host IME event bridged from `desktop` to UI backends (`desktop/ui-egui`).
+///
+/// Byte offsets in [`ImeAction::Preedit`] follow winit's UTF-8 byte indexing; UI backends that
+/// expect character indices (such as `egui::ImeEvent::Preedit`) convert them on translation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ImeAction {
+	/// The platform enabled IME input for the window.
+	Enabled,
+	/// Active composition string and optional UTF-8 byte cursor/selection range.
+	/// An empty `text` clears any active preedit composition.
+	Preedit {
+		text: String,
+		cursor_range: Option<(usize, usize)>,
+	},
+	/// Finalized text committed by the IME, ending the current composition.
+	Commit(String),
+	/// Request to delete surrounding UTF-8 bytes before/after the cursor.
+	DeleteSurrounding {
+		before_bytes: usize,
+		after_bytes: usize,
+	},
+	/// The platform disabled IME input for the window.
+	Disabled,
+}
+
+impl From<&Ime> for ImeAction {
+	fn from(ime: &Ime) -> Self {
+		match ime {
+			Ime::Enabled => Self::Enabled,
+			Ime::Preedit(text, cursor_range) => Self::Preedit {
+				text: text.clone(),
+				cursor_range: *cursor_range,
+			},
+			Ime::Commit(text) => Self::Commit(text.clone()),
+			Ime::DeleteSurrounding { before_bytes, after_bytes } => Self::DeleteSurrounding {
+				before_bytes: *before_bytes,
+				after_bytes: *after_bytes,
+			},
+			Ime::Disabled => Self::Disabled,
+		}
+	}
+}
+
+impl From<Ime> for ImeAction {
+	fn from(ime: Ime) -> Self {
+		Self::from(&ime)
+	}
 }
 
 /// How a tablet's pen is held, as far as the tablet can tell.
