@@ -186,6 +186,12 @@ impl Editor {
 		self.read_layers(&ReadLayers::default())
 	}
 
+	/// Read the geometry flag from the same document as a snapshot without walking its layers.
+	pub fn document_geometry_pending(&self) -> Result<bool, SelectionError> {
+		let (id, _) = self.selection_document()?;
+		Ok(self.dispatcher.message_handlers.portfolio_message_handler.executor.geometry_pending(id))
+	}
+
 	/// Read all document layers or a specific subset by ID, without modifying the artist's selection.
 	pub fn read_layers(&self, request: &ReadLayers) -> Result<DocumentSnapshot, SelectionError> {
 		let (id, document) = self.selection_document()?;
@@ -336,5 +342,29 @@ impl Editor {
 			.executor
 			.submit_document_export(document, id, export_config)
 			.map_err(|_| SelectionError::InvalidExportBounds)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::SelectionError;
+	use crate::messages::prelude::DocumentMessage;
+	use crate::test_utils::EditorTestUtils;
+
+	#[tokio::test]
+	async fn geometry_status_follows_snapshot_scope_during_edits() {
+		let mut editor = EditorTestUtils::create();
+		assert_eq!(editor.editor.document_geometry_pending(), Err(SelectionError::NoDocument));
+
+		editor.new_document().await;
+		assert_eq!(editor.editor.document_geometry_pending(), Ok(false));
+		let node_id = editor.create_empty_subgraph_at(0, 0).await;
+		editor.handle_message(DocumentMessage::EnterNestedNetwork { node_id }).await;
+		assert_eq!(editor.editor.document_geometry_pending(), Err(SelectionError::NestedNetwork));
+
+		editor.handle_message(DocumentMessage::ExitNestedNetwork { steps_back: 1 }).await;
+		editor.dispatch(DocumentMessage::StartTransaction);
+		editor.render_without_applying().await;
+		assert_eq!(editor.editor.document_geometry_pending(), Ok(true));
 	}
 }

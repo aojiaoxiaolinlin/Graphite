@@ -514,3 +514,211 @@ done
 ```
 
 脚本输出逐项 JSON 汇总，`--output` 保存带纳秒时间戳的输入、前端消息、纹理提交和呈现事件，另存内存与 CPU 样本。只有编译 `interaction-bench` 且由脚本给子进程设置 `GRAPHITE_INTERACTION_BENCH` 才启用采集和驱动命令。将测试命令中的特性换成 `graphite-desktop/ui_egui` 可核对普通构建。两种配置各通过 653 项（桌面 30、egui 603、导出 14、MCP 6），0 失败。
+
+## 第四、五阶段合入索引（PR #20–#39）
+
+按 `develop` 第一父链列出合并提交。验收列摘录各任务在交付版本上的结果，测试范围随任务而变。第四阶段收口于 `0ec6f23dd`，第五阶段前两波收口于 `23056cc42`。
+
+### 第四阶段 · 双角色边跑边挥剑
+
+| PR | 合并提交 | AOJIAO | 交付 | 验收记录 |
+| --- | --- | --- | --- | --- |
+| [#20](https://github.com/aojiaoxiaolinlin/Graphite/pull/20) | `8afd03d9b` | AOJIAO-20 | 动画面板增量订阅、7 项 MCP 契约、IK / 换装 / 分层字段 | 4 读 3 写共用校验，未烘焙绑定有导出诊断，三个工作区 1,473 项通过 |
+| [#21](https://github.com/aojiaoxiaolinlin/Graphite/pull/21) | `508b7c73b` | AOJIAO-23 | 双骨 IK、换装与上下身分层，G2DA 和 Bevy 同步求值 | 跑挥 12 姿势、72 条轮廓，最大误差 0.117750 px，运行时 0 个 Bevy 依赖 |
+| [#22](https://github.com/aojiaoxiaolinlin/Graphite/pull/22) | `ac0516425` | AOJIAO-22 | 接通动画 MCP、补间预览、采纳、单帧重画与导出 | 桌面前六步通过，预览零历史，同拓扑曲线 8 点一致，写入校验 Busy 和 StaleDocument |
+| [#23](https://github.com/aojiaoxiaolinlin/Graphite/pull/23) | `c295285c7` | AOJIAO-21 | 矢量交叉切割、独立填色与共享边界编辑 | 分支网格与交叉线拖边无缝，撤销、重做、GDD 和旧 JSON 重开通过 |
+| [#24](https://github.com/aojiaoxiaolinlin/Graphite/pull/24) | `062b46bd1` | AOJIAO-25 | egui 时间轴、播放头增量和元件库 | F12 单帧撤销保留 F13，改共享剑同步两实例，面板库 601 项通过 |
+| [#25](https://github.com/aojiaoxiaolinlin/Graphite/pull/25) | `e7ecdc554` | AOJIAO-24 | 洋葱皮和骨骼、挂点、插槽覆盖层 | 缩放、倾斜和翻转下对齐，关闭无残留，压感重画撤销重做后保存重开字节一致 |
+| [#26](https://github.com/aojiaoxiaolinlin/Graphite/pull/26) | `2e9939398` | AOJIAO-27 | 桌面导出 G2DA，Bevy 双角色错相跑挥 | 换装 6/6、剑击标记 4/4，暂停与跳帧零重复，挥剑 / 跑挥最大轮廓误差 0.231492 / 0.117750 px |
+| [#27](https://github.com/aojiaoxiaolinlin/Graphite/pull/27) | `75c95f79b` | AOJIAO-26 | 串联时间轴、同画布 AI 和拓扑操作 | 桌面 IPC 第 1–7 步通过，编辑器 1,304 项、MCP 6 项通过 |
+| [#28](https://github.com/aojiaoxiaolinlin/Graphite/pull/28) | `0ec6f23dd` | AOJIAO-28 | 三负载窗口实测和 GPUI 选型 | llvmpipe 九次采集，时间轴 P95 均低于 1 ms，继续优化 egui 视口与图形提交 |
+
+### 第五阶段 · 工作台与中文创作
+
+| PR | 合并提交 | AOJIAO | 交付 | 验收记录 |
+| --- | --- | --- | --- | --- |
+| [#29](https://github.com/aojiaoxiaolinlin/Graphite/pull/29) | `bedce531f` | AOJIAO-29 | IME / i18n 桥接、操纵杆和曲线消息、洋葱皮缓存键 | 组合输入与快捷键互斥、语言回退、缓存失效测试通过，桌面与 egui 共 638 项通过 |
+| [#30](https://github.com/aojiaoxiaolinlin/Graphite/pull/30) | `6b05143eb` | AOJIAO-31 | 6 族 UI 字体与 Parley 画布 CJK 回退，中文 IME、中英切换持久化 | 文本节点与桌面共 663 项通过，桌面 IPC 七步通过 |
+| [#31](https://github.com/aojiaoxiaolinlin/Graphite/pull/31) | `314f350d6` | AOJIAO-30 | 压感预览局部失效、邻帧轮廓缓存、播放头合并与共享提交 | llvmpipe 三项输入 P95 较 #28 降 28.5% / 28.3% / 43.1%，MCP 三轮全部呈现 |
+| [#32](https://github.com/aojiaoxiaolinlin/Graphite/pull/32) | `407a03f3f` | AOJIAO-33 | 时间轴插值切换、贝塞尔控制柄与初版主题 | 预览至单次提交通过，3.25、6.5、12.75、18.5 帧与 G2DA 采样误差均 < 1e-6 |
+| [#33](https://github.com/aojiaoxiaolinlin/Graphite/pull/33) | `e5867a903` | AOJIAO-32 | 视口关节旋转和双骨 IK 操纵杆 | 跑挥工程拖拽写关键帧、撤销重做通过，跨端最大轮廓误差 < 0.12 px |
+| [#34](https://github.com/aojiaoxiaolinlin/Graphite/pull/34) | `3f464117b` | AOJIAO-35 | 语义色、等宽数字、10 枚 SVG 图标、基础控件及上游移植评估 | 320–916 点宽、四档缩放，原型交互和数字进位通过，记录上游 #5340 / #5314 移植条件 |
+| [#35](https://github.com/aojiaoxiaolinlin/Graphite/pull/35) | `63e402f56` | AOJIAO-34 | 时间轴离线 PNG / SVG 序列导出 | 挥剑 F11–14 与 animation-render 的 SVG 字节、PNG RGBA 均一致，取消与非法范围通过 |
+| [#36](https://github.com/aojiaoxiaolinlin/Graphite/pull/36) | `84797110f` | AOJIAO-36 | 绘制与动画布局、元件路径、共享数及覆盖面包屑 | 两种语言 × 4 宽度 × 4 缩放共 32 组通过，覆盖标题栏拖动和文字边界 |
+| [#37](https://github.com/aojiaoxiaolinlin/Graphite/pull/37) | `8d71b38fa` | AOJIAO-36 | 修正时间轴 IPC 的 ikTargets 序列化 | F11–13 均返回双手腕目标，未绑定工程返回空数组，wrapper 与桌面共 662 项通过 |
+| [#38](https://github.com/aojiaoxiaolinlin/Graphite/pull/38) | `79e3ee79b` | AOJIAO-37 | 统一播放栏、时间轴和元件库，接入曲线与序列导出 | 专项 15 项通过，曝光、子片段、曲线撤销重做与 GDD 重开一致，共 1,998 项通过 |
+| [#39](https://github.com/aojiaoxiaolinlin/Graphite/pull/39) | `23056cc42` | AOJIAO-38 | AI 协作面板、范围、四联预览、采纳 / 拒绝与历史定位 | 桌面 IPC 第 5e 步验证采纳仅一次、幂等重放、拒绝零历史，日志级别 error 下七步通过 |
+
+### 分阶段回归命令
+
+在相应合并提交的仓库根目录执行。沿用上节的字体、图标和测试许可准备。以下整组命令用于 Linux 图形会话，前三条覆盖编辑器、导出、文本、面板和桌面宿主。IPC 需要 Unix 套接字，跨端脚本另需 C++、EGL / OpenGL，脚本自行为三个工作区选择缓存。
+
+```sh
+export CARGO_TARGET_DIR="$HOME/.cache/graphite-target-p5-w3-perf"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=0
+cargo test --locked -p document-format -p graphite-editor --lib
+cargo test --locked -p graphite-animation-export -p graphite-mcp -p graphite-desktop-wrapper -p text-nodes
+cargo test --locked -p graphite-desktop -p graphite-desktop-ui-egui --no-default-features --features graphite-desktop/ui_egui
+cargo build --locked -p graphite-desktop -p graphite-mcp --no-default-features --features graphite-desktop/ui_egui
+python3 -B tools/graphite-mcp/tests/e2e_desktop_ipc.py
+python3 -B animation-bevy/acceptance.py
+```
+
+#35、#36 曾在桌面 IPC 第 7 步等待新帧时超时。复查 #36、#39 的历史结果时可用 `RUST_LOG=error python3 -B tools/graphite-mcp/tests/e2e_desktop_ipc.py`。三负载软件复测沿用 AOJIAO-28 的 `fast-bench` 命令，分别在 #28、#31、#39 合并提交上运行，每次使用独立的输出目录。
+
+## 2027-01-01 · 第五阶段新版工作台性能复测对比（AOJIAO-40）
+
+### 可比范围与输入
+
+- **历史软件渲染**取自 AOJIAO-28 的 `AOJIAO-28-traces.zip` 和 AOJIAO-30 的 `AOJIAO-30-bench.json`。#28 指 `0ec6f23dd` 收录的基线，#31 指 `314f350d6` 合入的优化（历史采样提交 `ad6fff05`）。两组均为 WSL2、i7-1355U、Mesa 25.2.8 llvmpipe、Vulkan Mailbox、60 Hz。用当前脚本回放 #28 九份原始轨迹，各项汇总与存档一致。
+- **同机硬件复测**在 Windows 11 10.0.26300、i5-13600KF、64 GiB、NVIDIA GeForce RTX 4080（系统驱动 32.0.16.2101）、rustc 1.99.0 下，按 #39 `23056cc42` → #31 → #28 顺序分别构建 `fast-bench`。每个版本各三轮，27 次采集均由 `bench_info` 核对 DX12、Mailbox 和适配器。DWM 帧时钟中位周期 5.882 ms（170 Hz）。系统缩放 125%，独立配置 `ui_scale = 0.8`，有效比例 1。用同机数据判断改版影响，跨机数据还包含 CPU、GPU、后端、刷新率及 IPC 传输的差异。
+- **固定输入**为 AOJIAO-27 交付的 `run-swing.graphite`。每次新进程打开 16 层双角色工程，窗口 1200 × 800，画布 500%，曝光与 101 → 104 嵌套轨道同上，前后各 2 帧洋葱皮共 42 条轮廓。压感 120 Hz、拖动 60 Hz、播放并发 MCP 20 Hz，预热 1 秒后各发送 6 秒输入。压感 720 次中扣除 30 次悬停。拖动与播放仅计匹配到对应 tick 或标记的呈现。统计到窗口 `present()` 返回，含末尾 400 ms 排空期的输入匹配。
+
+### 三阶段对照
+
+表中 Win #41 为在 #39 上修复几何状态查询后的提交 `d8c1a2ad9`。
+
+每种负载按**输入 P95 居中的整轮**取数。`>25 ms` 为采集窗口内相邻呈现的长间隔次数。UI 等待指前端批次发出到 UI 线程接收，重叠比为这些等待与 `ui_submit`（结束编码及向共享 wgpu 队列提交）交集的总时长除以总等待时长。该比例包含 CPU 编码和驱动等待。RSS 取每次应答后采样的进程驻留集峰值，Windows 取工作集，1 MB = 10⁶ B。
+
+| 负载 | 平台及版本 | 轮 | 输入 P50 / P95 / P99 (ms) | >25 ms | 呈现 / 有效 | 时间轴 P95 (ms) | UI 等待 P95 (ms) | 等待与提交重叠 | RSS 峰值 (MB) |
+| --- | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 压感 | WSL #28 | 1 | 91.775 / 133.553 / 150.847 | 81 | 690/690 (100%) | 0.297 | 11.086 | 73.1% | 416.6 |
+| 压感 | WSL #31 | 1 | 47.287 / 95.511 / 112.583 | 39 | 690/690 (100%) | 0.457 | 12.407 | 72.1% | 402.3 |
+| 压感 | Win #28 | 1 | 11.547 / 19.687 / 24.239 | 0 | 690/690 (100%) | 0.130 | 1.091 | 21.6% | 419.0 |
+| 压感 | Win #31 | 1 | 1.825 / 17.075 / 27.114 | 3 | 690/690 (100%) | 0.152 | 1.494 | 21.8% | 422.7 |
+| 压感 | Win #39 | 2 | 2.859 / 20.994 / 29.622 | 8 | 690/690 (100%) | 0.182 | 1.540 | 22.7% | 417.8 |
+| 压感 | Win #41 | 2 | 1.907 / 16.985 / 23.365 | 2 | 690/690 (100%) | 0.154 | 1.540 | 22.1% | 418.7 |
+| 拖动 | WSL #28 | 3 | 69.400 / 89.362 / 97.361 | 129 | 221/360 (61.4%) | 0.894 | 22.589 | 67.6% | 394.3 |
+| 拖动 | WSL #31 | 3 | 47.584 / 64.069 / 66.805 | 1 | 287/360 (79.7%) | 0.675 | 11.394 | 56.7% | 379.6 |
+| 拖动 | Win #28 | 3 | 10.187 / 14.633 / 16.433 | 0 | 360/360 (100%) | 0.248 | 0.682 | 36.2% | 385.4 |
+| 拖动 | Win #31 | 3 | 10.477 / 14.470 / 15.968 | 0 | 358/360 (99.4%) | 0.250 | 0.618 | 56.2% | 405.5 |
+| 拖动 | Win #39 | 2 | 11.036 / 14.162 / 14.634 | 0 | 355/360 (98.6%) | 0.219 | 0.489 | 54.2% | 413.9 |
+| 拖动 | Win #41 | 1 | 11.113 / 14.032 / 14.545 | 0 | 356/360 (98.9%) | 0.211 | 0.588 | 54.8% | 403.6 |
+| 播放 + MCP | WSL #28 | 3 | 64.945 / 97.288 / 103.200 | 182 | 88/120 (73.3%) | 0.988 | 24.723 | 75.4% | 409.2 |
+| 播放 + MCP | WSL #31 | 2 | 41.614 / 55.393 / 63.479 | 21 | 120/120 (100%) | 0.926 | 13.073 | 69.5% | 396.6 |
+| 播放 + MCP | Win #28 | 2 | 8.026 / 10.919 / 11.739 | 0 | 120/120 (100%) | 0.360 | 0.592 | 64.1% | 406.4 |
+| 播放 + MCP | Win #31 | 1 | 8.129 / 11.271 / 14.208 | 1 | 120/120 (100%) | 0.249 | 0.582 | 56.4% | 423.1 |
+| 播放 + MCP | Win #39 | 2 | 8.355 / 11.116 / 12.387 | 0 | 120/120 (100%) | 0.306 | 0.491 | 51.0% | 419.1 |
+| 播放 + MCP | Win #41 | 1 | 7.456 / 11.019 / 11.445 | 0 | 120/120 (100%) | 0.248 | 0.581 | 53.1% | 417.9 |
+
+下表按采集顺序列出 Windows 每轮结果。最后三列取上述代表轮，分别为工作台布局、视口求值与渲染、UI 结束编码及队列提交。
+
+| 负载 | 版本 | 三轮输入 P95 (ms) | 三轮 >25 ms | 三轮呈现数 | 布局 P95 (ms) | 视口 P95 (ms) | 提交 P95 (ms) |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| 压感 | Win #28 | 19.687 / 19.233 / 20.826 | 0 / 0 / 1 | 690 / 690 / 690 | 1.179 | 8.796 | 0.353 |
+| 压感 | Win #31 | 17.075 / 16.549 / 18.420 | 3 / 6 / 5 | 690 / 690 / 690 | 1.224 | 6.023 | 0.322 |
+| 压感 | Win #39 | 22.242 / 20.994 / 20.857 | 13 / 8 / 12 | 690 / 690 / 690 | 1.379 | 6.240 | 0.367 |
+| 压感 | Win #41 | 17.516 / 16.985 / 16.754 | 5 / 2 / 2 | 690 / 690 / 690 | 1.262 | 5.946 | 0.345 |
+| 拖动 | Win #28 | 13.956 / 14.724 / 14.633 | 0 / 0 / 0 | 359 / 359 / 360 | 0.982 | 0.858 | 0.370 |
+| 拖动 | Win #31 | 14.127 / 14.662 / 14.470 | 0 / 0 / 0 | 356 / 359 / 358 | 0.983 | 0.978 | 0.425 |
+| 拖动 | Win #39 | 14.278 / 14.162 / 14.116 | 0 / 0 / 0 | 355 / 355 / 356 | 1.071 | 1.026 | 0.315 |
+| 拖动 | Win #41 | 14.032 / 14.015 / 14.039 | 0 / 0 / 0 | 356 / 355 / 357 | 1.002 | 0.962 | 0.386 |
+| 播放 + MCP | Win #28 | 10.712 / 10.919 / 12.228 | 0 / 0 / 1 | 120 / 120 / 120 | 1.571 | 1.564 | 0.423 |
+| 播放 + MCP | Win #31 | 11.271 / 11.421 / 11.226 | 1 / 2 / 0 | 120 / 120 / 120 | 0.983 | 0.997 | 0.405 |
+| 播放 + MCP | Win #39 | 11.279 / 11.116 / 11.027 | 0 / 0 / 0 | 120 / 120 / 120 | 1.298 | 1.215 | 0.308 |
+| 播放 + MCP | Win #41 | 11.019 / 11.489 / 10.948 | 0 / 0 / 2 | 120 / 120 / 119 | 1.116 | 1.054 | 0.395 |
+
+### 修复前的压感长尾
+
+- #28 → #31 的 WSL2 软件渲染输入 P95 分别降 28.5%、28.3%、43.1%，长间隔数从 81 / 129 / 182 降到 39 / 1 / 21。#39 在 Windows 上的三个代表轮均低于这两组历史值。当前没有 #39 的同机 WSL2 数据。
+- Windows #31 → #39 的拖动和播放并发 MCP 输入 P95 分别下降 0.308、0.155 ms。拖动 360 次中呈现 355 个位置，比 #31 少 3 个。播放并发 MCP 的 120 次写入全部呈现。与 #28 比，#39 拖动 P95 降 0.471 ms，播放并发 MCP 升 0.197 ms。三个场景的时间轴 P95 均低于 0.31 ms，整窗布局 P95 至多 1.379 ms。
+- **压感有回退。** Windows #28 → #31 → #39 的输入 P50 为 11.547 → 1.825 → 2.859 ms，P95 为 19.687 → 17.075 → 20.994 ms。#39 相对 #31 增加 3.919 ms（22.95%），三个 P95 均超过 #31 的三轮最大值。代表轮长间隔数 0 → 3 → 8。#39 最慢的 35 个有效输入里，22 个是抬笔、6 个是按下。完整的 690 个有效输入合入 643 次呈现。单看面板耗时或跨机加速会漏掉这项回退。
+
+在 `pen.json` 的采集区间内，依次配对 `dispatch` 与 `ipc_editor`。后者的时间戳减去其记录的持续时间，再减去 `dispatch` 时间戳，即桌面主线程受理到进入 IPC 编辑器处理的时间。#31 代表轮 720 次共 0.247 ms，#39 三轮分别累计 308.789 / 292.365 / 300.548 ms。#39 代表轮每次均值 0.406 ms，P95 为 0.564 ms，首末各 120 次均值从 0.292 升至 0.501 ms。
+
+#39 在判定 `is_tracked_method` 前为每条请求同步 AI 面板状态，包括 `desktop_pointer_step`。`active_document_state` 为取一个 `geometry_pending` 标记调用 `document_snapshot()`，后者按面板顺序构造所有图层。最慢 35 个输入中，从开始视口更新到呈现的平均耗时也由 10.445 增至 12.967 ms，完整尾延迟包含多个环节。此次测量覆盖默认收起的 AI 面板及其宿主同步，展开候选图的绘制成本需另测。[主线程请求](https://github.com/aojiaoxiaolinlin/Graphite/blob/23056cc42/desktop/src/app.rs#L936) · [修复前的状态查询](https://github.com/aojiaoxiaolinlin/Graphite/blob/23056cc42/desktop/wrapper/src/mcp_ipc.rs#L124) · [文档快照](editor/src/selection/document.rs#L185)
+
+### 清理缓存后复核
+
+为核对首轮差异，在两个历史版本之后清理本任务的 UI 类型、文本、wgpu 同步及编辑器编译缓存，重新构建 #39，再完整采集三轮。压感 P95 为 **19.011 / 17.697 / 18.182 ms**，长间隔为 5 / 1 / 5 次。代表轮 P50 / P95 / P99 为 2.862 / 18.182 / 26.321 ms。拖动和播放并发 MCP 代表轮 P95 为 14.183、11.345 ms，长间隔均为 0。保留两批结果，复核数据在附件中标为 `23056cc42-repeat`。
+
+两批压感 P95 相对 #31 的增幅为 22.95% 和 6.48%，复核批次已与 #31 的单轮范围重叠。受理至进入编辑器前的单次均值仍有 0.392–0.408 ms。可重复观察到额外的文档状态读取开销，端到端增幅受批次波动影响。
+
+Windows 的原生桌面测试在检出目录运行，`graphite-desktop` 46 项、`graphite-desktop-ui-egui` 631 项通过，合计 677 项，0 失败。`run_and_swing_on_shared_rig` 首次本地生成超时，单独重跑 1 项通过。#31 初测曾出现发现超时以及标尺位置早于对应输入的异常，重建后以三轮完整采样为准。驱动仅在 Windows 启动发现超时时用新进程重试一次，复核期间触发一次。36 份有效轨迹全部通过原有断言，逐份重算与汇总一致。
+
+### PR #41 · 几何状态查询修复与三轮复测
+
+在 #39 上应用修复 `d8c1a2ad9`。桌面 IPC 的 `active_document_state` 和 `desktop_history_status` 改用 `Editor::document_geometry_pending()`，经 `selection_document()` 校验后直接读执行器标记，省去图层树、面板索引和选区的构造。回归覆盖无文档、根网络空闲、嵌套网络和事务中等待渲染结果的状态。[状态读取](desktop/wrapper/src/mcp_ipc.rs#L124) · [编辑器查询](editor/src/selection/document.rs#L190) · [回归测试](editor/src/selection/document.rs#L355)
+
+- **压感**三轮 720 次请求从主线程受理到进入编辑器前分别累计 21.120 / 22.333 / 21.690 ms。代表轮比 #39 的 292.365 ms 减少 92.36%，每次均值 31.018 µs，P95 为 49.4 µs。端到端输入 P95 从 #39 首批 20.994 ms、重建复核 18.182 ms 降至 **16.985 ms**，处于 #31 三轮范围内。代表轮 690 个有效输入合入 656 次呈现，长间隔从首批 8 次降至 2 次。
+- **三类负载**按压感、拖动、播放并发 MCP 顺序，修复后的代表轮输入 P95 比 #31 分别低 0.090 / 0.438 / 0.252 ms。相对 #28，压感和拖动下降 13.72% 和 4.11%，播放并发 MCP 高 0.100 ms，处于 #28 的轮间波动范围。拖动代表轮呈现 356/360，比 #31 少 2 个位置。三类时间轴 P95 均低于 0.25 ms。
+- **播放长尾**第三轮在采样前遇到一次 Windows 发现超时，驱动自动重启。该轮 120 个标记呈现 119 个，输入 P99 为 33.779 ms，两个长间隔为 36.195 / 277.423 ms，对应的 `ipc_editor` 用时为 28.718 / 267.916 ms。原始数据保留在上表。额外调用同一驱动的 `capture("mcp", ...)` 三次，P95 为 10.252 / 11.574 / 11.080 ms，均呈现 120/120，长间隔均为 0。此次停顿的原因未确定，复核数据单列在附件 `mcp_tail_check` 中。
+- **原生回归**桌面 46 项、egui 631 项、wrapper 4 项、编辑器 1,318 项通过，共 1,999 项，0 失败，编辑器 2 项按测试定义忽略。修复后 9 次窗口采样和 3 次专项复核均通过原有断言。AOJIAO-40 附件 `AOJIAO-40-fixed.zip` 含 48 份逐项重算的 Windows 轨迹、汇总、原工程、驱动和构建夹具。
+
+### #31 与 #39 的无键鼠输入复测
+
+在同一台 RTX 4080 机器上重新构建 #31 和 #39，按 #31 → #39、#39 → #31、#31 → #39 的顺序配对运行。沿用上面的工程、窗口、驱动和统计口径。每轮启动前至少空闲 5 秒，独立进程每 100 ms 检查一次 Windows 会话的 `GetLastInputInfo`。启动窗口时最后输入时间会变化，最初按整轮检查的 6 次 #31 试跑仅作诊断。正式复测逐项覆盖 1 秒预热、6 秒采样和 400 ms 排空，18 个区间内最后输入时间均未变化。3 次启动发现超时均在采样前重启成功。
+
+| 负载 | 版本 | 三轮输入 P95（ms） | 代表轮 P50 / P95 / P99（ms） | 三轮 >25 ms 间隔数 | 三轮呈现 / 有效 |
+| --- | --- | --- | --- | ---: | ---: |
+| 压感 | #31 | 16.785 / 15.809 / 15.918 | 1.902 / 15.918 / 22.851 | 11 | 2070/2070 |
+| 压感 | #39 | 17.284 / 17.883 / 17.698 | 2.791 / 17.698 / 25.017 | 13 | 2070/2070 |
+| 拖动 | #31 | 14.848 / 13.783 / 14.175 | 9.967 / 14.175 / 16.022 | 0 | 1074/1080 |
+| 拖动 | #39 | 14.272 / 14.090 / 14.188 | 11.205 / 14.188 / 15.196 | 0 | 1055/1080 |
+| 播放 + MCP | #31 | 11.114 / 11.175 / 10.928 | 8.492 / 11.114 / 11.517 | 0 | 360/360 |
+| 播放 + MCP | #39 | 10.797 / 11.077 / 10.814 | 7.233 / 10.814 / 11.255 | 0 | 360/360 |
+
+#39 的压感 P95 三组分别高 0.499 / 2.074 / 1.780 ms。代表轮差距为 **1.780 ms（11.18%）**，小于首批的 3.919 ms。每轮 720 次请求从主线程受理到进入编辑器前累计耗时，#31 为 0.242 / 0.246 / 0.356 ms，#39 为 285.999 / 291.248 / 294.697 ms。无键鼠输入时仍能复现这项额外开销。首批缺少输入活动记录，无法量化当时操作电脑的影响。拖动 P95 相差 0.013 ms，#39 三轮少呈现 19 个位置。播放并发 MCP 两版均完整呈现。
+
+复现时按下节分别构建两版，每次构建后将 `fast-bench` 中的 `graphite.exe` 和 `graphite-mcp.exe` 复制到 `$env:CARGO_TARGET_DIR/idle-comparison/<九位提交号>/fast-bench/`。将 AOJIAO-40 附件 `AOJIAO-40-idle.zip` 中的 `retest_windows.py` 放在仓库上一级。在新的结果目录中采集时，保持下节设置的环境变量，从仓库根目录执行 `python -B ../retest_windows.py`。
+
+### Windows 复现
+
+使用带图形会话的 Windows、MSVC、PowerShell 7、Python 3.12 和已按上节 CI 清单准备字体与图标的检出目录。将 AOJIAO-40 压测包中的 `stage_windows_bench.py` 和 `run-swing.graphite` 放在仓库上一级。也可从 [PR #41](https://github.com/aojiaoxiaolinlin/Graphite/pull/41) 取得构建脚本。它用 `git archive` 在 D 盘新建一次性源码副本，生成仅供压测的桌面与 MCP 构建。各版本的原生桌面监听器和 `graphite-mcp --connect` 都依赖 Unix socket。夹具保留独立 stdio 进程、会话令牌和 JSON 请求分派，改用本机 `127.0.0.1` 随机端口，把窗口配置和自动保存隔离到每次运行的临时目录。保持前台窗口可见，测量时让鼠标离开测试窗口，停止其他构建。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$env:CARGO_TARGET_DIR = 'D:\graphite_target\p5-w3-perf'
+$env:CARGO_HOME = "$env:CARGO_TARGET_DIR\cargo-home"
+$env:TEMP = "$env:CARGO_TARGET_DIR\tmp"
+$env:TMP = $env:TEMP
+$env:TMPDIR = $env:TEMP
+$env:GRAPHITE_SWING_DIR = "$env:CARGO_TARGET_DIR\scene"
+$env:PYTHONPATH = "$env:CARGO_TARGET_DIR\python"
+$env:CARGO_BUILD_JOBS = '12'
+$env:CARGO_PROFILE_DEV_DEBUG = '0'
+$env:CARGO_PROFILE_DEV_OPT_LEVEL = '0'
+New-Item -ItemType Directory -Force -Path $env:TEMP,$env:GRAPHITE_SWING_DIR | Out-Null
+python -B -m pip install --no-cache-dir --target $env:PYTHONPATH psutil==7.2.2
+if ($LASTEXITCODE) { throw 'Install psutil' }
+cargo test --locked -p graphite-desktop -p graphite-desktop-ui-egui --no-default-features --features graphite-desktop/ui_egui
+if ($LASTEXITCODE) { throw 'Desktop regression' }
+cargo test --locked -p graphite-editor --lib
+if ($LASTEXITCODE) { throw 'Editor regression' }
+cargo test --locked -p graphite-desktop-wrapper
+if ($LASTEXITCODE) { throw 'Wrapper regression' }
+if ((Get-FileHash ..\run-swing.graphite).Hash -ne '4E3D7CD2CACB4CAA0671282CD47EE76232DC18B919710C280765CD8CFC72AA7F') { throw 'Scene mismatch' }
+Copy-Item ..\run-swing.graphite $env:GRAPHITE_SWING_DIR
+
+foreach ($rev in '23056cc42','314f350d6','0ec6f23dd','d8c1a2ad9') {
+    $copy = "$env:CARGO_TARGET_DIR\bench-$rev"
+    if (!(Test-Path $copy)) {
+        python -B ..\stage_windows_bench.py $rev
+        if ($LASTEXITCODE) { throw "Stage $rev" }
+    }
+    $env:GRAPHITE_GIT_COMMIT_HASH = $rev
+    Push-Location $copy
+    try {
+        # 预先展开多个归档时，文件时间可能早于上一次构建。强制重建有差异的底层依赖。
+        cargo clean --profile fast-bench -p graphite-desktop-ui-types -p wgpu-sync -p text-nodes -p graphite-editor
+        if ($LASTEXITCODE) { throw "Refresh $rev" }
+        cargo build --locked --profile fast-bench -p graphite-desktop -p graphite-mcp --no-default-features --features graphite-desktop/interaction-bench
+        if ($LASTEXITCODE) { throw "Build $rev" }
+    } finally {
+        Pop-Location
+    }
+    $env:RUST_LOG = 'error'
+    foreach ($trial in 1..3) {
+        $out = "$env:CARGO_TARGET_DIR\$rev-$trial"
+        New-Item -ItemType Directory -Force -Path $out | Out-Null
+        python -B tools/graphite-mcp/tests/egui_interaction_bench.py "$env:GRAPHITE_SWING_DIR\run-swing.graphite" --output $out > "$out\summary.jsonl"
+        if ($LASTEXITCODE) { throw "Benchmark $rev / $trial" }
+    }
+}
+```
+
+若只能从源码生成场景，跳过上方原文件的校验与复制，在 #39 的隔离副本构建完成后、第一轮采集前执行下列命令。各版本共用此次生成的文件，保存的修订信息和文件哈希可能不同。
+
+```powershell
+cargo test --locked --profile fast-bench -p graphite-desktop -p graphite-mcp -p graphite-animation-export --no-default-features --features graphite-desktop/interaction-bench --test project run_and_swing_on_shared_rig
+```

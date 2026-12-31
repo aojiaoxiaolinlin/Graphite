@@ -126,7 +126,7 @@ impl DesktopWrapper {
 	/// Read lightweight status of the active document (used by the desktop IPC coordinator).
 	pub fn active_document_state(&self) -> Option<ActiveDocumentState> {
 		let (document_id, doc) = self.editor.active_document()?;
-		let geometry_pending = self.editor.document_snapshot().map(|s| s.geometry_pending).unwrap_or(false);
+		let geometry_pending = self.editor.document_geometry_pending().unwrap_or(false);
 		let history_len = doc.storage().map(|s| s.session().history_len()).unwrap_or(0);
 		let transaction_active = format!("{:?}", doc.network_interface.transaction_status()) != "Finished";
 		Some(ActiveDocumentState {
@@ -958,7 +958,7 @@ impl DesktopWrapper {
 			"desktop_history_status" => {
 				let (doc_id, doc) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;
 				let status = format!("{:?}", doc.network_interface.transaction_status());
-				let geometry_pending = self.editor.document_snapshot().map(|s| s.geometry_pending).unwrap_or(false);
+				let geometry_pending = self.editor.document_geometry_pending().unwrap_or(false);
 				let history_len = doc.storage().map(|s| s.session().history_len()).unwrap_or(0);
 				Ok((
 					IpcDispatchOutcome::Immediate(serde_json::json!({
