@@ -229,11 +229,11 @@ flowchart TB
 
 ### 已发现的上游变化
 
-在核查的官方提交中，桌面端已完成向 egui 的迁移。本项目评审基线的 `desktop/Cargo.toml` 仍把 CEF 列为默认特性，通过 `ui_egui` 选择原生前端。建议单独评审脚本、构建和打包迁移，让新设计的验收明确使用 egui 构建。[本项目桌面配置](desktop/Cargo.toml) · [官方桌面配置](https://github.com/GraphiteEditor/Graphite/blob/6b29847e90f78f8675b3142daf34cc1c9ef3c4ca/desktop/Cargo.toml)
+在核查的官方提交中，桌面端已完成向 egui 的迁移。本项目在 AOJIAO-46 将桌面默认特性切换为 `ui_egui`，保留显式 egui 命令与 CEF 源码。Linux 日常构建和测试使用默认特性，Windows 实机验证与 IME 修复留给 AOJIAO-41。[构建与兼容命令](desktop/README.md) · [本项目桌面配置](desktop/Cargo.toml) · [官方桌面配置](https://github.com/GraphiteEditor/Graphite/blob/6b29847e90f78f8675b3142daf34cc1c9ef3c4ca/desktop/Cargo.toml)
 
 | 上游改动 | 对本项目的处理建议 |
 | --- | --- |
-| 桌面移除 CEF，统一使用 egui | 对照窗口、输入、纹理合成和启动参数，评估调整默认构建及迁移 `ui_egui` 测试命令。[官方 PR #5340](https://github.com/GraphiteEditor/Graphite/pull/5340) |
+| 桌面移除 CEF，统一使用 egui | 默认构建使用 egui，过渡期仍可通过 `cargo run desktop-cef` 选择 CEF。[官方 PR #5340](https://github.com/GraphiteEditor/Graphite/pull/5340) |
 | 修正修饰键、组合输入、文本工具和 IME 定位 | 与本项目 PR #29 的输入事件桥接逐项对照，先验证中文预编辑、焦点切换、快捷键抑制和候选窗位置。[官方 PR #5314](https://github.com/GraphiteEditor/Graphite/pull/5314) |
 | 桌面画布文字编辑交由编辑器文本工具负责 | 分别验证面板输入框与画布文本的组合输入、选择和撤销，明确两者的焦点归属。[官方 PR #5333](https://github.com/GraphiteEditor/Graphite/pull/5333) |
 | 新增交点和封闭平面区域节点 | 用现有共享边界与交点切割样例比对几何结果，评估算法复用。[官方 PR #5315](https://github.com/GraphiteEditor/Graphite/pull/5315) |
@@ -241,7 +241,7 @@ flowchart TB
 
 建议在 `origin/master` 观察官方演进，在 `fork/develop` 集成本项目功能。移植时记录来源提交、涉及模块与本地适配点。涉及共用文件的改动先在独立分支验证，特别是 `desktop/src/input.rs`、`desktop/ui-egui/src/input.rs` 与 `desktop/ui-types/src/input.rs`。这些文件同时承担本地 IME 契约和上游输入修复。
 
-**移植时机门禁：** 在第 1 周视觉原型评审后、进入第 2 波改造主窗口框架与停靠布局前，必须明确拍板是否将默认构建切到 `ui_egui` 并处理上游 PR #5340（移除 CEF）与 PR #5314（IME 修复），避免在旧兼容壳上叠加新工作区代码后再反复解决冲突。
+**移植决策**　上游 PR #5340 的默认构建调整与 PR #5314 的输入修复分开验证。前者在 Linux 检查默认和显式 egui 命令并运行桌面 IPC 验收，后者须在 Windows 实机核对中文输入与修饰键行为。
 
 ## 实施计划
 

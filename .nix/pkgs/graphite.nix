@@ -66,8 +66,8 @@ let
           profile = if dev then "dev" else "release";
         in
         ''
-          cargo check --profile ${profile} --locked -p graphite-desktop-platform-linux
-          cargo build --profile ${profile} --locked -p graphite-desktop-platform-linux
+          cargo check --profile ${profile} --locked -p graphite-desktop-platform-linux --no-default-features --features cef
+          cargo build --profile ${profile} --locked -p graphite-desktop-platform-linux --no-default-features --features cef
 
           cargo check --profile ${profile} --target wasm32-unknown-unknown --locked -p graphite-wasm-wrapper --no-default-features --features native
           cargo build --profile ${profile} --target wasm32-unknown-unknown --locked -p graphite-wasm-wrapper --no-default-features --features native

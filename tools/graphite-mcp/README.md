@@ -161,21 +161,19 @@ python3 tools/graphite-mcp/examples/generate_animation_sample.py \
 
 In addition to the default in-process `HeadlessBackend`, `graphite-mcp` supports connecting to a running `desktop` (`egui`) window over a local Unix Domain Socket (`DesktopIpcBackend`), so the artist and AI share the exact same live canvas, selection, and undo/redo history.
 
-### 1. Build the `egui` desktop binary
+### 1. Build the desktop and MCP binaries
+
+Follow the [desktop setup](../../desktop/README.md#first-build) once per checkout. The default desktop build uses egui. Keep the same `CARGO_TARGET_DIR` for the build and the test scripts.
 
 ```sh
-CARGO_TARGET_DIR=/home/linlin/.cache/graphite-target \
-CARGO_PROFILE_DEV_DEBUG=0 \
-CARGO_PROFILE_DEV_OPT_LEVEL=0 \
-cargo build --locked -j 4 -p graphite-desktop --no-default-features --features ui_egui
+cargo build --locked -p graphite-desktop -p graphite-mcp
 ```
 
 ### 2. Start `desktop` with `--mcp-ipc`
 
 ```sh
-/home/linlin/.cache/graphite-target/debug/graphite \
-  --mcp-ipc \
-  tools/graphite-mcp/examples/animation_sword_sample.graphite
+"${CARGO_TARGET_DIR:-target}/debug/graphite" \
+  tools/graphite-mcp/examples/animation_sword_sample.graphite --mcp-ipc
 ```
 
 Supported desktop IPC flags:
@@ -190,7 +188,7 @@ Supported desktop IPC flags:
 Pass either the discovery JSON file or the socket path to `--connect` (with optional `--token` override):
 
 ```sh
-/home/linlin/.cache/graphite-target/debug/graphite-mcp \
+"${CARGO_TARGET_DIR:-target}/debug/graphite-mcp" \
   --connect "${XDG_RUNTIME_DIR:-/tmp}/graphite-desktop.json"
 ```
 
@@ -217,10 +215,9 @@ Or in an MCP client config:
 
 ### Desktop IPC acceptance tests
 
-Run the desktop egui IPC suite against the [layered sword](examples/animation_sword_sample.graphite), swing clip and editable vector drawings. Add `--output <directory>` to keep the comparison PNGs and G2DA assets.
+After building both binaries, run the suite in a Linux graphical session. It starts its own egui window with the [layered sword](examples/animation_sword_sample.graphite), swing clip and editable vector drawings. Use `--desktop-bin` and `--mcp-bin` to select custom binaries or `--output <directory>` to keep the comparison PNGs and G2DA assets.
 
 ```sh
-CARGO_TARGET_DIR=/home/linlin/.cache/graphite-target \
 python3 tools/graphite-mcp/tests/e2e_desktop_ipc.py
 ```
 
@@ -232,3 +229,5 @@ python3 tools/graphite-mcp/tests/e2e_desktop_ipc.py
 4. Replay the successful request with its original `requestId`. Verify `replayed: true` and that one desktop undo restores the post-drag picture and revision. Redo through MCP and verify the color change appears again in the same window.
 5. Read swing keyframes, preview, accept and redraw a frame. Check the animation view update, window presentation, replay, export and single-step undo.
 6. Compare the proposed and accepted cubic contours and undo both the rig and exposure changes together.
+7. Split a vector shape, edit the two fills independently and compare the displayed colors with the PNG export.
+8. Switch to Chinese, exercise workspace presets, IK and curve edits, export PNG/SVG sequences and verify the locale after restart. Set `ANIMATION_RENDER_BIN` to compare the export with the standalone renderer.

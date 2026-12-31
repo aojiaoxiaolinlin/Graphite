@@ -19,10 +19,13 @@ name = "graphite"
 path = "src/main.rs"
 
 [features]
-default = ["cef", "recommended", "embedded_resources"]
-cef = ["dep:graphite-desktop-ui-cef"]
+default = ["ui_egui"]
 ui_egui = ["dep:graphite-desktop-ui-egui"]
 interaction-bench = ["ui_egui", "graphite-desktop-ui-egui/interaction-bench"]
+
+# Keep the former defaults together for explicit desktop-cef builds.
+cef_bundle = ["cef", "recommended", "embedded_resources"]
+cef = ["dep:graphite-desktop-ui-cef"]
 recommended = ["accelerated_paint"]
 embedded_resources = ["graphite-desktop-ui-cef?/embedded_resources"]
 accelerated_paint = ["graphite-desktop-ui-cef?/accelerated_paint"]
