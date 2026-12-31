@@ -1,7 +1,7 @@
 use super::*;
 use animation_asset::{Child, Definition, Mode, Path, Value};
 use animation_rig::{Bone, solve_two_bone};
-use std::borrow::Cow;
+use std::ops::Range;
 
 /// Host-owned inputs for one character. Sampling borrows these immutably.
 pub struct Instance<'a> {
@@ -34,7 +34,7 @@ impl<'a> Layer<'a> {
 	}
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Frame<'a> {
 	poses: Vec<Option<Pose<'a>>>,
 }
@@ -93,6 +93,49 @@ pub struct SlotPose<'a> {
 	pub(super) weights: Vec<f64>,
 }
 
+/// Reusable scratch buffers and output frame storage for allocation-free steady-state sampling.
+///
+/// Create once via [`Player::scratch`] or [`SampleScratch::new`], then pass to
+/// [`Instance::sample_into`] or [`Instance::blend_into`]. A single scratch buffer may be reused
+/// across frames and across multiple [`Instance`]s sharing the same [`Player`].
+#[derive(Debug, Default)]
+pub struct SampleScratch<'a> {
+	owner: Option<usize>,
+	frame: Frame<'a>,
+	recycled_poses: Vec<Option<Pose<'a>>>,
+	samples: Vec<f64>,
+	palette: Vec<DAffine2>,
+	mesh_vertices_pool: Vec<Vec<DVec2>>,
+	layers: Vec<BoundLayerSpec>,
+	masks: Vec<Target>,
+}
+
+impl<'a> SampleScratch<'a> {
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// Reset cached poses while retaining heap capacity in reusable scratch buffers.
+	pub fn clear(&mut self) {
+		for mut pose in self.frame.poses.drain(..).rev().flatten().chain(self.recycled_poses.drain(..).rev().flatten()) {
+			pose.recycle_meshes(&mut self.mesh_vertices_pool);
+		}
+		self.owner = None;
+		self.samples.clear();
+		self.palette.clear();
+		self.layers.clear();
+		self.masks.clear();
+	}
+}
+
+#[derive(Debug)]
+struct BoundLayerSpec {
+	clip: usize,
+	tick: f64,
+	weight: f64,
+	mask: Option<Range<usize>>,
+}
+
 impl Player {
 	pub fn instance(&self) -> Instance<'_> {
 		Instance {
@@ -101,6 +144,23 @@ impl Player {
 			clocks: vec![None; self.clocks.len()],
 			rigs: BTreeMap::new(),
 			display_scale: 1.,
+		}
+	}
+
+	/// Allocate a reusable [`SampleScratch`] pre-sized for this player's instance hierarchy.
+	pub fn scratch(&self) -> SampleScratch<'_> {
+		let nodes = self.nodes.len();
+		SampleScratch {
+			owner: Some(self as *const Player as usize),
+			frame: Frame {
+				poses: (0..nodes).map(|_| None).collect(),
+			},
+			recycled_poses: (0..nodes).map(|_| None).collect(),
+			samples: Vec::new(),
+			palette: Vec::new(),
+			mesh_vertices_pool: Vec::new(),
+			layers: Vec::new(),
+			masks: Vec::new(),
 		}
 	}
 }
@@ -113,7 +173,7 @@ struct BoundLayer<'a> {
 	clip: usize,
 	tick: f64,
 	weight: f64,
-	mask: Option<Cow<'a, [Target]>>,
+	mask: Option<&'a [Target]>,
 	input: Option<&'a LayerInput>,
 }
 
@@ -190,41 +250,93 @@ impl<'a> Instance<'a> {
 		self.blend(&[Layer::new(clip, tick)], 0)
 	}
 
-	fn bind(&self, layer: &Layer) -> Result<BoundLayer<'static>> {
+	/// Sample a single clip into a reusable [`SampleScratch`], avoiding per-frame heap allocations
+	/// once the scratch buffers have warmed up.
+	pub fn sample_into<'s>(&self, clip: &str, tick: f64, scratch: &'s mut SampleScratch<'a>) -> Result<&'s Frame<'a>> {
+		self.blend_into(&[Layer::new(clip, tick)], 0, scratch)
+	}
+
+	fn bind_into(&self, layer: &Layer, masks: &mut Vec<Target>) -> Result<BoundLayerSpec> {
 		let plan = self.player.root();
 		let clip = lookup(&plan.clip_ids, "clip", layer.clip)?;
 		if !layer.tick.is_finite() || !(0.0..=1.0).contains(&layer.weight) {
 			return Err(Error::Invalid(format!("{}: invalid layer time or weight", layer.clip)));
 		}
-		let mask = layer
-			.mask
-			.map(|names| names.iter().map(|id| lookup(&plan.targets, "mask target", id)).collect::<Result<Vec<_>>>())
-			.transpose()?;
+		let mask = if let Some(names) = layer.mask {
+			let start = masks.len();
+			for id in names {
+				masks.push(lookup(&plan.targets, "mask target", id)?);
+			}
+			Some(start..masks.len())
+		} else {
+			None
+		};
 		let duration = self.player.root_definition().clips[clip].duration;
-		Ok(BoundLayer {
+		Ok(BoundLayerSpec {
 			clip,
 			tick: local_time(layer.tick, duration, layer.looping),
 			weight: layer.weight,
-			mask: mask.map(Cow::Owned),
-			input: None,
+			mask,
 		})
 	}
 
 	/// Apply layers in order from the rest pose. The designated layer selects exposures
 	/// and child clips. Their parameters are blended before child evaluation.
 	pub fn blend(&self, layers: &[Layer], discrete: usize) -> Result<Frame<'a>> {
-		let layers = layers.iter().map(|layer| self.bind(layer)).collect::<Result<Vec<_>>>()?;
-		let selected = layers.get(discrete).ok_or_else(|| Error::Invalid("missing discrete layer".into()))?;
+		let mut scratch = self.player.scratch();
+		self.blend_into(layers, discrete, &mut scratch)?;
+		Ok(scratch.frame)
+	}
+
+	/// Apply layers in order from the rest pose into a reusable [`SampleScratch`].
+	/// Produces output numerically identical to [`Instance::blend`].
+	pub fn blend_into<'s>(&self, layers: &[Layer], discrete: usize, scratch: &'s mut SampleScratch<'a>) -> Result<&'s Frame<'a>> {
+		scratch.layers.clear();
+		scratch.masks.clear();
+		for layer in layers {
+			let spec = self.bind_into(layer, &mut scratch.masks)?;
+			scratch.layers.push(spec);
+		}
+		let selected = scratch.layers.get(discrete).ok_or_else(|| Error::Invalid("missing discrete layer".into()))?;
+		let selected_clip = selected.clip;
+		let selected_tick = selected.tick;
+
 		let player = self.player;
-		let mut poses: Vec<_> = player.nodes.iter().map(|_| None).collect();
-		let mut samples = Vec::new();
-		poses[0] = Some(Pose::new(player, 0, selected.clip, selected.tick, self.parameters.clone()));
+		let owner = player as *const Player as usize;
+		if scratch.owner != Some(owner) {
+			for mut pose in scratch
+				.frame
+				.poses
+				.drain(..)
+				.rev()
+				.flatten()
+				.chain(scratch.recycled_poses.drain(..).rev().flatten())
+			{
+				pose.recycle_meshes(&mut scratch.mesh_vertices_pool);
+			}
+			scratch.frame.poses.resize_with(player.nodes.len(), || None);
+			scratch.recycled_poses.resize_with(player.nodes.len(), || None);
+			scratch.owner = Some(owner);
+		} else {
+			for (slot, pool) in scratch.frame.poses.iter_mut().zip(&mut scratch.recycled_poses).rev() {
+				if let Some(mut pose) = slot.take() {
+					pose.recycle_meshes(&mut scratch.mesh_vertices_pool);
+					*pool = Some(pose);
+				}
+			}
+		}
+
+		let mut root_pose = scratch.recycled_poses[0].take().unwrap_or_else(|| Pose::empty(player, 0));
+		root_pose.reset_with_params(player, 0, selected_clip, selected_tick, &self.parameters);
+		scratch.frame.poses[0] = Some(root_pose);
+
 		for (i, node) in player.nodes.iter().enumerate() {
-			let (parents, descendants) = poses.split_at_mut(node.first_child);
+			let (parents, descendants) = scratch.frame.poses.split_at_mut(node.first_child);
 			let Some(pose) = &mut parents[i] else { continue };
 			let plan = &player.plans[node.definition];
 			let definition = &player.asset.definitions[node.definition];
 			let children = &mut descendants[..plan.children.len()];
+			let recycled_children = &mut scratch.recycled_poses[node.first_child..node.first_child + plan.children.len()];
 			let clip = &definition.clips[pose.clip];
 			let compiled = &plan.clips[pose.clip];
 			// Once keeps the continuous endpoint and the last visible half-open interval.
@@ -233,23 +345,37 @@ impl<'a> Instance<'a> {
 				if visible_tick < f64::from(child.start) || child.end.is_some_and(|end| visible_tick >= f64::from(end)) {
 					continue;
 				}
+				let child_index = node.first_child + track.instance;
 				let child_def = &player.asset.definitions[plan.children[track.instance].definition];
 				let clock = track.clock.and_then(|id| self.clocks[id]);
 				let time = child_time(child, pose.tick, clock, child_def.clips[track.clip].duration);
-				children[track.instance] = Some(Pose::new(player, node.first_child + track.instance, track.clip, time, defaults(child_def)));
+				let mut child_pose = recycled_children[track.instance].take().unwrap_or_else(|| Pose::empty(player, child_index));
+				child_pose.reset_defaults(player, child_index, track.clip, time);
+				children[track.instance] = Some(child_pose);
 			}
 
-			let nested = [BoundLayer {
-				clip: pose.clip,
-				tick: pose.tick,
-				weight: 1.,
-				mask: None,
-				input: None,
-			}];
-			let active = if i == 0 { layers.as_slice() } else { &nested };
-			for layer in active {
-				pose.apply(layer, definition, plan, &self.clocks, children, &mut samples)?;
+			if i == 0 {
+				for spec in &scratch.layers {
+					let bound = BoundLayer {
+						clip: spec.clip,
+						tick: spec.tick,
+						weight: spec.weight,
+						mask: spec.mask.as_ref().map(|range| &scratch.masks[range.clone()]),
+						input: None,
+					};
+					pose.apply(&bound, definition, plan, &self.clocks, children, &mut scratch.samples)?;
+				}
+			} else {
+				let bound = BoundLayer {
+					clip: pose.clip,
+					tick: pose.tick,
+					weight: 1.,
+					mask: None,
+					input: None,
+				};
+				pose.apply(&bound, definition, plan, &self.clocks, children, &mut scratch.samples)?;
 			}
+
 			let inputs = self.rigs.get(&i);
 			for (layer, binding) in definition.rig.layers.iter().zip(&plan.layers) {
 				let input = inputs.and_then(|controls| controls.layers.get(&layer.id));
@@ -258,14 +384,23 @@ impl<'a> Instance<'a> {
 					clip: binding.clip,
 					tick: local_time(tick, definition.clips[binding.clip].duration, input.is_some_and(|value| value.looping)),
 					weight: input.and_then(|value| value.weight).unwrap_or(layer.weight),
-					mask: Some(Cow::Borrowed(&binding.mask)),
+					mask: Some(binding.mask.as_slice()),
 					input,
 				};
-				pose.apply(&bound, definition, plan, &self.clocks, children, &mut samples)?;
+				pose.apply(&bound, definition, plan, &self.clocks, children, &mut scratch.samples)?;
 			}
-			pose.solve(plan, definition, visible_tick, children, self.display_scale, inputs)?;
+			pose.solve(
+				plan,
+				definition,
+				visible_tick,
+				children,
+				self.display_scale,
+				inputs,
+				&mut scratch.palette,
+				&mut scratch.mesh_vertices_pool,
+			)?;
 		}
-		Ok(Frame { poses })
+		Ok(&scratch.frame)
 	}
 }
 
@@ -288,18 +423,10 @@ fn affine(transform: Transform) -> DAffine2 {
 }
 
 impl<'a> Pose<'a> {
-	fn new(player: &'a Player, index: usize, clip: usize, tick: f64, parameters: Vec<Value>) -> Self {
+	fn empty(player: &'a Player, index: usize) -> Self {
 		let node = &player.nodes[index];
 		let plan = &player.plans[node.definition];
 		let definition = &player.asset.definitions[node.definition];
-		let transforms = plan
-			.transforms
-			.iter()
-			.map(|binding| TransformPose {
-				local: binding.local,
-				world: DAffine2::IDENTITY,
-			})
-			.collect();
 		let slots = definition
 			.slots
 			.iter()
@@ -317,16 +444,80 @@ impl<'a> Pose<'a> {
 			.collect();
 		Self {
 			definition: &definition.id,
-			tick,
+			tick: 0.,
 			world: DAffine2::IDENTITY,
-			clip,
+			clip: 0,
 			first_child: node.first_child,
 			targets: &plan.targets,
 			parameter_ids: &plan.parameters,
-			parameters,
-			transforms,
+			parameters: Vec::with_capacity(definition.parameters.len()),
+			transforms: Vec::with_capacity(plan.transforms.len()),
 			slots,
 		}
+	}
+
+	fn recycle_meshes(&mut self, pool: &mut Vec<Vec<DVec2>>) {
+		for slot in self.slots.iter_mut().rev() {
+			if let MeshPose::Reuse { vertices, .. } = std::mem::replace(&mut slot.mesh, MeshPose::Uncached) {
+				pool.push(vertices);
+			}
+		}
+	}
+
+	fn reset_common(&mut self, player: &'a Player, index: usize, clip: usize, tick: f64) {
+		let node = &player.nodes[index];
+		let plan = &player.plans[node.definition];
+		let definition = &player.asset.definitions[node.definition];
+		self.definition = &definition.id;
+		self.tick = tick;
+		self.world = DAffine2::IDENTITY;
+		self.clip = clip;
+		self.first_child = node.first_child;
+		self.targets = &plan.targets;
+		self.parameter_ids = &plan.parameters;
+		self.transforms.clear();
+		self.transforms.extend(plan.transforms.iter().map(|binding| TransformPose {
+			local: binding.local,
+			world: DAffine2::IDENTITY,
+		}));
+		if self.slots.len() != definition.slots.len() {
+			self.slots.clear();
+			self.slots.extend(definition.slots.iter().zip(&plan.slots).map(|(slot, plan)| SlotPose {
+				id: &slot.id,
+				attachment: None,
+				world: DAffine2::IDENTITY,
+				points: Vec::new(),
+				paths: &[],
+				surface_sockets: Vec::new(),
+				mesh: MeshPose::Uncached,
+				weights: vec![0.; plan.weights.len()],
+			}));
+		} else {
+			for (slot_pose, (slot, plan)) in self.slots.iter_mut().zip(definition.slots.iter().zip(&plan.slots)) {
+				slot_pose.id = &slot.id;
+				slot_pose.attachment = None;
+				slot_pose.world = DAffine2::IDENTITY;
+				slot_pose.points.clear();
+				slot_pose.paths = &[];
+				slot_pose.surface_sockets.clear();
+				slot_pose.mesh = MeshPose::Uncached;
+				slot_pose.weights.clear();
+				slot_pose.weights.resize(plan.weights.len(), 0.);
+			}
+		}
+	}
+
+	fn reset_with_params(&mut self, player: &'a Player, index: usize, clip: usize, tick: f64, parameters: &[Value]) {
+		self.reset_common(player, index, clip, tick);
+		self.parameters.clear();
+		self.parameters.extend_from_slice(parameters);
+	}
+
+	fn reset_defaults(&mut self, player: &'a Player, index: usize, clip: usize, tick: f64) {
+		self.reset_common(player, index, clip, tick);
+		let definition = &player.asset.definitions[player.nodes[index].definition];
+		self.parameters.clear();
+		self.parameters.extend(definition.parameters.iter().map(|p| p.default));
 	}
 
 	/// Look up a joint or socket, including its blended local transform.
@@ -441,7 +632,18 @@ impl<'a> Pose<'a> {
 		Ok(())
 	}
 
-	fn solve(&mut self, plan: &Plan, definition: &'a Definition, tick: f64, children: &mut [Option<Self>], display_scale: f64, inputs: Option<&RigInputs>) -> Result<()> {
+	#[allow(clippy::too_many_arguments)]
+	fn solve(
+		&mut self,
+		plan: &Plan,
+		definition: &'a Definition,
+		tick: f64,
+		children: &mut [Option<Self>],
+		display_scale: f64,
+		inputs: Option<&RigInputs>,
+		palette: &mut Vec<DAffine2>,
+		mesh_vertices_pool: &mut Vec<Vec<DVec2>>,
+	) -> Result<()> {
 		for (parameter, &value) in definition.parameters.iter().zip(&self.parameters) {
 			if !parameter.accepts(value) {
 				return Err(Error::Parameter(parameter.name.clone()));
@@ -465,7 +667,7 @@ impl<'a> Pose<'a> {
 			let remap = skin.and_then(|mapping| mapping.get(&i)).copied();
 			if let Some(index) = remap.or_else(|| active.map_or(slot.default, |span| span.attachment)) {
 				let art = &definition.slots[i].attachments[index];
-				self.slots[i].draw(art, &slot.drawings[index], &self.transforms, display_scale)?;
+				self.slots[i].draw(art, &slot.drawings[index], &self.transforms, display_scale, palette, mesh_vertices_pool)?;
 			}
 		}
 		for (child, compiled) in children.iter_mut().zip(&plan.children) {

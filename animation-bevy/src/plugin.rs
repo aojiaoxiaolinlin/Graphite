@@ -5,7 +5,7 @@ use crate::components::{
 };
 use crate::tessellation::{build_slot_mesh, empty_mesh};
 use animation_asset::Definition;
-use animation_player::{DAffine2, Frame, Layer, Player};
+use animation_player::{DAffine2, Frame, Layer, Player, SampleScratch};
 use bevy::app::{App, Plugin, Update};
 use bevy::asset::{AssetApp, Assets};
 use bevy::ecs::entity::Entity;
@@ -106,15 +106,19 @@ fn evaluate_animations(
 	mut query: Query<(Entity, &AnimationPlayer2d, Option<&mut AnimationPoseState>, Option<&mut AnimationMeshSlots>)>,
 	mut surface_query: Query<(&mut AnimationSlotSurface, &mut Transform)>,
 ) {
+	let mut scratch = SampleScratch::new();
+	let mut defs_cache: BTreeMap<usize, BTreeMap<&str, &Definition>> = BTreeMap::new();
 	for (entity, player_2d, pose_state, mesh_slots) in &mut query {
 		let Some(compiled) = assets.get(&player_2d.asset) else {
 			continue;
 		};
 		let player = compiled.player();
-		let sample_result = sample_player(player, player_2d);
+		let sample_result = sample_player_into(player, player_2d, &mut scratch);
 		match sample_result {
 			Ok(frame) => {
-				let defs_by_id: BTreeMap<&str, &Definition> = player.asset().definitions.iter().map(|d| (d.id.as_str(), d)).collect();
+				let defs_by_id = defs_cache
+					.entry(player as *const Player as usize)
+					.or_insert_with(|| player.asset().definitions.iter().map(|d| (d.id.as_str(), d)).collect());
 				let mut next_state = AnimationPoseState::default();
 				let mut seen_slots: BTreeSet<(Vec<String>, String)> = BTreeSet::new();
 				let mut draw_order = 0usize;
@@ -123,8 +127,8 @@ fn evaluate_animations(
 				let mut path = Vec::new();
 				collect_pose_tree(
 					entity,
-					&frame,
-					&defs_by_id,
+					frame,
+					defs_by_id,
 					&mut path,
 					&mut draw_order,
 					&mut next_state,
@@ -179,7 +183,11 @@ fn evaluate_animations(
 	}
 }
 
-fn sample_player<'a>(player: &'a Player, player_2d: &AnimationPlayer2d) -> Result<Frame<'a>, animation_player::Error> {
+fn sample_player_into<'a, 's>(
+	player: &'a Player,
+	player_2d: &AnimationPlayer2d,
+	scratch: &'s mut SampleScratch<'a>,
+) -> Result<&'s Frame<'a>, animation_player::Error> {
 	let mut instance = player.instance();
 	instance.set_display_scale(player_2d.display_scale)?;
 	for (name, &value) in &player_2d.parameters {
@@ -199,7 +207,7 @@ fn sample_player<'a>(player: &'a Player, player_2d: &AnimationPlayer2d) -> Resul
 		weight: 1.0,
 		mask: None,
 	};
-	instance.blend(&[layer], 0)
+	instance.blend_into(&[layer], 0, scratch)
 }
 
 #[allow(clippy::too_many_arguments)]
