@@ -535,6 +535,34 @@ def run_e2e(binary: Path, output: Path):
         assert client.call_tool("read_timeline")[0] == timeline
         print("Headless swing preview, acceptance, G2DA export and undo verified")
 
+        # Clip-local proposals use the same layered pose and IK as an identity placement.
+        rig = timeline["animation"]["definitions"]["1"]["rig"]
+        rig["joints"].extend([
+            {"id": "elbow", "parent": "arm", "rest": {"translation": [5, 0]}},
+            {"id": "wrist", "parent": "elbow", "rest": {"translation": [5, 0]}},
+        ])
+        rig["parameters"].update({"aimX": {"type": "scalar", "default": 6}, "aimY": {"type": "scalar", "default": 9}})
+        rig["twoBoneIk"] = [{"root": "arm", "mid": "elbow", "tip": "wrist", "clockwise": True,
+                            "target": {"x": "aimX", "y": "aimY"}, "weight": 0.5}]
+        rig["layers"] = [{"id": "upper", "mask": ["arm"], "clipId": 105, "weight": 0.5}]
+        rig["skins"] = {"alt": {"armArt": "redrawn"}}
+        layer = {"name": "upper", "definitionId": 1, "duration": 24000,
+                 "samplers": [{"keys": [0], "values": [0.5], "interpolation": "hold"}],
+                 "channels": [{"source": {"sampler": 0}, "target": {"kind": "joint", "joint": "arm", "property": "rotation"}}]}
+        advanced, _ = client.call_tool("edit_timeline", {**version(timeline), "operations": [
+            {"op": "putClip", "clipId": 105, "clip": layer}, {"op": "setRig", "definitionId": 1, "rig": rig},
+        ]})
+        layered, _ = client.call_tool("propose_inbetween", {
+            **version(advanced), "clipId": 101, "slot": "armArt", "startTick": 11000, "tick": 12000, "endTick": 13000,
+        })
+        sample = {"instanceId": 10, "tick": 12000}
+        solved, _ = client.call_tool("sample_timeline", sample)
+        assert layered["candidate"]["world"] == solved[0]["slots"][0]["world"] != proposal["candidate"]["world"]
+        override, _ = client.call_tool("sample_timeline", {**sample, "rigs": {"10": {"skin": "alt", "ikWeights": {"wrist": 0}}}})
+        assert override[0]["joints"]["arm"]["local"]["rotation"] == 0.25
+        assert override[0]["slots"][0]["attachment"] == "redrawn"
+        print("Layered preview matched IK sample, placement skin and IK weight overrides verified")
+
         elapsed = perf_counter() - t0
         print(
             f"PASS: graphite-mcp E2E verified in {elapsed:.2f}s "
