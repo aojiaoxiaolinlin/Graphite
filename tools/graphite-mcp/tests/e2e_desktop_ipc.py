@@ -913,9 +913,7 @@ def check_vector_topology_desktop(mcp: McpStdioClient, desktop: RawDesktopIpcCli
 def resolve_animation_render_bin() -> Path | None:
     env_bin = os.environ.get("ANIMATION_RENDER_BIN")
     if env_bin:
-        p = Path(env_bin)
-        if p.exists():
-            return p
+        return Path(env_bin).resolve(strict=True)
     for candidate in [
         Path("/home/linlin/.cache/graphite-anim-target/debug/animation-render"),
         Path("/home/linlin/.cache/graphite-anim-target/release/animation-render"),
@@ -971,25 +969,33 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
     # Actor 11 carries an explicit parameter override (`wind=2.0`) while Actor 10 inherits defaults.
     assert insts_by_id[11]["parameterOverrides"] == {"wind": 2.0} and insts_by_id[10]["parameterOverrides"] == {}, insts_by_id
 
-    # Switch Drawing <-> Animation workspace presets and verify PTZ, current frame, selection, and editing path stay identical.
-    ws_before = desktop.call_ok("desktop_workspace_state")
-    sw_anim = desktop.call_ok("desktop_switch_workspace", {"preset": "Animation"})
-    assert sw_anim["preset"] == "Animation" and sw_anim["timelineVisible"] is True and sw_anim["symbolsVisible"] is True, sw_anim
-    ws_anim = desktop.call_ok("desktop_workspace_state")
-    assert ws_anim["ptz"] == ws_before["ptz"], (ws_before["ptz"], ws_anim["ptz"])
-    assert ws_anim["frame"] == 12 and ws_anim["tick"] == 12000, ws_anim
-    assert ws_anim["selectedLayerIds"] == [focus_id], ws_anim["selectedLayerIds"]
-    assert ws_anim["editing"] == {"definitionId": 4, "instancePath": [10, 20, 30, 40]}, ws_anim["editing"]
+    # Both specialized inspectors share the Inspector dock. Check the actual preset as well as the active panels.
+    def switch_workspace(preset: str) -> dict:
+        panels = {
+            "Animation": ("Timeline", "Symbols"),
+            "Rigging": ("Timeline", "Inspector"),
+            "Export": ("Timeline", "Inspector"),
+            "Drawing": ("Inspector", "Layers"),
+        }
+        switched = desktop.call_ok("desktop_switch_workspace", {"preset": preset})
+        state = desktop.call_ok("desktop_workspace_state")
+        assert switched["preset"] == state["preset"] == preset, (preset, switched, state["preset"])
+        for panel in panels[preset]:
+            assert switched[f"{panel.lower()}Visible"] and panel in state["visiblePanels"], (switched, state["visiblePanels"])
+        return state
 
-    sw_draw = desktop.call_ok("desktop_switch_workspace", {"preset": "Drawing"})
-    assert sw_draw["preset"] == "Drawing" and sw_draw["inspectorVisible"] is True and sw_draw["layersVisible"] is True, sw_draw
-    ws_draw = desktop.call_ok("desktop_workspace_state")
-    assert ws_draw["ptz"] == ws_before["ptz"] and ws_draw["frame"] == 12 and ws_draw["selectedLayerIds"] == [focus_id]
-    assert ws_draw["editing"] == {"definitionId": 4, "instancePath": [10, 20, 30, 40]}
-    desktop.call_ok("desktop_switch_workspace", {"preset": "Animation"})
+    ws_before = desktop.call_ok("desktop_workspace_state")
+    assert ws_before["frame"] == 12 and ws_before["tick"] == 12000, ws_before
+    assert ws_before["selectedLayerIds"] == [focus_id] and ws_before["editing"] == entered["editing"], ws_before
+    history_len = desktop.call_ok("desktop_history_status")["historyLen"]
+    for preset in ("Animation", "Rigging", "Export", "Drawing"):
+        state = switch_workspace(preset)
+        for key in ("documentId", "revision", "ptz", "frame", "tick", "selectedLayerIds", "editing"):
+            assert state[key] == ws_before[key], (preset, key, ws_before[key], state[key])
+        assert desktop.call_ok("desktop_history_status")["historyLen"] == history_len, preset
     exited = desktop.call_ok("desktop_symbol_scope", {"exit": True})
     assert exited["editing"] is None, exited["editing"]
-    print("[Step 8a-b] zh-CN locale active, dual-character breadcrumb/shared-instance/override state & Drawing<->Animation preset preservation verified")
+    print("[Step 8a-b] zh-CN, shared instances, overrides and preserved state across Animation, Rigging, Export and Drawing verified")
 
     # --- 8c. Chinese naming for layer, symbol definition, and timeline marker + save/reopen + MCP parity ---
     doc_now = wait_geometry_settled(mcp)
@@ -1062,6 +1068,7 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
     print(f"[Step 8c] Chinese UTF-8 layer ('{zh_layer_name}'), symbol ('{zh_sym_name}'), and marker ('{zh_marker_name}') preserved across GDD save/reopen and MCP reads")
 
     # --- 8d. Viewport 2-bone IK gizmo drag + Curve Editor CubicBezier easing + single-step undo/redo + GDD round-trip ---
+    switch_workspace("Rigging")
     # Add a 2-bone IK chain (`arm` -> `elbow` -> `wrist`, target params `aimX`/`aimY`) to definition 1.
     tl_ik = mcp.call_tool("read_timeline")
     rig_ik = json.loads(json.dumps(tl_ik["animation"]["definitions"]["1"]["rig"]))
@@ -1127,6 +1134,7 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
     assert doc_redone_ik["revision"] == doc_after_ik["revision"]
 
     # Curve editor: preview + single-undo commit of CubicBezier easing on `arm.rotation` segment 0 (0..12000).
+    switch_workspace("Animation")
     # Sample with IK disabled (`ikWeights: {"wrist": 0}`) so we observe the raw `arm.rotation` curve directly!
     ik_off = {"10": {"ikWeights": {"wrist": 0.0}}}
     rot_linear_mid = mcp.call_tool("sample_timeline", {"instanceId": 10, "tick": 6000, "rigs": ik_off})[0]["joints"]["arm"]["local"]["rotation"]
@@ -1193,6 +1201,7 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
 
     # --- 8e. Offline PNG/SVG sequence export from desktop & frame-by-frame parity with animation-render ---
     mcp.call_tool("open_document", {"path": str(SWING)})
+    switch_workspace("Export")
     doc_seq = wait_geometry_settled(mcp)
     # Bind concrete vector artwork to definition 1 slots so sequence PNG/SVG renders real visible paths.
     seq_art = mcp.call_tool(
@@ -1313,9 +1322,9 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
         )
         assert ar_run.returncode == 0, f"animation-render failed: {ar_run.stderr}"
         for offset, fidx in enumerate(range(11, 15)):
-            seq_svg_text = (svg_dir / f"frame-{fidx:06d}.svg").read_text(encoding="utf-8")
-            ar_svg_text = (ar_dir / f"frame-{offset:06d}.svg").read_text(encoding="utf-8")
-            assert seq_svg_text == ar_svg_text, f"SVG mismatch at frame {fidx}"
+            seq_svg = (svg_dir / f"frame-{fidx:06d}.svg").read_bytes()
+            ar_svg = (ar_dir / f"frame-{offset:06d}.svg").read_bytes()
+            assert seq_svg == ar_svg, f"SVG mismatch at frame {fidx}"
             seq_w, seq_h, seq_rgba = decode_png_rgba((png_dir / f"frame-{fidx:06d}.png").read_bytes())
             ar_w, ar_h, ar_rgba = decode_png_rgba((ar_dir / f"frame-{offset:06d}.png").read_bytes())
             assert (seq_w, seq_h) == (ar_w, ar_h) and seq_rgba == ar_rgba, f"PNG RGBA mismatch at frame {fidx}"

@@ -16,7 +16,8 @@ use graphite_editor::messages::input_mapper::utility_types::keyboard::ModifierKe
 use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPointerState, MouseKeys};
 use graphite_editor::messages::portfolio::document::overlays::animation_overlays::build_animation_overlays;
 use graphite_editor::messages::portfolio::document::overlays::utility_types::AnimationOverlayElement;
-use graphite_editor::messages::portfolio::utility_types::{PanelType, WorkspacePreset};
+use graphite_editor::messages::portfolio::utility_types::PanelType;
+use graphite_editor::messages::portfolio::workspace::DesktopWorkspace;
 use graphite_editor::messages::prelude::*;
 use graphite_editor::messages::tool::common_functionality::stroke_options::StrokeOptionsUpdate;
 use graphite_editor::messages::tool::tool_messages::freehand_tool::FreehandOptionsUpdate;
@@ -756,7 +757,7 @@ impl DesktopWrapper {
 					.collect();
 				let present_panels: Vec<PanelType> = all_panels.iter().copied().filter(|&panel| layout.is_panel_present(panel)).collect();
 				let mut state = serde_json::json!({
-					"preset": layout.preset,
+					"preset": layout.desktop_workspace(),
 					"focusDocument": layout.focus_document,
 					"visiblePanels": visible_panels,
 					"presentPanels": present_panels,
@@ -797,7 +798,7 @@ impl DesktopWrapper {
 				#[derive(Default, Deserialize)]
 				#[serde(rename_all = "camelCase", deny_unknown_fields)]
 				struct Args {
-					preset: Option<WorkspacePreset>,
+					preset: Option<DesktopWorkspace>,
 					#[serde(default)]
 					reset: bool,
 				}
@@ -805,7 +806,7 @@ impl DesktopWrapper {
 					serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_switch_workspace: {e}"))))?;
 				let mut messages = Vec::new();
 				if let Some(preset) = args.preset {
-					messages.extend(self.editor.handle_message(WorkspaceMessage::SwitchWorkspace { preset }));
+					messages.extend(self.editor.handle_message(WorkspaceMessage::SwitchDesktopWorkspace { preset }));
 				}
 				if args.reset {
 					messages.extend(self.editor.handle_message(WorkspaceMessage::ResetWorkspaceLayout));
@@ -832,7 +833,7 @@ impl DesktopWrapper {
 				};
 				Ok((
 					IpcDispatchOutcome::Immediate(serde_json::json!({
-						"preset": layout.preset,
+						"preset": layout.desktop_workspace(),
 						"timelineVisible": layout.is_panel_visible(PanelType::Timeline),
 						"symbolsVisible": layout.is_panel_visible(PanelType::Symbols),
 						"inspectorVisible": layout.is_panel_visible(PanelType::Inspector),

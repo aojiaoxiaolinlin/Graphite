@@ -1,77 +1,42 @@
 # Graphite 近期开发路线
 
-**下一个里程碑是完成“专业二维动画工作台”的视觉交互改版，并收拢上一轮剩余的视口骨骼/IK 操纵杆、离线序列导出与曲线编辑器，交付开箱可日常中文创作的桌面工具：** 画师打开双角色工程后，能直接定位当前帧、看清编辑路径与共享实例影响范围，在中文工作台内完成压感修帧、视口 IK 摆姿、曲线微调与 AI 同画布协作，并一键导出 G2DA 或离线图像序列。
+**2027-01-01 · 集成基线 `develop@843d1347c`（PR #44）**。第五阶段中文动画工作台已完成。第六阶段已合入四工作区、默认 egui 构建和播放器采样优化。[PR #45](https://github.com/aojiaoxiaolinlin/Graphite/pull/45)（AOJIAO-42）补齐四工作区 IPC，已通过 WSL2/Linux 实窗与跨端验收。Windows 原生 IPC 和输入法仍待实机验证。
 
-2026-12-31 按 `develop@314f350d6` 核对进度。截至目前（PR #20 ~ #31），已完成 egui 时间轴/元件库面板、视口洋葱皮与绑定覆盖层、MCP 动画协作、2-bone IK/换装/分层混合、矢量交点切割、egui 负载评估决策（**继续深耕 egui**），以及上一轮的前三项交付：**PR #29**（桌面打磨基础契约）、**PR #30**（CJK 系统字体回退、winit/egui IME 与中/英切换）和 **PR #31**（压感预览局部失效、洋葱皮相邻帧轮廓缓存与共享队列优化）。
+[长期路线](ROADMAP.md) · [桌面工作台设计](DESKTOP-UI-DESIGN.md) · [实施记录与复现命令](PROGRESS.md#第六阶段回归) · [动画创作](node-graph/rfcs/2d-animation.md) · [G2DA 格式](node-graph/rfcs/2d-animation-format.md)
 
-为避免 `feature/curve-editor` 在旧时间轴样式上重复返工，本页将上一轮尚未完成的三项任务（`rig-gizmos`、`sequence-export`、`curve-editor`）与已评审通过的 [桌面动画工作台设计](DESKTOP-UI-DESIGN.md) 合并为**两波并行 + 第 3 波统一集成**。[长期路线与设计原稿](ROADMAP.md) · [工作台设计评审](DESKTOP-UI-DESIGN.md) · [实施记录](PROGRESS.md)
+## 已交付的能力
 
-## 从哪里开始
-
-| 已有能力（截至 `develop@314f350d6`） | 下一步要接通的部分 |
-| --- | --- |
-| PR #29 / #30 已落地 IME 预编辑与提交桥接、系统 CJK 字体回退、中/英界面切换与偏好持久化，PR #31 已落地压感局部失效与洋葱皮缓存 | 在现有 `theme.rs` 与 `i18n.rs` 上演进统一的设计系统（语义色、等宽数字角色、原创图标、基础控件与工作区预设），保留 CJK 回退链与中英切换。[主题与字体](desktop/ui-egui/src/theme.rs) · [国际化](desktop/ui-egui/src/i18n.rs) |
-| 视口覆盖层已能绘制骨骼、挂点与插槽，PR #29 已合入关节旋转与 IK 目标的拖动事务契约 | 落地视口可拖拽的骨骼/IK 目标操纵杆，让画师直接在画布摆姿势并松手单步提交关键帧。[绑定覆盖层](editor/src/messages/portfolio/document/overlays/animation_overlays.rs) · [拖动契约](editor/src/messages/animation/contract.rs) |
-| 时间轴已支持精确 tick 拖动、嵌套子轨道、曝光区间编辑与 `Export G2DA…` | 先补齐离线 PNG/SVG 序列导出管线；待设计系统落地后，统一改版时间轴/元件库并接入曲线/缓动编辑器。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) · [元件面板](desktop/ui-egui/src/components/panels/symbols.rs) |
-| 桌面端已具备本地 MCP IPC 与共享文档历史事务 | 在新版工作台中提供跨工作区按需展开的 AI 协作面板，直观呈现修改范围、补间候选预览与确认/撤销。[桌面 IPC](desktop/src/mcp_ipc.rs) |
-
-## 第 1 波并行开发（立即启动，基于 `fork/develop @ 314f350d6`）
-
-本波三条分支文件边界清晰，不依赖新版主窗口布局，可并行推进；同时完成面向第 2 波的上游移植门禁评估。
-
-| 建议分支 | 来源 | 首个可交付结果 | 验收方式 |
-| --- | --- | --- | --- |
-| `feature/rig-gizmos` | 上一轮续做 | 视口骨骼/IK 交互操纵杆：在画布直接选中并拖拽关节角度或 2-bone IK 目标点，实时驱动蒙皮变形与洋葱皮预览，松手单步写入关键帧（复用 PR #29 事务契约） | 打开 `run-swing` 工程，在视口拖动 IK 目标摆出新挥剑姿势并松手，自动写入当前 tick 关键帧；一次撤销恢复原姿势；导出 G2DA 在 Bevy 中与视口一致。[绑定覆盖层](editor/src/messages/portfolio/document/overlays/animation_overlays.rs) |
-| `feature/sequence-export` | 上一轮续做 | 离线 PNG 序列与 SVG 序列导出管线（支持帧范围、分辨率缩放与透明背景），对照上游 PR #5341 交互参数；先在时间轴挂轻量入口，后续并入导出工作区 | 导出 `swing` 第 11~14 帧 PNG/SVG 序列，与 `animation-render` 离线渲染逐帧核对尺寸、曝光切换与透明通道；取消或路径非法时给出明确提示。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) |
-| `feature/design-system` | 工作台第 1～2 周 | **第 1 周**：用双角色挥剑工程完成视觉稿与 egui 播放栏/轨道/元件行原型评审，核查 `AnimationPanelState` 是否完整覆盖顶部面包屑字段。<br>**第 2 周**：在 PR #30 的 `theme.rs` / `i18n.rs` 上沉淀语义颜色、间距、等宽数字字体角色、原创 SVG 图标（复用 `icons.rs`）与基础控件规范 | 画师在原型中能独立说明“当前帧、编辑路径与受影响角色”；中英混排、100%–200% 缩放与窄窗口无方块字、无数字跳动、无截断；`egui_kittest` 覆盖控件状态与布局。[主题](desktop/ui-egui/src/theme.rs) · [图标](desktop/ui-egui/src/icons.rs) |
-
-**第 1 → 第 2 波门禁（上游移植决策）：** 在第 1 周原型评审后、启动第 2 波主窗口改造前，核对上游 PR #5340（移除 CEF、默认使用 egui）与 PR #5314（IME 与文本工具修复），决定先移植还是延后，避免在旧兼容壳与 `input.rs` 上叠加冲突。
-
-## 第 2 波并行开发（待 `feature/design-system` 合入后切出）
-
-全部基于新版设计系统落地，严格遵守 [工作台设计边界](DESKTOP-UI-DESIGN.md#实施边界)：通用面板不重写 `editor` 动态 `Layout` 结构，仅统一 egui 渲染表现。
-
-| 建议分支 | 首个可交付结果 | 验收方式 |
+| 阶段 | 画师与开发者可以做什么 | 验证依据 |
 | --- | --- | --- |
-| `feature/desktop-workspace` | 主窗口框架、顶部“元件路径 + 共享实例数 + 覆盖状态”面包屑（直接消费 `AnimationPanelState`）、面板停靠恢复与工作区预设（首批落地 **绘制** 与 **动画** 两种预设） | 旧用户布局可恢复，切换绘制/动画工作区保留画布视点、当前帧、选区与编辑路径；100%–200% 高 DPI 缩放与窗口拖动正常。[布局模型](editor/src/messages/portfolio/utility_types.rs) · [主窗口](desktop/ui-egui/src/components/window/main_window.rs) |
-| `feature/animation-workbench` | 基于新设计系统统一改版时间轴、元件库、播放栏、曝光区间与嵌套子轨道，并向曲线编辑器暴露统一的时间映射与轨道选区接口 | 在双角色 `swing` 工程中定位第 12 帧、区分共享定义与实例覆盖、编辑曝光与子轨道后撤销/重开一致；`egui_kittest` 覆盖命中与中英文关键截图。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) · [元件面板](desktop/ui-egui/src/components/panels/symbols.rs) |
-| `feature/curve-editor` | **上一轮续做（卸下公共样式职责）**：直接复用新设计系统与时间轴视图，支持展开连续通道查看/拖拽 `hold` / `linear` / `cubic_bezier` 关键帧与贝塞尔控制柄 | 在时间轴拖动 `arm` 旋转曲线控制柄，视口与导出 G2DA 的亚刻度采样即时响应；撤销/重做与保存重开一致；`egui_kittest` 覆盖曲线拖拽。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) |
-| `feature/ai-workbench` | 跨工作区按需展开的 AI 协作面板：展示 AI 修改范围、补间候选预览、接受/拒绝与历史定位，沿用桌面 MCP IPC 与 `Busy` / `StaleDocument` 事务契约 | 拖动期间 AI 写入返回 `Busy`，过期版本返回 `StaleDocument` 且新增零条历史；接受候选一次写入历史，桌面撤销与 MCP 重做一致。[桌面协作测试](tools/graphite-mcp/tests/e2e_desktop_ipc.py) |
+| 第五阶段 · PR #29–#35 | 切换中英文界面，在洋葱皮下压感修帧，拖动关节与双骨 IK 目标，调整贝塞尔缓动，输出 PNG / SVG 序列 | CJK 字体与预编辑、视口局部刷新、曲线亚帧采样、单步撤销与序列对照。[设计与上游评估](DESKTOP-UI-DESIGN.md#已发现的上游变化) |
+| 第五阶段 · PR #36–#41 | 在绘制和动画工作区识别当前元件、共享实例与覆盖范围，编辑曝光和嵌套时间轴，预览、接受或拒绝 AI 候选 | 桌面 IPC 第 1–8 步、呈现帧同步、Windows RTX 4080 三类负载复测。保留 egui，按实测继续优化。[压感修复](PROGRESS.md#pr-41--几何状态查询修复与三轮复测) |
+| 第六阶段 · PR #42 | 多角色共享一份 G2DA v1，独立控制时钟、风力、IK、换装和分层混合 | [播放器](animation-runtime/animation-player/tests/scratch.rs) 复用预热后的 `SampleScratch`，稳态采样 0 次堆分配。[Bevy](animation-bevy/tests/integration.rs) 覆盖 2 / 32 / 100 实体 |
+| 第六阶段 · PR #43 | 在绑定工作区检查关节、插槽和权重，在导出工作区选择片段、帧范围、尺寸与透明背景。四套布局独立保存 | [面板交互](desktop/ui-egui/src/components/panels/workbench/tests.rs) 与[工作区切换](desktop/ui-egui/src/components/window/main_window/workspace_bar/tests.rs)覆盖中英、窄窗口、高 DPI 和旧布局恢复 |
+| 第六阶段 · PR #44 | 首次准备资源后直接构建默认 egui 桌面。旧 `ui_egui` 命令可用，CEF 保留显式入口 | [桌面构建说明](desktop/README.md)。默认依赖树无 CEF，Web 继续使用 Svelte |
 
-## 第 3 波：全链路集成与基线收尾
+## 第六阶段待办 · Windows 节点上线后验收
 
-1. **完整中文桌面动画工作流联调。** 在中文新版工作台中打开双角色工程，使用 IME 命名元件与标记，验证顶部路径与共享定义/实例覆盖提示，在洋葱皮下压感重画一帧、用视口 IK 操纵杆摆姿、在曲线编辑器微调缓动、通过 AI 协作面板预览并接受一次局部修改，最后一键导出 G2DA 与 PNG/SVG 序列并在 Bevy 中核对。
-2. **软硬件环境性能复测。** 用 `egui_interaction_bench.py` 对比改版前后与 PR #31 优化效果（每类负载 3 轮），记录输入 P50/P95/P99、`>25 ms` 呈现间隔数、已呈现输入占比、面板耗时、共享队列等待与 RSS，分别建立软件渲染与硬件加速对照。
-3. **整理实施记录基线。** 在 [PROGRESS.md](PROGRESS.md) 补齐 PR #20 ~ #31 及本阶段各 PR 的基线索引、验收结果与复现命令，再滚动更新本页。
+两项均在 `backlog`。从届时最新的 `develop` 分支分别实施，在 Windows 本机记录构建命令、系统环境和测试结果。PR #41 使用临时回环做性能测量，不能据此判定原生通道已交付。WSL2 的中文存取测试也无法验证 Windows 候选窗。
+
+| 专项 | 剩余工作 | 验收条件 |
+| --- | --- | --- |
+| AOJIAO-44 · `feature/windows-native-ipc` | 为桌面和 `graphite-mcp --connect` 接通 Windows 本地回环、端点发现与重连，保留 Unix 套接字。适配桌面验收和交互压测脚本 | 实机验证连接、发现、重连及 `Busy` / `StaleDocument` 一致性，跑通桌面与 MCP 测试及 IPC 第 1–7 步，复核 Linux 现有路径 |
+| AOJIAO-41 · `feature/default-egui-and-ime-polish` | 在 PR #44 已切换的默认构建上，选择性移植上游 [PR #5314](https://github.com/GraphiteEditor/Graphite/pull/5314) 的 IME 与修饰键修复 | Windows 实测默认 egui 启动，在面板和画布输入中文，检查预编辑下划线、提交与取消、焦点切换、修饰键同步、快捷键抑制和不同缩放下的候选窗位置 |
 
 ## 共同验收场景
 
-在保留既有双角色 `swing` / `run-swing` 跨端验收（[acceptance.py](animation-bevy/acceptance.py)）零退化前提下，统一核对以下五项验收：
+- **同画布协作**。运行[桌面 IPC 验收](tools/graphite-mcp/tests/e2e_desktop_ipc.py)。拖动期间阻止并发写入，旧版本被拒，接受候选只提交一次。重放、撤销和重做与画布呈现一致。
+- **四工作区**。在双角色 `swing` 第 12 帧进入嵌套元件，轮换绘制、动画、绑定和导出。检查器和时间轴随布局变化，文档版本、视点、帧、选区、元件路径与撤销历史保持不变。中文图层、元件和标记保存重开后可读。
+- **序列与跨端**。指定 `ANIMATION_RENDER_BIN`，将第 11–14 帧 PNG RGBA 逐像素、SVG 逐字节对照。用[同源工程](animation-bevy/acceptance.py)比较编辑器、独立播放器与 Bevy 的 `swing` / `run+swing`，剑尖和轮廓误差均须小于 0.5 px。保持 `animation-runtime` 零 Bevy 依赖。
 
-| 场景 | 预期结果 |
-| --- | --- |
-| 范围辨识与工作区体验 | 画师打开双角色工程后能独立判断当前帧、编辑路径、共享定义与实例覆盖；切换绘制/动画工作区保留视点与选区，旧布局可恢复 |
-| 中文显示、输入与高 DPI | 中英切换即时生效且重开保留；IME 命名图层、元件、标记及编辑画布文字无方块字、无数字抖动、无截断；100%–200% 缩放清晰 |
-| 压感、洋葱皮与时间轴性能回归 | 运行 `egui_interaction_bench.py`（三类负载各 3 轮），验证 PR #31 优化与新版工作台无性能退化，输入延迟 P95 与掉帧数较 `develop@0ec6f23dd` 持续改善 |
-| 视口 IK 摆姿 + 曲线缓动 + AI 协作 | 视口拖拽 IK 与曲线控制柄预览连续、松手单步提交、一次撤销复原；AI 协作 `Busy`/`StaleDocument` 与幂等重放行为准确；导出 G2DA 后跨端误差仍严格 `< 0.5 px` |
-| 离线序列导出一致性 | 导出指定帧范围的 PNG 与 SVG 序列，帧范围、尺寸、曝光换画、遮挡顺序与透明通道与 `animation-render` 离线结果一致 |
+## 下一阶段候选方向
+
+以下方向待排期，先用同一份双角色工程评估收益。
+
+1. **绑定与导出预览**。让检查器同时预览嵌套实例、分层混合与换装，逐帧对照导出的挂点和遮挡顺序。评估非整数帧率及未对齐步长的序列输出。
+2. **画师试用**。记录从定位第 12 帧、辨认共享范围到修帧导出的耗时、误改实例和撤销次数，优先改进最易误操作的入口。[试用方案](DESKTOP-UI-DESIGN.md)
+3. **播放与协作性能**。复查 PR #41 播放并发 MCP 的偶发长间隔，补测展开 AI 预览时的输入延迟。用 2 / 32 / 100 实体分别观察播放器采样、Bevy 网格更新和常驻内存。
 
 ## 分支与工作目录
 
-`origin` 指向 Graphite 官方仓库，`fork` 指向本项目。`master` 跟踪上游，`develop` 汇集已验收功能。功能、修复、实验和发布准备分别使用 `feature/*`、`fix/*`、`experiment/*` 和 `release/*`。现有 `agent/*` 任务分支也可直接向 `develop` 提交 PR。
-
-各波并行任务从对应 `fork/develop` 提交起步，使用独立 Git worktree 和独立的 `CARGO_TARGET_DIR`（主工作区、运行时、`animation-bevy` 分别隔离缓存），合入后及时清理临时 worktree 缓存目录，避免磁盘膨胀。
-
-```sh
-git fetch fork develop
-git worktree add --no-track -b feature/rig-gizmos ../Graphite-RigGizmos fork/develop
-git worktree add --no-track -b feature/sequence-export ../Graphite-SequenceExport fork/develop
-git worktree add --no-track -b feature/design-system ../Graphite-DesignSystem fork/develop
-```
-
-日常回归基线（合入 `develop` 前按涉及范围运行）：
-- 主工作区编辑器与导出：`cargo test --locked -p document-format -p graphite-editor --lib`、`cargo test --locked -p graphite-animation-export`、`cargo test --locked -p graphite-mcp`
-- [桌面端与 egui 面板](desktop/README.md)先运行 `cargo test --locked -p graphite-desktop -p graphite-desktop-ui-egui`，再用 `cargo build --locked -p graphite-desktop -p graphite-mcp` 构建两个程序，运行 `python3 tools/graphite-mcp/tests/e2e_desktop_ipc.py`。
-- 交互性能基准按 `python3 -B tools/graphite-mcp/tests/egui_interaction_bench.py --help` 中的命令启用采集，传入 `run-swing.graphite` 工程。
-- 独立运行时与零依赖检查：在 `animation-runtime/` 运行 `cargo test --workspace --locked` 并确认 `cargo tree --workspace` 中无 Bevy
-- 跨端全量验收：`python3 animation-bevy/acceptance.py`
+`master` 跟踪上游，功能分支从本项目的 `develop` 切出，经 PR 审核合入 `develop`。各任务使用独立工作目录和 Cargo 缓存，分开主工作区与动画工作区，验收交付后只清理本任务缓存。Windows 编译产物放在 `D:\graphite_target` 下。
