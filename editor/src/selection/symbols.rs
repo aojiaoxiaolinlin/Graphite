@@ -178,6 +178,26 @@ fn definition<'a>(animation: &'a Animation, id: &str) -> Result<(DefinitionId, &
 	Ok((key, animation.definitions.get(&key).ok_or_else(missing)?))
 }
 
+impl DocumentMessageHandler {
+	/// Keep the local opacity node and its serialized override in one transaction.
+	/// Restoring a root leaves timing overrides on its descendants intact.
+	pub(crate) fn set_symbol_opacity(&mut self, instance: InstanceId, opacity: Option<f64>) -> Result<(), SelectionError> {
+		SymbolOperation::EditInstance {
+			instance_id: instance.0.to_string(),
+			transform: None,
+			opacity: Some(opacity.unwrap_or(1.)),
+		}
+		.apply(self, false, &mut Vec::new())?;
+		if opacity.is_none()
+			&& let Some(instance) = self.animation.instances.get_mut(&instance)
+		{
+			instance.opacity = None;
+			instance.overrides.parameters.clear();
+		}
+		Ok(())
+	}
+}
+
 impl SymbolOperation {
 	fn apply(&self, document: &mut DocumentMessageHandler, geometry_pending: bool, messages: &mut Vec<Message>) -> Result<IdempotentRecord, SelectionError> {
 		let network = &mut document.network_interface;

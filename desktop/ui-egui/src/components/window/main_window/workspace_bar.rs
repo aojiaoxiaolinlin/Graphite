@@ -1,4 +1,5 @@
 use crate::components::editor::Cx;
+use crate::components::{panels::symbols, workflow};
 use crate::i18n::{Locale, context_locale, translate};
 use crate::icons::WorkbenchIcon;
 use crate::theme::{controls, tokens, with_alpha};
@@ -6,36 +7,15 @@ use egui::{Color32, FontId, Frame, Margin, Rect, Response, RichText, Role, Scrol
 use graphite_editor::messages::animation::AnimationMessage;
 use graphite_editor::messages::animation::panel::{AnimationPanelState, DefinitionId, InstanceId, SymbolInstanceEntry};
 use graphite_editor::messages::animation::view::SymbolEditPath;
+#[cfg(test)]
 use graphite_editor::messages::portfolio::workspace::DesktopWorkspace;
 use graphite_editor::messages::prelude::{Message, WorkspaceMessage};
-use std::collections::BTreeMap;
 
 #[cfg(test)]
 mod tests;
 
-/// Each placement occurs once for every occurrence of its parent. Memoize counts up the
-/// definition DAG to avoid expanding every path through a shared subtree.
 fn scene_count(panel: &AnimationPanelState, target: DefinitionId) -> usize {
-	fn count(definition: DefinitionId, parents: &BTreeMap<DefinitionId, Vec<Option<DefinitionId>>>, counts: &mut BTreeMap<DefinitionId, usize>) -> usize {
-		if let Some(&total) = counts.get(&definition) {
-			return total;
-		}
-		counts.insert(definition, 0);
-		let total = parents
-			.get(&definition)
-			.into_iter()
-			.flatten()
-			.map(|parent| parent.map_or(1, |id| count(id, parents, counts)))
-			.fold(0, usize::saturating_add);
-		counts.insert(definition, total);
-		total
-	}
-
-	let mut parents = BTreeMap::new();
-	for instance in &panel.instances {
-		parents.entry(instance.definition_id).or_insert_with(Vec::new).push(instance.parent_definition_id);
-	}
-	count(target, &parents, &mut BTreeMap::new())
+	symbols::scene_counts(panel).get(&target).copied().unwrap_or(0)
 }
 
 fn instance(panel: &AnimationPanelState, id: InstanceId) -> Option<&SymbolInstanceEntry> {
@@ -75,14 +55,11 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx) -> Rect {
 			ScrollArea::vertical().max_height(4. * tokens::TOOLBAR_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
 				ui.horizontal_wrapped(|ui| {
 					let current = portfolio.panel_layout.desktop_workspace();
-					for (preset, key) in [
-						(DesktopWorkspace::Drawing, "workspace.drawing"),
-						(DesktopWorkspace::Animation, "workspace.animation"),
-						(DesktopWorkspace::Rigging, "workspace.rigging"),
-						(DesktopWorkspace::Export, "workspace.export"),
-					] {
+					for (preset, key, shortcut) in workflow::PRESETS {
 						let active = current == preset;
-						if controls::compact_button(ui, translate(locale, key), active).clicked() && !active {
+						let button = controls::compact_button(ui, translate(locale, key), active).on_hover_text(format!("{} · Shift+{}", translate(locale, key), shortcut.name()));
+						workflow::preset_menu(&button, current, cx.commands);
+						if button.clicked() && !active {
 							cx.commands.push(WorkspaceMessage::SwitchDesktopWorkspace { preset }.into());
 						}
 					}
@@ -127,7 +104,7 @@ fn breadcrumb(ui: &mut Ui, commands: &mut Vec<Message>, panel: &AnimationPanelSt
 			.iter()
 			.find(|d| d.definition_id == edit.definition_id)
 			.map_or(translate(locale, "symbols.symbol_fallback"), |d| d.name.as_str());
-		crumb(ui, name, Crumb::Current);
+		symbols::symbol_menu(&crumb(ui, name, Crumb::Current), commands, panel, edit);
 	}
 	for (index, &id) in edit.instance_path.iter().enumerate() {
 		let Some(entry) = instance(panel, id) else { return };
@@ -145,19 +122,35 @@ fn breadcrumb(ui: &mut Ui, commands: &mut Vec<Message>, panel: &AnimationPanelSt
 			entry.definition_name.clone()
 		};
 		let current = index + 1 == edit.instance_path.len();
-		if crumb(ui, &name, if current { Crumb::Current } else { Crumb::Ancestor }).clicked() {
-			let path = SymbolEditPath {
-				definition_id: entry.definition_id,
-				instance_path: edit.instance_path[..=index].to_vec(),
-			};
+		let part = crumb(ui, &name, if current { Crumb::Current } else { Crumb::Ancestor });
+		let path = SymbolEditPath {
+			definition_id: entry.definition_id,
+			instance_path: edit.instance_path[..=index].to_vec(),
+		};
+		symbols::symbol_menu(&part, commands, panel, &path);
+		if !current && part.clicked() {
 			commands.push(AnimationMessage::EnterSymbolEdit { document_id, path }.into());
 		}
 	}
 
+	if controls::compact_button(ui, translate(locale, "symbols.parent"), false)
+		.on_hover_text(workflow::PARENT.name())
+		.clicked()
+	{
+		commands.push(AnimationMessage::ReturnToParent { document_id }.into());
+	}
 	let total = scene_count(panel, edit.definition_id);
 	let label = format!("{} × {total}", translate(locale, "workbench.shared"));
+	let mut scope = |ui: &mut Ui, kind| {
+		let badge = crumb(ui, &label, kind);
+		if total > 1 {
+			ui.painter().rect_stroke(badge.rect, tokens::RADIUS_MD, egui::Stroke::new(1., tokens::SHARED), egui::StrokeKind::Inside);
+		}
+		symbols::symbol_menu(&badge, commands, panel, edit);
+		badge.on_hover_text(translate(locale, "symbols.edit_shared").replace("{count}", &total.to_string()))
+	};
 	if edit.instance_path.is_empty() {
-		crumb(ui, &label, Crumb::Status(tokens::SHARED));
+		scope(ui, Crumb::Status(tokens::SHARED));
 		return;
 	}
 	let Some((status, color)) = instance_status(panel, &edit.instance_path, locale) else { return };
@@ -167,14 +160,16 @@ fn breadcrumb(ui: &mut Ui, commands: &mut Vec<Message>, panel: &AnimationPanelSt
 	if width > ui.available_size_before_wrap().x && width <= ui.max_rect().width() {
 		ui.end_row();
 	}
-	if crumb(ui, &label, Crumb::Shared).on_hover_text(translate(locale, "workspace.edit_definition")).clicked() {
+	if scope(ui, Crumb::Shared).clicked() {
 		let path = SymbolEditPath {
 			definition_id: edit.definition_id,
 			instance_path: Vec::new(),
 		};
 		commands.push(AnimationMessage::EnterSymbolEdit { document_id, path }.into());
 	}
-	crumb(ui, &status, Crumb::Status(color));
+	let indicator = crumb(ui, &status, Crumb::Status(color));
+	symbols::symbol_menu(&indicator, commands, panel, edit);
+	symbols::restore_button(ui, commands, panel, edit);
 }
 
 enum Crumb {
@@ -197,7 +192,8 @@ fn crumb(ui: &mut Ui, name: &str, kind: Crumb) -> Response {
 	let text = ui
 		.painter()
 		.layout(name.into(), FontId::proportional(size), color, (ui.max_rect().width() - 2. * tokens::SPACE_SM).max(1.));
-	let (role, sense) = if clickable { (Role::Button, Sense::click()) } else { (Role::Label, Sense::hover()) };
+	let role = if clickable { Role::Button } else { Role::Label };
+	let sense = Sense::click();
 	let size = vec2(text.size().x + 2. * tokens::SPACE_SM, (text.size().y + tokens::SPACE_XS).max(tokens::ROW_HEIGHT));
 	let (rect, response) = ui.allocate_exact_size(size, sense);
 	response.widget_info(|| WidgetInfo::labeled(role, ui.is_enabled(), name));

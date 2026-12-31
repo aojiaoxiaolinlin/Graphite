@@ -5,7 +5,8 @@ use super::{panel_subdivision, status_bar, title_bar};
 use crate::components::editor::{self, Cx};
 use crate::components::floating_menus::{context_menu, dialog, tooltip};
 use crate::components::layout::atoms;
-use crate::components::panels::ai_workbench;
+use crate::components::panels::{ai_workbench, symbols};
+use crate::components::workflow;
 use crate::theme::{self, *};
 use egui::class::Classes;
 use egui::widget_style::{AtomLayoutStyle, StyleArgs, WidgetState, WidgetStyle};
@@ -65,6 +66,7 @@ fn container<'a>(style: &AtomLayoutStyle, width: f32, title_bar_height: f32, sta
 }
 
 pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
+	let blocked = workflow::input_blocked(ui);
 	let window = ui.max_rect();
 	let style: MainWindowStyle = theme::style(ui, &Classes::default(), WidgetState::Noninteractive);
 
@@ -111,6 +113,10 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 
 	if cx.stores.dialog.visible {
 		dialog::show(ui, cx);
+	}
+	symbols::override_dialog(ui, cx);
+	if !blocked {
+		workflow::shortcuts(ui, cx);
 	}
 	tooltip::show(ui, cx);
 	release_candidate_expiry::show(ui);

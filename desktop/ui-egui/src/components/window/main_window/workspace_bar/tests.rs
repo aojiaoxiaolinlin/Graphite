@@ -308,3 +308,209 @@ fn timeline_curve_selection_survives_unmount_and_redocking() {
 		}
 	}
 }
+
+#[test]
+fn artist_workflow_shortcuts_and_breadcrumb_menus_at_each_scale() {
+	use egui::Key;
+	let mut h = window(true);
+	h.set_size(vec2(480., 840.));
+	h.state_mut().stores.portfolio.animation_views.get_mut(&DOC).unwrap().tick = 4000;
+	h.state_mut().stores.portfolio.panel_layout.switch_desktop_workspace(DesktopWorkspace::Export).unwrap();
+	for &locale in Locale::ALL {
+		i18n::set_context_locale(&h.ctx, locale);
+		for scale in [1., 1.25, 1.5, 2.] {
+			h.set_pixels_per_point(scale);
+			h.step();
+			h.run();
+			for (preset, _, key) in workflow::PRESETS {
+				h.state_mut().commands.clear();
+				h.key_press_modifiers(Modifiers::SHIFT, key);
+				h.run();
+				assert_eq!(h.state().commands, [Message::from(WorkspaceMessage::SwitchDesktopWorkspace { preset })]);
+				h.state_mut().stores.portfolio.panel_layout.switch_desktop_workspace(preset).unwrap();
+				h.step();
+				h.run();
+			}
+			let mut options = h.state().stores.portfolio.animation_views[&DOC].options.clone();
+			options.onion_skin.enabled = true;
+			for (key, command) in [
+				(Key::F5, AnimationMessage::ToggleLivePreview),
+				(Key::F6, AnimationMessage::SetTick { tick: 3000 }),
+				(Key::F7, AnimationMessage::SetTick { tick: 5000 }),
+				(Key::F8, AnimationMessage::SetView { document_id: DOC, options }),
+				(Key::F9, AnimationMessage::ReturnToParent { document_id: DOC }),
+			] {
+				h.state_mut().commands.clear();
+				h.key_press(key);
+				h.run();
+				assert_eq!(h.state().commands, [Message::from(command)], "{key:?} {locale:?} {scale}");
+			}
+			h.state_mut().commands.clear();
+			h.get_by_label("glow").click_secondary();
+			h.run();
+			let locate = h.get_by_label(translate(locale, "symbols.locate"));
+			assert!(locate.rect().right() <= 480.);
+			locate.click();
+			h.run();
+			assert_eq!(
+				h.state().commands,
+				[
+					AnimationMessage::EnterSymbolEdit {
+						document_id: DOC,
+						path: path(1, &[10])
+					}
+					.into(),
+					WorkspaceMessage::SwitchDesktopWorkspace { preset: DesktopWorkspace::Animation }.into(),
+				]
+			);
+		}
+	}
+}
+
+#[test]
+fn artist_workflow_blocks_every_key_in_text_and_preedit_including_commit_pass() {
+	use egui::{ImeEvent, Key};
+	let mut editor = window(true);
+	let state = std::mem::take(editor.state_mut());
+	let mut h = Harness::builder()
+		.with_size(vec2(420., 200.))
+		.with_context_setup(|ctx| ctx.set_fonts(theme::font_definitions()))
+		.build_ui_state(
+			|ui, (editor, text, focus): &mut (Editor, String, bool)| {
+				let blocked = workflow::input_blocked(ui);
+				let label = ui.label("Marker");
+				let response = ui.text_edit_singleline(text).labelled_by(label.id);
+				if *focus {
+					response.request_focus();
+				} else {
+					response.surrender_focus();
+				}
+				if !blocked {
+					workflow::shortcuts(
+						ui,
+						&mut Cx {
+							stores: &mut editor.stores,
+							commands: &mut editor.commands,
+						},
+					);
+				}
+			},
+			(state, String::new(), true),
+		);
+	h.run();
+	h.state_mut().0.commands.clear();
+	let keys = || {
+		workflow::PRESETS
+			.into_iter()
+			.map(|(_, _, key)| (Modifiers::SHIFT, key))
+			.chain([Key::F5, Key::F6, Key::F7, Key::F8, Key::F9].map(|key| (Modifiers::NONE, key)))
+	};
+	for (modifiers, key) in keys() {
+		h.key_press_modifiers(modifiers, key);
+		h.run();
+	}
+	assert!(h.ctx.text_edit_focused());
+	assert!(h.state().0.commands.is_empty());
+	h.state_mut().2 = false;
+	h.step();
+	h.input_mut().events.push(Event::Ime(ImeEvent::Preedit {
+		text: "剑".into(),
+		active_range_chars: None,
+	}));
+	h.step();
+	for (modifiers, key) in keys() {
+		h.key_press_modifiers(modifiers, key);
+		h.run();
+	}
+	h.input_mut().events.push(Event::Ime(ImeEvent::Commit("剑".into())));
+	h.key_press(Key::F5);
+	h.run();
+	assert!(h.state().0.commands.is_empty());
+	h.key_press(Key::F5);
+	h.run();
+	assert_eq!(h.state().0.commands, [Message::from(AnimationMessage::ToggleLivePreview)]);
+}
+
+#[test]
+fn artist_workflow_override_modal_and_restore_are_scoped_to_the_selected_actor() {
+	use graphite_editor::messages::animation::view::InstanceEdit;
+	let mut h = window(true);
+	h.run();
+	h.get_by_label("glow").click_secondary();
+	h.run();
+	h.get_by_label("Edit this instance only").click();
+	h.run();
+	h.get_by_label("Apply override");
+	h.state_mut().commands.clear();
+	h.key_press(egui::Key::F5);
+	h.run();
+	assert!(h.state().commands.is_empty(), "{:?}", h.state().commands);
+	h.get_by_label("Apply override").click();
+	h.run();
+	let edit = |edit| {
+		Message::from(AnimationMessage::EditInstance {
+			document_id: DOC,
+			revision: String::new(),
+			path: path(4, &[10, 20, 30, 40]),
+			edit,
+		})
+	};
+	assert_eq!(h.state().commands, [edit(InstanceEdit::Offset(0))]);
+	h.state_mut().commands.clear();
+	h.get_by_label("Restore inheritance").click();
+	h.run();
+	assert_eq!(h.state().commands, [edit(InstanceEdit::Restore)]);
+}
+
+#[test]
+fn artist_workflow_frame_12_shared_scope_redraw_and_undo_in_the_main_window() {
+	use crate::components::panels::timeline::swing_panel;
+	use graphite_editor::messages::prelude::DocumentMessage;
+	let mut h = window(true);
+	h.set_size(vec2(1280., 1120.));
+	let store = &mut h.state_mut().stores.portfolio;
+	store.panel_layout.switch_desktop_workspace(DesktopWorkspace::Animation).unwrap();
+	store.animation_panels.insert(DOC, Box::new(swing_panel()));
+	let view = store.animation_views.get_mut(&DOC).unwrap();
+	view.options = AnimationViewOptions {
+		clip_id: Some(ClipId(101)),
+		..Default::default()
+	};
+	view.tick = 11000;
+	h.step();
+	h.run();
+	h.state_mut().commands.clear();
+	h.key_press(egui::Key::F7);
+	h.run();
+	assert_eq!(h.state().commands, [Message::from(AnimationMessage::SetTick { tick: 12000 })]);
+	// Apply the playhead notification, as the desktop bridge does.
+	h.state_mut().stores.portfolio.animation_views.get_mut(&DOC).unwrap().tick = 12000;
+	h.step();
+	h.run();
+	assert!(h.query_all_by_label("F12").count() >= 2);
+	h.get_by_label("sword · Shared definition × 2");
+	h.get_by_label("character #11 · Instance override");
+	h.state_mut().commands.clear();
+	h.get_by_label("armArt · smear").click_secondary();
+	h.run();
+	h.key_press(egui::Key::F6);
+	h.run();
+	assert!(h.state().commands.is_empty());
+	h.get_by_label("Redraw F12 · redrawn").click();
+	h.run();
+	h.get_by_label("Undo").click();
+	h.run();
+	assert_eq!(
+		h.state().commands,
+		[
+			AnimationMessage::RedrawFrame {
+				clip_id: ClipId(101),
+				slot: "armArt".into(),
+				tick: 12000,
+				attachment: "redrawn".into()
+			}
+			.into(),
+			DocumentMessage::Undo.into(),
+		]
+	);
+}

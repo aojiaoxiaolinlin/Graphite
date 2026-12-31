@@ -51,6 +51,15 @@ pub struct SymbolEditPath {
 	pub instance_path: Vec<InstanceId>,
 }
 
+/// A root owns its own opacity and parameters. Nested timing overrides live on
+/// that root, indexed by the path below it, never on a shared child placement.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum InstanceEdit {
+	Opacity(f64),
+	Offset(i32),
+	Restore,
+}
+
 impl SymbolEditPath {
 	pub(crate) fn valid(&self, animation: &Animation) -> bool {
 		let mut parent = None;

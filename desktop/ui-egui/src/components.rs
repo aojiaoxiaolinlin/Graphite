@@ -5,3 +5,4 @@ pub(crate) mod panels;
 pub(crate) mod views;
 pub(crate) mod widgets;
 pub(crate) mod window;
+pub(crate) mod workflow;

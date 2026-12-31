@@ -379,6 +379,33 @@ async fn timeline_panel_scrub_redraw_undo_and_shared_symbol_sync() {
 	let after_bounds = bounds_of(&sword_editor);
 	assert_eq!(after_bounds[0], [before_bounds[0][0], before_bounds[0][1] - 20.]);
 	assert_eq!(after_bounds[1], [before_bounds[1][0], before_bounds[1][1] - 20.]);
+
+	// Root overrides on artwork must update both the graph and the serialized instance.
+	use crate::messages::animation::view::InstanceEdit;
+	let left_id = InstanceId(left.refs["instanceId"].parse().unwrap());
+	let layer_opacity = |editor: &EditorTestUtils| {
+		let layers = editor.editor.document_snapshot().unwrap().layers;
+		[&left, &right].map(|out| layers.iter().find(|layer| layer.id == out.created_layer_ids[0]).unwrap().opacity.unwrap_or(1.))
+	};
+	for (edit, expected) in [(InstanceEdit::Opacity(0.35), Some(0.35)), (InstanceEdit::Restore, None)] {
+		let document_id = sword_editor.editor.dispatcher.message_handlers.portfolio_message_handler.active_document_id().unwrap();
+		sword_editor
+			.handle_message(AnimationMessage::EditInstance {
+				document_id,
+				revision: sword_editor.active_document().current_hash().to_string(),
+				path: SymbolEditPath {
+					definition_id: DefinitionId(def_id.parse().unwrap()),
+					instance_path: vec![left_id],
+				},
+				edit,
+			})
+			.await;
+		assert_eq!(layer_opacity(&sword_editor), [expected.unwrap_or(1.), 1.]);
+		assert_eq!(sword_editor.active_document().animation.instances[&left_id].opacity, expected);
+	}
+	sword_editor.handle_message(DocumentMessage::Undo).await;
+	assert_eq!(layer_opacity(&sword_editor), [0.35, 1.]);
+	assert_eq!(sword_editor.active_document().animation.instances[&left_id].opacity, Some(0.35));
 }
 
 #[tokio::test]
@@ -486,4 +513,97 @@ async fn curve_editor_bezier_preview_commit_subtick_undo_redo_and_gdd_round_trip
 	reopened.dispatch(AnimationMessage::SetFrameIndex { frame: 6.5 });
 	let reopened_sub_tick = sample(&reopened, 10, None)[0].joints["arm"].local.rotation;
 	assert!((reopened_sub_tick - sub_tick_rot).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn artist_workflow_isolates_instance_offsets_and_undo_restores_exact_spans() {
+	use crate::messages::animation::view::{InstanceEdit, SymbolEditPath};
+	use document_format::animation::DefinitionId;
+	let mut editor = open_project(SWING.to_vec());
+	let document_id = editor.editor.dispatcher.message_handlers.portfolio_message_handler.active_document_id().unwrap();
+	editor.dispatch(AnimationMessage::SetTick { tick: 12_000 });
+	let initial = editor.active_document().animation.clone();
+	let path = SymbolEditPath {
+		definition_id: DefinitionId(4),
+		instance_path: vec![InstanceId(10), InstanceId(20), InstanceId(30), InstanceId(40)],
+	};
+	let apply = |editor: &EditorTestUtils, edit| AnimationMessage::EditInstance {
+		document_id,
+		revision: editor.active_document().current_hash().to_string(),
+		path: path.clone(),
+		edit,
+	};
+	let stale = apply(&editor, InstanceEdit::Offset(777));
+	editor.handle_message(apply(&editor, InstanceEdit::Offset(0))).await;
+	assert_eq!(sample(&editor, 10, None)[3].tick, 4000.);
+	assert_eq!(sample(&editor, 11, None)[3].tick, 5000.);
+	let overridden = editor.active_document().animation.clone();
+	editor.handle_message(stale).await;
+	assert_eq!(editor.active_document().animation, overridden);
+	editor.handle_message(apply(&editor, InstanceEdit::Restore)).await;
+	assert_eq!(editor.active_document().animation, initial);
+	editor.handle_message(DocumentMessage::Undo).await;
+	assert_eq!(editor.active_document().animation, overridden);
+	editor.handle_message(DocumentMessage::Undo).await;
+	assert_eq!(editor.active_document().animation, initial);
+	for (start, end) in [(13000, 14000), (12000, 15000)] {
+		editor
+			.handle_message(AnimationMessage::SetExposure {
+				clip_id: ClipId(101),
+				slot: "armArt".into(),
+				start,
+				end,
+				attachment: Some("smear".into()),
+			})
+			.await;
+		let spans = &editor.active_document().animation.clips[&ClipId(101)].timeline.exposures;
+		assert_eq!(spans.len(), if start == 13000 { 2 } else { 1 });
+		assert_eq!(spans.last().unwrap().end, end);
+		editor.handle_message(DocumentMessage::Undo).await;
+		assert_eq!(editor.active_document().animation, initial);
+	}
+}
+
+#[tokio::test]
+async fn artist_workflow_parent_restores_view_selection_and_original_clip() {
+	use crate::messages::animation::view::{AnimationViewOptions, SymbolEditPath};
+	use document_format::animation::DefinitionId;
+	let mut editor = open_project(SWING.to_vec());
+	editor.draw_rect(1., 2., 40., 50.).await;
+	let document_id = editor.editor.dispatcher.message_handlers.portfolio_message_handler.active_document_id().unwrap();
+	let selection = |editor: &EditorTestUtils| editor.active_document().network_interface.selected_nodes().selected_nodes().copied().collect::<Vec<_>>();
+	let original_selection = selection(&editor);
+	assert!(!original_selection.is_empty());
+	let scene = editor.active_document().document_ptz;
+	let clip_id = Some(ClipId(103));
+	editor.dispatch(AnimationMessage::SetView {
+		document_id,
+		options: AnimationViewOptions { clip_id, ..Default::default() },
+	});
+	let parent = SymbolEditPath {
+		definition_id: DefinitionId(1),
+		instance_path: vec![InstanceId(10)],
+	};
+	editor.dispatch(AnimationMessage::EnterSymbolEdit { document_id, path: parent.clone() });
+	editor.active_document_mut().document_ptz.pan.x += 53.;
+	let parent_ptz = editor.active_document().document_ptz;
+	editor.dispatch(AnimationMessage::EnterSymbolEdit {
+		document_id,
+		path: SymbolEditPath {
+			definition_id: DefinitionId(2),
+			instance_path: vec![InstanceId(10), InstanceId(20)],
+		},
+	});
+	editor.dispatch(NodeGraphMessage::SelectedNodesSet { nodes: vec![] });
+	editor.active_document_mut().document_ptz.pan.y -= 150.;
+	assert!(selection(&editor).is_empty());
+	editor.dispatch(AnimationMessage::ReturnToParent { document_id });
+	assert_eq!(editor.active_document().document_ptz, parent_ptz);
+	assert_eq!(selection(&editor), original_selection);
+	let options = |editor: &EditorTestUtils| editor.editor.dispatcher.message_handlers.animation_message_handler.view_options(document_id);
+	assert_eq!(options(&editor).editing, Some(parent));
+	editor.dispatch(AnimationMessage::ReturnToParent { document_id });
+	assert_eq!(editor.active_document().document_ptz, scene);
+	assert_eq!(options(&editor).clip_id, clip_id);
+	assert_eq!(options(&editor).editing, None);
 }
