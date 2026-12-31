@@ -122,37 +122,124 @@ impl Operation {
 				}
 			}
 			Self::RedrawFrame { clip_id, slot, tick, attachment } => {
-				let tick = u32::try_from(*tick).map_err(|_| TimeError::OutOfRange(*tick))?;
-				let clip = animation.clips.get_mut(clip_id).ok_or_else(|| TimelineError::reference("clip", clip_id.0))?;
-				let step = animation.timebase.ticks_per_frame();
-				let start = tick - tick % step;
-				let end = start.saturating_add(step).min(clip.duration.get());
-				let spans = &mut clip.timeline.exposures;
-				let index = spans
-					.iter()
-					.position(|span| span.slot == *slot && (span.start..span.end).contains(&tick))
-					.ok_or_else(|| TimelineError::Exposure {
-						clip: *clip_id,
-						slot: slot.clone(),
-						start,
-						end,
-					})?;
-				let original = spans.remove(index);
-				let start = start.max(original.start);
-				let end = end.min(original.end);
-				let before = (original.start < start).then(|| Exposure { end: start, ..original.clone() });
-				let replacement = Exposure {
-					slot: slot.clone(),
-					start,
-					end,
-					attachment: Some(attachment.clone()),
-				};
-				let after = (end < original.end).then_some(Exposure { start: end, ..original });
-				spans.splice(index..index, before.into_iter().chain([replacement]).chain(after));
+				apply_redraw_frame(animation, *clip_id, slot, *tick, attachment, false)?;
 			}
 		}
 		Ok(())
 	}
+}
+
+/// Replace the single authoring frame containing `tick` on `slot` with `attachment`.
+/// When `insert_if_missing` is false (wire `edit_timeline` contract), requires an existing exposure span at `tick`.
+/// When `insert_if_missing` is true (desktop panel UI), creates a 1-frame exposure if `tick` currently falls back to default.
+pub(crate) fn apply_redraw_frame(animation: &mut Animation, clip_id: ClipId, slot: &str, tick: u64, attachment: &str, insert_if_missing: bool) -> Result<(), Error> {
+	let tick = u32::try_from(tick).map_err(|_| TimeError::OutOfRange(tick))?;
+	let clip = animation.clips.get_mut(&clip_id).ok_or_else(|| TimelineError::reference("clip", clip_id.0))?;
+	let step = animation.timebase.ticks_per_frame();
+	let start = tick - tick % step;
+	let end = start.saturating_add(step).min(clip.duration.get());
+	if start >= end {
+		return Err(TimelineError::Exposure {
+			clip: clip_id,
+			slot: slot.to_owned(),
+			start,
+			end,
+		}
+		.into());
+	}
+	let spans = &mut clip.timeline.exposures;
+	if let Some(index) = spans.iter().position(|span| span.slot == slot && (span.start..span.end).contains(&tick)) {
+		let original = spans.remove(index);
+		let start = start.max(original.start);
+		let end = end.min(original.end);
+		let before = (original.start < start).then(|| Exposure { end: start, ..original.clone() });
+		let replacement = Exposure {
+			slot: slot.to_owned(),
+			start,
+			end,
+			attachment: Some(attachment.to_owned()),
+		};
+		let after = (end < original.end).then_some(Exposure { start: end, ..original });
+		spans.splice(index..index, before.into_iter().chain([replacement]).chain(after));
+		Ok(())
+	} else if insert_if_missing {
+		apply_set_exposure(animation, clip_id, slot, start, end, Some(attachment.to_owned()))
+	} else {
+		Err(TimelineError::Exposure {
+			clip: clip_id,
+			slot: slot.to_owned(),
+			start,
+			end,
+		}
+		.into())
+	}
+}
+
+/// Set an explicit exposure `[start, end)` on `slot`, trimming or splitting any overlapping exposures on the same slot.
+pub(crate) fn apply_set_exposure(animation: &mut Animation, clip_id: ClipId, slot: &str, start: u32, end: u32, attachment: Option<String>) -> Result<(), Error> {
+	let clip = animation.clips.get_mut(&clip_id).ok_or_else(|| TimelineError::reference("clip", clip_id.0))?;
+	if start >= end || end > clip.duration.get() {
+		return Err(TimelineError::Exposure {
+			clip: clip_id,
+			slot: slot.to_owned(),
+			start,
+			end,
+		}
+		.into());
+	}
+	let mut next_spans = Vec::with_capacity(clip.timeline.exposures.len() + 2);
+	for existing in clip.timeline.exposures.drain(..) {
+		if existing.slot != slot || existing.end <= start || existing.start >= end {
+			next_spans.push(existing);
+			continue;
+		}
+		if existing.start < start {
+			next_spans.push(Exposure { end: start, ..existing.clone() });
+		}
+		if existing.end > end {
+			next_spans.push(Exposure { start: end, ..existing });
+		}
+	}
+	next_spans.push(Exposure {
+		slot: slot.to_owned(),
+		start,
+		end,
+		attachment,
+	});
+	next_spans.sort_by(|a, b| a.slot.cmp(&b.slot).then_with(|| a.start.cmp(&b.start)));
+	clip.timeline.exposures = next_spans;
+	Ok(())
+}
+
+/// Remove the explicit exposure matching `(slot, start, end)` so the interval falls back to the slot's default attachment.
+pub(crate) fn apply_remove_exposure(animation: &mut Animation, clip_id: ClipId, slot: &str, start: u32, end: u32) -> Result<(), Error> {
+	let clip = animation.clips.get_mut(&clip_id).ok_or_else(|| TimelineError::reference("clip", clip_id.0))?;
+	let before = clip.timeline.exposures.len();
+	clip.timeline.exposures.retain(|span| !(span.slot == slot && span.start == start && span.end == end));
+	if clip.timeline.exposures.len() == before {
+		return Err(TimelineError::Exposure {
+			clip: clip_id,
+			slot: slot.to_owned(),
+			start,
+			end,
+		}
+		.into());
+	}
+	Ok(())
+}
+
+/// Validate a proposed animation mutation against document layers and deformation sources, returning the GDD attribute delta.
+pub(crate) fn prepare_animation_delta(
+	document: &crate::messages::portfolio::document::DocumentMessageHandler,
+	next: &Animation,
+) -> Result<Option<document_graph_storage::AttributeDelta>, Error> {
+	if *next == document.animation {
+		return Ok(None);
+	}
+	let delta = next.attribute_delta()?;
+	document.validate_attachment_layers(next)?;
+	skin::validate_sources(next, &document.network_interface)?;
+	Ok(Some(delta))
 }
 
 #[derive(Debug, Serialize)]

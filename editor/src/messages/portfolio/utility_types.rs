@@ -14,6 +14,8 @@ pub enum PanelType {
 	Data,
 	Collaboration,
 	History,
+	Timeline,
+	Symbols,
 }
 
 impl From<String> for PanelType {
@@ -26,6 +28,8 @@ impl From<String> for PanelType {
 			"Data" => PanelType::Data,
 			"Collaboration" => PanelType::Collaboration,
 			"History" => PanelType::History,
+			"Timeline" => PanelType::Timeline,
+			"Symbols" => PanelType::Symbols,
 			_ => panic!("Unknown panel type: {value}"),
 		}
 	}
@@ -33,7 +37,7 @@ impl From<String> for PanelType {
 
 impl PanelType {
 	pub fn non_document_panels() -> &'static [PanelType] {
-		&[PanelType::Layers, PanelType::Inspector, PanelType::Data, PanelType::Collaboration, PanelType::History]
+		&[PanelType::Layers, PanelType::Inspector, PanelType::Data, PanelType::Collaboration, PanelType::History, PanelType::Timeline, PanelType::Symbols]
 	}
 }
 
@@ -309,7 +313,7 @@ impl WorkspacePanelLayout {
 	fn restore_panel_to_default_position(&mut self, panel_type: PanelType) {
 		let beside = match panel_type {
 			PanelType::Collaboration => Some(PanelType::Inspector),
-			PanelType::History => Some(PanelType::Layers),
+			PanelType::History | PanelType::Symbols => Some(PanelType::Layers),
 			_ => None,
 		};
 		if let Some(beside) = beside
@@ -334,9 +338,9 @@ impl WorkspacePanelLayout {
 
 		// Determine which root child column to insert into and at which position
 		let (root_child_index, insert_at_end) = match panel_type {
-			PanelType::Data => (0, true),                                  // Left column, after document
+			PanelType::Data | PanelType::Timeline => (0, true),            // Left column, after document
 			PanelType::Inspector | PanelType::Collaboration => (1, false), // Right column, at top
-			PanelType::Layers | PanelType::History => (1, true),           // Right column, at bottom
+			PanelType::Layers | PanelType::History | PanelType::Symbols => (1, true), // Right column, at bottom
 			_ => (1, true),
 		};
 

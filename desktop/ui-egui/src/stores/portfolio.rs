@@ -1,5 +1,6 @@
 use crate::utility_functions::widgets::patch_layout;
 use graph_craft::document::NodeId;
+use graphite_editor::messages::animation::panel::AnimationPanelState;
 use graphite_editor::messages::animation::view::AnimationView;
 use graphite_editor::messages::frontend::FrontendMessage;
 use graphite_editor::messages::frontend::utility_types::{DocumentInfo, JoinStage};
@@ -27,6 +28,7 @@ static DEMO_ARTWORK: &[(&str, &[u8])] = &[
 pub(crate) struct PortfolioStore {
 	pub documents: Vec<DocumentInfo>,
 	pub animation_views: HashMap<DocumentId, Box<AnimationView>>,
+	pub animation_panels: HashMap<DocumentId, Box<AnimationPanelState>>,
 	pub loading_documents: HashSet<DocumentId>,
 	pub joining_documents: HashMap<DocumentId, JoinStage>,
 	pub active_document_index: usize,
@@ -57,6 +59,7 @@ impl PortfolioStore {
 				let active_document_id = self.documents.get(self.active_document_index).map(|document| document.id);
 				self.documents = open_documents;
 				self.animation_views.retain(|id, _| self.documents.iter().any(|document| document.id == *id));
+				self.animation_panels.retain(|id, _| self.documents.iter().any(|document| document.id == *id));
 				self.loading_documents = loading_documents.into_iter().collect();
 
 				let clamped = self.active_document_index.min(self.documents.len().saturating_sub(1));
@@ -64,6 +67,9 @@ impl PortfolioStore {
 			}
 			FrontendMessage::UpdateAnimationView { view } => {
 				self.animation_views.insert(view.document_id, view);
+			}
+			FrontendMessage::UpdateAnimationPanel { state } => {
+				self.animation_panels.insert(state.document_id, state);
 			}
 			FrontendMessage::UpdateAnimationPlayhead { document_id, tick } => {
 				if let Some(view) = self.animation_views.get_mut(&document_id) {
@@ -202,6 +208,31 @@ mod tests {
 		assert_eq!(store.animation_views[&DocumentId(1)].tick, 0);
 		listed(&mut store, &[1]);
 		assert!(!store.animation_views.contains_key(&DocumentId(2)));
+	}
+
+	#[test]
+	fn animation_panel_state_tracks_tabs_independently_and_cleans_up_on_close() {
+		let mut store = PortfolioStore::default();
+		listed(&mut store, &[1, 2]);
+		let round_trip = |message: FrontendMessage| serde_json::from_value(serde_json::to_value(message).unwrap()).unwrap();
+		for id in [1, 2] {
+			let state = AnimationPanelState {
+				document_id: DocumentId(id),
+				playing: id == 2,
+				timebase: Default::default(),
+				active_clip: None,
+				clips: Vec::new(),
+				definitions: Vec::new(),
+				instances: Vec::new(),
+				editing: None,
+			};
+			assert!(store.apply(round_trip(FrontendMessage::UpdateAnimationPanel { state: Box::new(state) })).is_none());
+		}
+		assert!(!store.animation_panels[&DocumentId(1)].playing);
+		assert!(store.animation_panels[&DocumentId(2)].playing);
+		listed(&mut store, &[1]);
+		assert!(store.animation_panels.contains_key(&DocumentId(1)));
+		assert!(!store.animation_panels.contains_key(&DocumentId(2)));
 	}
 
 	#[test]
