@@ -76,6 +76,12 @@ impl Hash for Rig {
 			(id, parent, rest.translation.map(bits), bits(rest.rotation), rest.scale.map(bits)).hash(state);
 		}
 		self.slots.hash(state);
+		if self.has_advanced_bindings() {
+			(&self.two_bone_ik, &self.skins, self.layers.len()).hash(state);
+			for layer in &self.layers {
+				(&layer.id, layer.clip_id, &layer.mask, bits(layer.weight)).hash(state);
+			}
+		}
 	}
 }
 

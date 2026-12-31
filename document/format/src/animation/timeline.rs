@@ -19,12 +19,54 @@ pub struct Rig {
 	pub joints: Vec<Joint>,
 	/// Drawing order, including slots with no visible attachment.
 	pub slots: Vec<Slot>,
+	#[serde(rename = "twoBoneIk", skip_serializing_if = "Vec::is_empty")]
+	pub two_bone_ik: Vec<TwoBoneIk>,
+	/// Skin name → slot ID → attachment in that slot. Missing entries inherit the original drawing.
+	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
+	pub skins: BTreeMap<String, BTreeMap<String, String>>,
+	/// Applied in order over the instance's base pose, with later layers taking precedence.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub layers: Vec<MotionLayer>,
 }
 
 impl Rig {
 	pub(super) fn is_empty(&self) -> bool {
-		self.parameters.is_empty() && self.joints.is_empty() && self.slots.is_empty()
+		self.parameters.is_empty() && self.joints.is_empty() && self.slots.is_empty() && !self.has_advanced_bindings()
 	}
+
+	/// Authoring-only in v1. G2DA v1 needs these baked into ordinary channels and exposures before export.
+	pub fn has_advanced_bindings(&self) -> bool {
+		!self.two_bone_ik.is_empty() || !self.skins.is_empty() || !self.layers.is_empty()
+	}
+}
+
+/// Two consecutive bones. The tip is the end effector, with the bend measured in Y-down definition space.
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TwoBoneIk {
+	pub root: String,
+	pub mid: String,
+	pub tip: String,
+	pub clockwise: bool,
+	pub target: IkTarget,
+}
+
+/// Names of live scalar parameters in definition-local design units. Instance overrides use the existing ranges.
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IkTarget {
+	pub x: String,
+	pub y: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MotionLayer {
+	pub id: String,
+	pub clip_id: ClipId,
+	/// Explicit joint IDs. A weight of 0 preserves the previous pose, 1 replaces all masked joints.
+	pub mask: Vec<String>,
+	pub weight: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -231,6 +273,8 @@ pub enum TimelineError {
 	Transform(String),
 	#[error("Invalid parameter: {0}")]
 	Parameter(String),
+	#[error("Invalid blend weight for motion layer {0}")]
+	LayerWeight(String),
 	#[error("Invalid sampler {1} in {0:?}")]
 	Sampler(ClipId, usize),
 	#[error("Invalid or overlapping exposure in {clip:?} for {slot}: [{start}, {end})")]

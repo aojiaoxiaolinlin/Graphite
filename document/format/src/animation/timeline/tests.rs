@@ -55,6 +55,79 @@ fn bound() -> Value {
 	input
 }
 
+fn advanced() -> Value {
+	let mut input = project();
+	let rig = &mut input["definitions"]["1"]["rig"];
+	rig["parameters"]["aimX"] = json!({"type":"scalar","default":10,"range":[-20,20]});
+	rig["parameters"]["aimY"] = json!({"type":"scalar","default":5});
+	rig["joints"] = json!([
+		{"id":"arm"}, {"id":"elbow","parent":"arm","rest":{"translation":[10,0]}},
+		{"id":"tip","parent":"elbow","rest":{"translation":[8,0]}}, {"id":"leg"}
+	]);
+	rig["twoBoneIk"] = json!([{"root":"arm","mid":"elbow","tip":"tip","clockwise":true,"target":{"x":"aimX","y":"aimY"}}]);
+	rig["skins"] = json!({"day":{"art":"a"},"night":{"art":"b"}});
+	rig["layers"] = json!([{"id":"lower","clipId":1,"mask":["leg"],"weight":1.0},{"id":"upper","clipId":3,"mask":["arm","elbow"],"weight":0.5}]);
+	input["clips"]["3"] = json!({"definitionId":1,"name":"swing","duration":1000});
+	input["instances"]["1"]["overrides"] = json!({"parameters":{"aimX":12}});
+	input
+}
+
+#[test]
+fn optional_bindings_round_trip_through_v1_json_and_gdd_and_affect_revision() {
+	use crate::{GddV1, GddV1Layout};
+	use document_container::{AnyContainer, backends::memory::MemoryBackend};
+	use document_graph_storage::{PeerId, UserId};
+	let mut gdd = GddV1::create_in(AnyContainer::Memory(MemoryBackend::new()), GddV1Layout, PeerId(1), UserId(1), 1, "ed".into(), "std".into()).unwrap();
+	let revision = |animation: &Animation| {
+		let mut state = std::collections::hash_map::DefaultHasher::new();
+		animation.hash_into(&mut state);
+		state.finish()
+	};
+	for input in [project(), advanced()] {
+		let animation = Animation::migrate(Some(input.clone())).unwrap();
+		gdd.stage_animation(&animation).unwrap();
+		assert_eq!(gdd.animation().unwrap(), animation);
+		let saved = serde_json::to_value(&animation).unwrap();
+		assert_eq!(saved["version"], 1);
+		assert_eq!(Animation::migrate(Some(saved.clone())).unwrap(), animation);
+		for field in ["twoBoneIk", "skins", "layers"] {
+			let mut changed = saved.clone();
+			let removed = changed["definitions"]["1"]["rig"].as_object_mut().unwrap().remove(field);
+			assert_eq!(removed.is_some(), input["definitions"]["1"]["rig"].get(field).is_some());
+			assert_eq!(revision(&Animation::migrate(Some(changed)).unwrap()) != revision(&animation), removed.is_some());
+		}
+	}
+}
+
+#[test]
+fn reject_invalid_ik_links_targets_skins_and_motion_layers() {
+	for (path, invalid) in [
+		("/twoBoneIk/0/root", json!("leg")),
+		("/joints/2/rest/translation", json!([0, 0])),
+		("/twoBoneIk/0/target/y", json!("aimX")),
+		("/twoBoneIk/0/target/y", json!("on")),
+		("/twoBoneIk/0/target/y", json!("missing")),
+		("/parameters/aimX/range", json!([0, 11])),
+		("/skins/day", json!({})),
+		("/skins/day", json!({"other":"b"})),
+		("/skins/day/art", json!("missing")),
+		("/layers/0/id", json!("upper")),
+		("/layers/0/clipId", json!(2)),
+		("/layers/0/mask", json!([])),
+		("/layers/0/mask", json!(["arm", "arm"])),
+		("/layers/0/mask", json!(["missing"])),
+		("/layers/0/weight", json!(-0.1)),
+		("/layers/0/weight", json!(1.1)),
+	] {
+		let mut input = advanced();
+		*input["definitions"]["1"]["rig"].pointer_mut(path).unwrap() = invalid;
+		assert!(Animation::migrate(Some(input)).is_err(), "accepted {path}");
+	}
+	let mut animation = Animation::migrate(Some(advanced())).unwrap();
+	animation.definitions.get_mut(&DefinitionId(1)).unwrap().rig.layers[0].weight = f64::NAN;
+	assert!(animation.attribute_delta().is_err());
+}
+
 #[test]
 fn skin_survives_v1_json_and_attribute_storage_and_changes_the_revision() {
 	let animation = Animation::migrate(Some(bound())).unwrap();
