@@ -139,3 +139,26 @@ fn compile_rejects_invalid_extension_references_and_ranges() {
 		assert!(Player::compile(asset(hero)).is_err(), "{path}");
 	}
 }
+
+#[test]
+fn pose_overrides_drive_layers_before_ik_and_never_mutate_other_instances() {
+	use animation_player::PoseOverrides;
+	let player = Player::compile(asset(character())).unwrap();
+	let mut actor = player.instance();
+	let before = player.instance().sample("base", 5.).unwrap();
+	let mut pose = PoseOverrides::default();
+	pose.parameters.insert("power".into(), Value::Scalar(2.));
+	pose.rotations.insert("leg".into(), 0.25);
+	pose.ik_clockwise.insert("hand".into(), false);
+	actor.set_pose_overrides(&[], pose.clone()).unwrap();
+	let changed = actor.sample("base", 5.).unwrap();
+	let leg = &changed.root().transform("leg").unwrap().local;
+	assert_eq!((leg.translation[0], leg.rotation), (10., 0.25));
+	assert!((changed.root().transform("elbow").unwrap().local.rotation + FRAC_PI_2).abs() < 1e-12);
+	pose.parameters.insert("power".into(), Value::Scalar(3.));
+	assert!(actor.set_pose_overrides(&[], pose).is_err());
+	assert_eq!(actor.sample("base", 5.).unwrap(), changed);
+	assert_eq!(player.instance().sample("base", 5.).unwrap(), before);
+	actor.set_pose_overrides(&[], PoseOverrides::default()).unwrap();
+	assert_eq!(actor.sample("base", 5.).unwrap(), before);
+}
