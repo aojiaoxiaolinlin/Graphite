@@ -45,26 +45,30 @@ pub fn capture(app: &mut App, actors: &[Actor], dir: &Path) {
 			app.world_mut().get_mut::<animation_bevy::AnimationPlayer2d>(actor.entity).unwrap().seek_tick(tick.into());
 		}
 		app.update();
-		let world = app.world();
-		for actor in actors {
-			let slots = world.get::<AnimationMeshSlots>(actor.entity).unwrap();
-			for slot in &actor.state(world).slots {
-				let binding = &slots.slots[&(slot.pose_path.clone(), slot.slot_id.clone())];
-				if !binding.visible {
-					continue;
-				}
-				let mesh = world.resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
-				let vertices = mesh.create_packed_vertex_buffer_data();
-				let indices = mesh.get_index_buffer_bytes().unwrap();
-				assert_eq!(vertices.len(), 40 * binding.vertex_count);
-				assert_eq!(indices.len(), 12 * binding.triangle_count);
-				for data in [vertices.as_slice(), indices] {
-					output.write_all(&u32::try_from(data.len()).unwrap().to_ne_bytes()).unwrap();
-					output.write_all(data).unwrap();
-				}
-			}
-		}
-		output.write_all(&0_u32.to_ne_bytes()).unwrap();
+		write_frame(app, actors, &mut output);
 	}
 	output.flush().unwrap();
+}
+
+pub fn write_frame(app: &App, actors: &[Actor], output: &mut impl Write) {
+	let world = app.world();
+	for actor in actors {
+		let slots = world.get::<AnimationMeshSlots>(actor.entity).unwrap();
+		for slot in &actor.state(world).slots {
+			let binding = &slots.slots[&(slot.pose_path.clone(), slot.slot_id.clone())];
+			if !binding.visible {
+				continue;
+			}
+			let mesh = world.resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
+			let vertices = mesh.create_packed_vertex_buffer_data();
+			let indices = mesh.get_index_buffer_bytes().unwrap();
+			assert_eq!(vertices.len(), 40 * binding.vertex_count);
+			assert_eq!(indices.len(), 12 * binding.triangle_count);
+			for data in [vertices.as_slice(), indices] {
+				output.write_all(&u32::try_from(data.len()).unwrap().to_ne_bytes()).unwrap();
+				output.write_all(data).unwrap();
+			}
+		}
+	}
+	output.write_all(&0_u32.to_ne_bytes()).unwrap();
 }
