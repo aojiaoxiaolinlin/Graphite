@@ -15,7 +15,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-interaction-bench = []
+interaction-bench = ["dep:rustix"]
 
 [dependencies]
 animation-asset = { path = "../../animation-runtime/animation-asset" }
@@ -50,6 +50,9 @@ reqwest = { workspace = true }
 skrifa = { workspace = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 base64 = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["time"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = [

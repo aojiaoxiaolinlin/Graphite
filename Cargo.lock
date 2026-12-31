@@ -3334,6 +3334,7 @@ dependencies = [
  "parley",
  "reqwest",
  "resvg",
+ "rustix",
  "serde",
  "serde_json",
  "skrifa 0.44.0",

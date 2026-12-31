@@ -153,6 +153,8 @@ def drive(case, pid, desktop, mcp):
     scenario = case
     case = scenario.removeprefix("ai_")
     info, layers, contours, actor, put, state = prepare(desktop, mcp, ai=scenario != case)
+    # WSL can step wall time during a run. Older builds only record epoch timestamps.
+    timestamp_ns = time.monotonic_ns if info.get("monotonic") else wall_time_ns
     if case == "scrub":
         drag(desktop, "move", 1000)
         drag(desktop, "down", 1000)
@@ -173,12 +175,12 @@ def drive(case, pid, desktop, mcp):
         if case == "pen":
             sample = pen_sample(i)
             tag = "hover" if i % 24 == 0 else sample["action"]
-            sent = wall_time_ns()
+            sent = timestamp_ns()
             desktop.call_ok("desktop_pointer_step", sample)
         elif case == "scrub":
             # Distinct target ticks on both legs let us identify coalesced pointer moves.
             tag = 2000 + i * 1000 if i < 284 else 285500 - (i - 284) * 1000
-            sent = wall_time_ns()
+            sent = timestamp_ns()
             drag(desktop, "move", tag)
         else:
             tag = 2000 + 2000 * i
@@ -187,14 +189,14 @@ def drive(case, pid, desktop, mcp):
             clip["samplers"][1]["values"][1] = 0.1 + (i % 8) * 0.04
             override = {"op": "setOverrides", "instanceId": actor, "parameters": {"wind": i % 3}}
             payload = {**version(state), "operations": [override, put]}
-            sent = wall_time_ns()
+            sent = timestamp_ns()
             state = mcp.call_tool("edit_timeline", payload)
         if i >= rate:
             inputs.append((sent, tag))
             memory.append(sample_rss(pid))
 
     time.sleep(max(0, start + 7 - time.monotonic()))
-    end = wall_time_ns()
+    end = timestamp_ns()
     cpu = {name: ms - cpu_start[name] for name, ms in cpu_time_ms(pid).items()}
     time.sleep(0.4)  # Drain the last frames before copying the trace out of the process.
     if case == "scrub":
@@ -224,6 +226,8 @@ def capture(case, project, binaries):
                 client = WindowsBenchClient
             mode = "ai" if case.startswith("ai_") else "1"
             env = dict(os.environ, GRAPHITE_INTERACTION_BENCH=mode, XDG_DATA_HOME=str(directory / "data"), XDG_CONFIG_HOME=str(directory / "config"))
+            if sys.platform == "linux":
+                env["GRAPHITE_BENCH_MONOTONIC"] = "1"
             process = stack.enter_context(subprocess.Popen([
                 binaries / "graphite", "--no-single-instance", "--mcp-ipc", sock, "--mcp-ipc-discovery", discovery, project,
             ], env=env, stdout=subprocess.DEVNULL))
