@@ -72,7 +72,7 @@ fn padding(style: &AtomLayoutStyle, shape: TextButtonShape) -> MarginF32 {
 	}
 }
 
-fn container<'a>(button: &Props, style: &AtomLayoutStyle, label_max_width: f32) -> ContainerAtom<'a> {
+fn container<'a>(ui: &Ui, button: &Props, style: &AtomLayoutStyle, label_max_width: f32) -> ContainerAtom<'a> {
 	let mut container = ContainerAtom::new(()).gap(style.gap).min_size(style.min_size).wrap_mode(TextWrapMode::Extend);
 	if let Some(align2) = style.align2 {
 		container = container.align2(align2);
@@ -81,7 +81,8 @@ fn container<'a>(button: &Props, style: &AtomLayoutStyle, label_max_width: f32) 
 		container.push_right(Atom::custom(IdSalt::new(ICON), Vec2::splat(icon_label::icon_size(icon))));
 	}
 	if !button.label.is_empty() {
-		container.push_right(text_label::line_atom(&button.label, style.text_style.font_id.clone(), style.text_style.color).atom_max_width(label_max_width));
+		let label = crate::i18n::tr_ui(ui.ctx(), &button.label);
+		container.push_right(text_label::line_atom(label, style.text_style.font_id.clone(), style.text_style.color).atom_max_width(label_max_width));
 	}
 	container
 }
@@ -95,7 +96,7 @@ fn label_max_width(button: &Props, style: &AtomLayoutStyle, shape: TextButtonSha
 pub(crate) fn natural_width(ui: &Ui, button: &Props, shape: TextButtonShape) -> f32 {
 	let style = layout_style(ui, button, shape, WidgetState::Inactive, false);
 	let padding = padding(&style, shape);
-	padding.left + atoms::natural_size(ui, container(button, &style, f32::INFINITY)).x + padding.right
+	padding.left + atoms::natural_size(ui, container(ui, button, &style, f32::INFINITY)).x + padding.right
 }
 
 pub(crate) fn flex(ui: &Ui, button: &Props) -> FlexItem {
@@ -188,8 +189,8 @@ impl<'a> TextButton<'a> {
 		}
 
 		let content = rect - padding(&style, shape);
-		let fits = atoms::natural_size(ui, container(button, &style, f32::INFINITY)).x <= content.width();
-		let mut row = container(button, &style, if fits { f32::INFINITY } else { label_max_width(button, &style, shape, content) });
+		let fits = atoms::natural_size(ui, container(ui, button, &style, f32::INFINITY)).x <= content.width();
+		let mut row = container(ui, button, &style, if fits { f32::INFINITY } else { label_max_width(button, &style, shape, content) });
 		if !fits {
 			row = row.align2(Align2::LEFT_CENTER);
 		}

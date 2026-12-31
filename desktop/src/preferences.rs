@@ -46,3 +46,69 @@ fn file_path() -> std::path::PathBuf {
 	path.push(crate::consts::APP_PREFERENCES_FILE_NAME);
 	path
 }
+
+fn locale_file_path() -> std::path::PathBuf {
+	crate::dirs::app_data_dir().join(crate::consts::APP_LOCALE_FILE_NAME)
+}
+
+pub(crate) fn read_locale() -> String {
+	read_locale_from(&locale_file_path())
+}
+
+pub(crate) fn write_locale(locale: &str) {
+	if let Err(e) = write_locale_to(&locale_file_path(), locale) {
+		tracing::error!("Failed to write locale preference to disk: {e}");
+	}
+}
+
+pub(crate) fn read_locale_from(path: &std::path::Path) -> String {
+	let Ok(raw) = std::fs::read_to_string(path) else {
+		return "en-US".to_string();
+	};
+	normalize_locale_code(&raw).to_string()
+}
+
+pub(crate) fn write_locale_to(path: &std::path::Path, locale: &str) -> std::io::Result<()> {
+	if let Some(parent) = path.parent() {
+		std::fs::create_dir_all(parent)?;
+	}
+	let normalized = normalize_locale_code(locale);
+	std::fs::write(path, normalized)
+}
+
+fn normalize_locale_code(code: &str) -> &'static str {
+	let normalized = code.trim().replace('_', "-").to_ascii_lowercase();
+	match normalized.as_str() {
+		"zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" => "zh-CN",
+		_ => "en-US",
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn locale_preference_persists_and_normalizes_across_restarts() {
+		let dir = std::env::temp_dir().join(format!("graphite-locale-test-{}", std::process::id()));
+		let path = dir.join("locale.txt");
+		let _ = std::fs::remove_file(&path);
+
+		// Missing file defaults to en-US.
+		assert_eq!(read_locale_from(&path), "en-US");
+
+		// Writing zh-CN persists and reloads identically.
+		write_locale_to(&path, "zh-CN").unwrap();
+		assert_eq!(read_locale_from(&path), "zh-CN");
+
+		// POSIX / variant tags normalize cleanly.
+		write_locale_to(&path, "zh_CN\n").unwrap();
+		assert_eq!(read_locale_from(&path), "zh-CN");
+
+		// Switching back to en-US persists.
+		write_locale_to(&path, "en-US").unwrap();
+		assert_eq!(read_locale_from(&path), "en-US");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+}

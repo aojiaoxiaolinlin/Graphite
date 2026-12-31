@@ -58,8 +58,9 @@ fn row_container<'a>(ui: &Ui, entry: &MenuListEntry, found: Found, draw_icon: bo
 		let atom = text_label::line_atom(breadcrumb, style.breadcrumb.font_id.clone(), style.breadcrumb.color);
 		push_with_margin(&mut container, style.breadcrumb_margin, atom);
 	}
+	let label_text = crate::i18n::tr_ui(ui.ctx(), &entry.label);
 	let label = if found.label_matches.is_empty() {
-		text_label::line_atom(&entry.label, layout.text_style.font_id.clone(), layout.text_style.color)
+		text_label::line_atom(label_text, layout.text_style.font_id.clone(), layout.text_style.color)
 	} else {
 		Atom::from(WidgetText::LayoutJob(Arc::new(match_job(&entry.label, found.label_matches, &layout.text_style, &style.search_match))))
 	};

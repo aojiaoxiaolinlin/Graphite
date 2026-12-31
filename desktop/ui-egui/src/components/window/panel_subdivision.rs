@@ -393,7 +393,7 @@ fn show_group(ui: &mut Ui, cx: &mut Cx, group: u64, state: &PanelGroupState, rec
 			.tabs
 			.iter()
 			.map(|tab| TabLabel {
-				name: panel_name(*tab).to_string(),
+				name: panel_name(ui.ctx(), *tab).to_string(),
 				..Default::default()
 			})
 			.collect();
@@ -452,18 +452,19 @@ fn show_group(ui: &mut Ui, cx: &mut Cx, group: u64, state: &PanelGroupState, rec
 	}
 }
 
-fn panel_name(panel: PanelType) -> &'static str {
-	match panel {
-		PanelType::Welcome => "Welcome",
-		PanelType::Document => "Document",
-		PanelType::Layers => "Layers",
-		PanelType::Inspector => "Inspector",
-		PanelType::Data => "Data",
-		PanelType::Collaboration => "Collaboration",
-		PanelType::History => "History",
-		PanelType::Timeline => "Timeline",
-		PanelType::Symbols => "Symbols",
-	}
+fn panel_name(ctx: &egui::Context, panel: PanelType) -> &'static str {
+	let key = match panel {
+		PanelType::Welcome => "panel.welcome",
+		PanelType::Document => "panel.document",
+		PanelType::Layers => "panel.layers",
+		PanelType::Inspector => "panel.inspector",
+		PanelType::Data => "panel.data",
+		PanelType::Collaboration => "panel.collaboration",
+		PanelType::History => "panel.history",
+		PanelType::Timeline => "panel.timeline",
+		PanelType::Symbols => "panel.symbols",
+	};
+	crate::i18n::tr_key(ctx, key)
 }
 
 #[cfg(test)]

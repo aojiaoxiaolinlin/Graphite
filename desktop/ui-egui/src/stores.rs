@@ -30,6 +30,7 @@ pub(crate) struct Stores {
 	pub panel_drag: panel_drag::PanelDragStore,
 	pub portfolio: portfolio::PortfolioStore,
 	pub tooltip: tooltip::TooltipStore,
+	pub i18n: crate::i18n::I18nState,
 
 	/// Counts the layout updates, so what's derived from a layout can be kept until it may have changed.
 	pub layout_generation: u64,

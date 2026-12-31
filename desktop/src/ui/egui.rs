@@ -21,6 +21,7 @@ impl UiBackend for Ui {
 			UiCommand::Input(event) => egui::UiCommand::Input(event),
 			UiCommand::Resized { width, height } => egui::UiCommand::Resized { width, height },
 			UiCommand::ScaleChanged(scale) => egui::UiCommand::ScaleChanged(scale),
+			UiCommand::SetLocale(locale) => egui::UiCommand::SetLocale(egui::i18n::Locale::from_code(&locale).unwrap_or_default()),
 			UiCommand::Refresh => egui::UiCommand::Refresh,
 			UiCommand::Message(messages) => egui::UiCommand::Message(messages),
 		});
@@ -37,6 +38,8 @@ impl UiBackend for Ui {
 				egui::DropTarget::Widget { layout_target, widget_id } => TransferTarget::Widget { layout_target, widget_id },
 			})),
 			egui::UiEvent::KeptAreas(areas) => UiEvent::KeptAreas(areas),
+			egui::UiEvent::ImeArea(area) => UiEvent::ImeArea(area),
+			egui::UiEvent::LocaleChanged(locale) => UiEvent::LocaleChanged(locale.code().to_string()),
 			egui::UiEvent::ExportG2da(document_id) => UiEvent::Message(DesktopWrapperMessage::ExportG2da { document_id }),
 			egui::UiEvent::Message(message) => UiEvent::Message(DesktopWrapperMessage::FromUi(message)),
 			egui::UiEvent::Failure(error) => {

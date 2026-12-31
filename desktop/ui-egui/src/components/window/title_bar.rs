@@ -231,7 +231,8 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 		if let Some(icon) = atoms::custom_rect(&slots, IdSalt::new(ICON)) {
 			icon_label::paint(ui, button.icon, icon, button_layout.image_tint, false);
 		}
-		let response = response.on_hover_tooltip(|| TooltipContent::new(button.tooltip, "", &button.shortcut));
+		let tooltip_text = crate::i18n::tr_ui(ui.ctx(), button.tooltip);
+		let response = response.on_hover_tooltip(|| TooltipContent::new(tooltip_text, "", &button.shortcut));
 		if response.clicked() {
 			cx.send(button.command);
 		}

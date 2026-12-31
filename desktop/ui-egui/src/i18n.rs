@@ -1,9 +1,10 @@
-//! Lightweight runtime i18n lookup contract for the egui desktop UI.
+//! Lightweight runtime i18n lookup contract and desktop UI translation catalog (`en-US` / `zh-CN`).
 //!
-//! This Phase 0 module defines the locale enum, catalog lookup trait, runtime state holder, and
-//! automatic fallback to `en-US` when a key is missing in the active locale. Full UI string
-//! translations belong to `feature/cjk-ime-i18n`.
+//! Supports both keyed lookups ([`TextCatalog::translate`]) and English-source UI string
+//! translation ([`translate_ui`]) with automatic fallback to `en-US` (or the original string)
+//! when a key/phrase is missing.
 
+use egui::{Context, Id};
 use serde::{Deserialize, Serialize};
 
 /// Supported UI locales for runtime language switching.
@@ -35,6 +36,14 @@ impl Locale {
 		match self {
 			Self::EnUs => "English (US)",
 			Self::ZhCn => "简体中文",
+		}
+	}
+
+	/// Compact label for toolbar/title-bar language toggle buttons.
+	pub const fn short_label(self) -> &'static str {
+		match self {
+			Self::EnUs => "EN",
+			Self::ZhCn => "中文",
 		}
 	}
 
@@ -91,6 +100,19 @@ impl StaticCatalog {
 	pub const fn entries(&self) -> &'static [CatalogEntry] {
 		self.entries
 	}
+
+	/// Look up a translation by its English source text, falling back to `english` when missing.
+	pub fn translate_english<'a>(&'a self, locale: Locale, english: &'a str) -> &'a str {
+		if locale == Locale::EnUs || english.is_empty() {
+			return english;
+		}
+		if let Some(entry) = self.entries.iter().find(|entry| entry.en_us == english)
+			&& let Some(localized) = entry.zh_cn
+		{
+			return localized;
+		}
+		english
+	}
 }
 
 impl TextCatalog for StaticCatalog {
@@ -103,34 +125,244 @@ impl TextCatalog for StaticCatalog {
 	}
 }
 
-/// Minimal seed catalog for contract verification; downstream `feature/cjk-ime-i18n` populates
-/// the full desktop UI string table.
+macro_rules! entry {
+	($key:literal, $en:literal, $zh:literal) => {
+		CatalogEntry {
+			key: $key,
+			en_us: $en,
+			zh_cn: Some($zh),
+		}
+	};
+	($key:literal, $en:literal) => {
+		CatalogEntry {
+			key: $key,
+			en_us: $en,
+			zh_cn: None,
+		}
+	};
+}
+
+/// Full desktop UI string catalog covering menus, toolbars, panels, timeline, symbols, and export dialogs.
 pub const DEFAULT_CATALOG: StaticCatalog = StaticCatalog::new(&[
-	CatalogEntry {
-		key: "locale.name",
-		en_us: "English (US)",
-		zh_cn: Some("简体中文"),
-	},
-	CatalogEntry {
-		key: "panel.timeline",
-		en_us: "Timeline",
-		zh_cn: Some("时间轴"),
-	},
-	CatalogEntry {
-		key: "panel.symbols",
-		en_us: "Symbols",
-		zh_cn: Some("元件库"),
-	},
-	CatalogEntry {
-		key: "action.export_g2da",
-		en_us: "Export G2DA…",
-		zh_cn: None,
-	},
+	// Locale metadata & switcher
+	entry!("locale.name", "English (US)", "简体中文"),
+	entry!("locale.switch_tooltip", "Switch UI Language (English / 简体中文)", "切换界面语言（简体中文 / English）"),
+	// Window controls
+	entry!("window.minimize", "Minimize", "最小化"),
+	entry!("window.maximize", "Maximize", "最大化"),
+	entry!("window.unmaximize", "Unmaximize", "还原"),
+	entry!("window.restore_down", "Restore Down", "向下还原"),
+	entry!("window.close", "Close", "关闭"),
+	entry!("window.enter_fullscreen", "Enter Fullscreen", "进入全屏"),
+	entry!("window.exit_fullscreen", "Exit Fullscreen", "退出全屏"),
+	entry!("window.close_document", "Close Document", "关闭文档"),
+	entry!(
+		"window.close_document_desc",
+		"If it has unsaved changes, you're asked whether to save them first.",
+		"如果有未保存的更改，系统会先询问是否保存。"
+	),
+	// Panel titles
+	entry!("panel.welcome", "Welcome", "欢迎"),
+	entry!("panel.document", "Document", "画布文档"),
+	entry!("panel.layers", "Layers", "图层"),
+	entry!("panel.inspector", "Inspector", "属性"),
+	entry!("panel.properties", "Properties", "属性"),
+	entry!("panel.data", "Data", "数据"),
+	entry!("panel.collaboration", "Collaboration", "协作"),
+	entry!("panel.history", "History", "历史记录"),
+	entry!("panel.timeline", "Timeline", "时间轴"),
+	entry!("panel.symbols", "Symbols", "元件库"),
+	// Main menu bar
+	entry!("menu.file", "File", "文件"),
+	entry!("menu.edit", "Edit", "编辑"),
+	entry!("menu.layer", "Layer", "图层"),
+	entry!("menu.select", "Select", "选择"),
+	entry!("menu.view", "View", "视图"),
+	entry!("menu.window", "Window", "窗口"),
+	entry!("menu.help", "Help", "帮助"),
+	// File menu
+	entry!("menu.file.new", "New…", "新建…"),
+	entry!("menu.file.new_plain", "New...", "新建…"),
+	entry!("menu.file.open", "Open…", "打开…"),
+	entry!("menu.file.open_plain", "Open...", "打开…"),
+	entry!("menu.file.open_demo", "Open Demo Artwork…", "打开示例作品…"),
+	entry!("menu.file.close", "Close", "关闭"),
+	entry!("menu.file.close_all", "Close All", "全部关闭"),
+	entry!("menu.file.save", "Save", "保存"),
+	entry!("menu.file.save_as", "Save As…", "另存为…"),
+	entry!("menu.file.import", "Import…", "导入…"),
+	entry!("menu.file.export", "Export…", "导出…"),
+	entry!("menu.file.export_plain", "Export...", "导出…"),
+	entry!("menu.file.preferences", "Preferences…", "偏好设置…"),
+	entry!("menu.file.quit", "Quit", "退出"),
+	// Edit menu
+	entry!("menu.edit.undo", "Undo", "撤销"),
+	entry!("menu.edit.redo", "Redo", "重做"),
+	entry!("menu.edit.cut", "Cut", "剪切"),
+	entry!("menu.edit.copy", "Copy", "复制"),
+	entry!("menu.edit.paste", "Paste", "粘贴"),
+	entry!("menu.edit.delete", "Delete", "删除"),
+	entry!("menu.edit.duplicate", "Duplicate", "创建副本"),
+	// Layer & Select menus
+	entry!("menu.layer.new", "New Layer", "新建图层"),
+	entry!("menu.layer.group", "Group Selected", "编组选中项"),
+	entry!("menu.layer.ungroup", "Ungroup Selected", "取消编组"),
+	entry!("menu.layer.show_hide", "Show/Hide", "显示/隐藏"),
+	entry!("menu.layer.lock_unlock", "Lock/Unlock", "锁定/解锁"),
+	entry!("menu.layer.rename", "Rename", "重命名"),
+	entry!("menu.select.all", "Select All", "全选"),
+	entry!("menu.select.deselect", "Deselect All", "取消全选"),
+	entry!("menu.select.invert", "Invert Selection", "反选"),
+	// View & Help menus
+	entry!("menu.view.zoom_in", "Zoom In", "放大"),
+	entry!("menu.view.zoom_out", "Zoom Out", "缩小"),
+	entry!("menu.view.zoom_fit", "Zoom to Fit", "缩放至适合画布"),
+	entry!("menu.view.zoom_100", "Zoom to 100%", "缩放至 100%"),
+	entry!("menu.view.rulers", "Rulers", "标尺"),
+	entry!("menu.view.grid", "Grid", "网格"),
+	entry!("menu.view.snapping", "Snapping", "吸附"),
+	entry!("menu.view.overlays", "Overlays", "辅助覆盖层"),
+	entry!("menu.view.node_graph", "Node Graph", "节点图"),
+	entry!("menu.help.about", "About Graphite…", "关于 Graphite…"),
+	// Toolbar / tools
+	entry!("tool.select", "Select Tool", "选择工具"),
+	entry!("tool.artboard", "Artboard Tool", "画板工具"),
+	entry!("tool.navigate", "Navigate Tool", "导航工具"),
+	entry!("tool.eyedropper", "Eyedropper Tool", "吸管工具"),
+	entry!("tool.fill", "Fill Tool", "填充工具"),
+	entry!("tool.gradient", "Gradient Tool", "渐变工具"),
+	entry!("tool.path", "Path Tool", "路径工具"),
+	entry!("tool.pen", "Pen Tool", "钢笔工具"),
+	entry!("tool.freehand", "Freehand Tool", "手绘笔工具"),
+	entry!("tool.spline", "Spline Tool", "样条工具"),
+	entry!("tool.line", "Line Tool", "直线工具"),
+	entry!("tool.rectangle", "Rectangle Tool", "矩形工具"),
+	entry!("tool.ellipse", "Ellipse Tool", "椭圆工具"),
+	entry!("tool.shape", "Shape Tool", "形状工具"),
+	entry!("tool.text", "Text Tool", "文本工具"),
+	entry!("tool.brush", "Brush Tool", "画笔工具"),
+	// Layers / Inspector / History panels
+	entry!("inspector.transform", "Transform", "变换"),
+	entry!("inspector.position", "Position", "位置"),
+	entry!("inspector.rotation", "Rotation", "旋转"),
+	entry!("inspector.scale", "Scale", "缩放"),
+	entry!("inspector.width", "Width", "宽度"),
+	entry!("inspector.height", "Height", "高度"),
+	entry!("inspector.opacity", "Opacity", "不透明度"),
+	entry!("inspector.blend_mode", "Blend Mode", "混合模式"),
+	entry!("inspector.fill", "Fill", "填充"),
+	entry!("inspector.stroke", "Stroke", "描边"),
+	entry!("inspector.color", "Color", "颜色"),
+	entry!("inspector.font", "Font", "字体"),
+	entry!("inspector.size", "Size", "字号"),
+	entry!("layers.blend.normal", "Normal", "正常"),
+	entry!("layers.blend.multiply", "Multiply", "正片叠底"),
+	entry!("layers.blend.screen", "Screen", "滤色"),
+	entry!("layers.blend.overlay", "Overlay", "叠加"),
+	entry!("history.empty", "Nothing in the history yet.", "暂无历史记录。"),
+	// Timeline panel
+	entry!("timeline.empty_no_doc", "Open a document to inspect its timeline.", "请打开文档以查看时间轴。"),
+	entry!("timeline.waiting", "Waiting for timeline state...", "正在等待时间轴状态…"),
+	entry!("timeline.empty_no_clip", "No animation clip in this document.", "当前文档暂无动画片段。"),
+	entry!("timeline.play", "Play", "播放"),
+	entry!("timeline.pause", "Pause", "暂停"),
+	entry!("timeline.restart_tooltip", "Restart Animation (Tick 0)", "重播动画（Tick 0）"),
+	entry!("timeline.prev_frame_tooltip", "Previous Frame", "上一帧"),
+	entry!("timeline.next_frame_tooltip", "Next Frame", "下一帧"),
+	entry!("action.export_g2da", "Export G2DA…", "导出 G2DA…"),
+	entry!(
+		"timeline.export_g2da_tooltip",
+		"Export the current document and all its clips as a G2DA v1 animation",
+		"将当前文档及其全部动画片段导出为 G2DA v1 资产"
+	),
+	entry!("timeline.exit_symbol", "Exit Symbol", "退出元件"),
+	entry!("timeline.editing_prefix", "Editing", "正在编辑"),
+	entry!("timeline.tracks", "Tracks", "轨道"),
+	entry!("timeline.markers", "Markers", "标记"),
+	entry!("timeline.slot", "Slot", "插槽"),
+	entry!("timeline.redraw", "Redraw", "重画"),
+	entry!(
+		"timeline.redraw_tooltip",
+		"Split and replace only the current frame's exposure (single undo step)",
+		"拆分并仅替换当前帧曝光（单步可撤销）"
+	),
+	entry!("timeline.span", "Span F", "跨度 F"),
+	entry!("timeline.set_exposure", "Set Exposure", "设置曝光"),
+	entry!("timeline.clear_span", "Clear Span", "清除跨度"),
+	entry!(
+		"timeline.clear_span_tooltip",
+		"Remove the explicit exposure span at the playhead",
+		"移除播放头处的显式曝光跨度"
+	),
+	entry!("timeline.undo_tooltip", "Undo last timeline or drawing edit", "撤销上一次时间轴或绘制操作"),
+	entry!("timeline.inactive", "inactive", "未激活"),
+	entry!("timeline.hidden", "hidden", "隐藏"),
+	entry!("timeline.parent_label", "Parent", "父级"),
+	entry!("timeline.local_label", "Local", "局部"),
+	// Symbols panel
+	entry!("symbols.empty_no_doc", "Open a document to browse symbols.", "请打开文档以浏览元件库。"),
+	entry!("symbols.waiting", "Waiting for symbol library state...", "正在等待元件库状态…"),
+	entry!("symbols.empty_no_defs", "No symbol definitions in this document.", "当前文档暂无元件定义。"),
+	entry!("symbols.definitions", "Definitions", "元件定义"),
+	entry!("symbols.double_click_hint", "double-click to edit", "双击进入编辑"),
+	entry!("symbols.instances", "Instances", "实例"),
+	entry!("symbols.back_to_scene", "Back to Scene", "返回场景"),
+	entry!("symbols.shared", "shared", "共享"),
+	entry!("symbols.inst", "inst", "实例"),
+	entry!("symbols.clips", "clips", "片段"),
+	entry!("symbols.slots", "slots", "插槽"),
+	entry!("symbols.symbol_fallback", "Symbol", "元件"),
+	// Export & common dialogs
+	entry!("dialog.export", "Export", "导出"),
+	entry!("dialog.export_document", "Export Document", "导出文档"),
+	entry!("dialog.file_name", "File Name", "文件名"),
+	entry!("dialog.file_type", "File Type", "文件类型"),
+	entry!("dialog.scale_factor", "Scale Factor", "缩放比例"),
+	entry!("dialog.bounds", "Bounds", "导出范围"),
+	entry!("dialog.all_artwork", "All Artwork", "全部画稿"),
+	entry!("dialog.selection", "Selection", "选中内容"),
+	entry!("dialog.artboards", "Artboards", "画板"),
+	entry!("dialog.transparent_background", "Transparent Background", "透明背景"),
+	entry!("dialog.preferences", "Preferences", "偏好设置"),
+	entry!("dialog.interface_scale", "Interface Scale", "界面缩放"),
+	entry!("dialog.reset_defaults", "Reset to Defaults", "恢复默认"),
+	entry!("dialog.cancel", "Cancel", "取消"),
+	entry!("dialog.ok", "OK", "确定"),
+	entry!("dialog.dont_save", "Don't Save", "不保存"),
+	entry!("dialog.apply", "Apply", "应用"),
+	entry!("dialog.confirm", "Confirm", "确认"),
+	entry!("dialog.demo_artwork", "Demo Artwork", "示例作品"),
+	entry!("dialog.about_graphite", "About Graphite", "关于 Graphite"),
+	// Intentionally untranslated contract entry to verify English fallback behavior.
+	entry!("contract.english_fallback_probe", "English Fallback Probe"),
 ]);
+
+const CONTEXT_LOCALE_ID: &str = "graphite_ui_locale";
+
+/// Store the active UI locale in egui context temp data so leaf widgets can translate labels.
+pub fn set_context_locale(ctx: &Context, locale: Locale) {
+	ctx.data_mut(|data| data.insert_temp(Id::unique(CONTEXT_LOCALE_ID), locale));
+}
+
+/// Read the active UI locale from egui context temp data (defaults to [`Locale::EnUs`]).
+pub fn context_locale(ctx: &Context) -> Locale {
+	ctx.data(|data| data.get_temp::<Locale>(Id::unique(CONTEXT_LOCALE_ID))).unwrap_or_default()
+}
 
 /// Convenience lookup against [`DEFAULT_CATALOG`] with automatic fallback to `en-US`.
 pub fn translate(locale: Locale, key: &str) -> &str {
 	DEFAULT_CATALOG.translate(locale, key)
+}
+
+/// Translate a catalog key using the active locale stored in `ctx`.
+pub fn tr_key<'a>(ctx: &Context, key: &'a str) -> &'a str {
+	DEFAULT_CATALOG.translate(context_locale(ctx), key)
+}
+
+/// Translate an English UI label using the active locale stored in `ctx`.
+/// Unknown strings (such as user-authored layer/symbol/document names) pass through unchanged.
+pub fn tr_ui<'a>(ctx: &Context, english: &'a str) -> &'a str {
+	DEFAULT_CATALOG.translate_english(context_locale(ctx), english)
 }
 
 /// Runtime locale state held by the desktop UI store.
@@ -164,6 +396,10 @@ impl I18nState {
 		DEFAULT_CATALOG.translate(self.locale, key)
 	}
 
+	pub fn ui_text<'a>(&self, english: &'a str) -> &'a str {
+		DEFAULT_CATALOG.translate_english(self.locale, english)
+	}
+
 	pub fn text_in<'a>(&self, catalog: &'a impl TextCatalog, key: &'a str) -> &'a str {
 		catalog.translate(self.locale, key)
 	}
@@ -194,15 +430,23 @@ mod tests {
 		assert_eq!(i18n.locale(), Locale::EnUs);
 		assert_eq!(i18n.text("panel.timeline"), "Timeline");
 		assert_eq!(i18n.text("action.export_g2da"), "Export G2DA…");
+		assert_eq!(i18n.text("contract.english_fallback_probe"), "English Fallback Probe");
 
 		i18n.set_locale(Locale::ZhCn);
 		assert_eq!(i18n.text("panel.timeline"), "时间轴");
+		assert_eq!(i18n.text("action.export_g2da"), "导出 G2DA…");
 		// Entry missing zh-CN automatically falls back to en-US.
-		assert_eq!(i18n.text("action.export_g2da"), "Export G2DA…");
+		assert_eq!(i18n.text("contract.english_fallback_probe"), "English Fallback Probe");
 		// Unknown key falls back to the key string itself.
 		assert_eq!(i18n.text("missing.key"), "missing.key");
+		// English UI lookup translates known UI labels and leaves user names untouched.
+		assert_eq!(i18n.ui_text("File"), "文件");
+		assert_eq!(i18n.ui_text("Export…"), "导出…");
+		assert_eq!(i18n.ui_text("Select Tool"), "选择工具");
+		assert_eq!(i18n.ui_text("主角_剑"), "主角_剑");
 
 		assert_eq!(i18n.toggle(), Locale::EnUs);
 		assert_eq!(i18n.text("panel.timeline"), "Timeline");
+		assert_eq!(i18n.ui_text("File"), "File");
 	}
 }

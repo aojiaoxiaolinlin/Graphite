@@ -92,6 +92,8 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 	let mut waiting_press = None;
 	let mut latest_drop_target = None;
 	let mut latest_kept_areas = None;
+	let mut latest_ime_area = None;
+	let mut latest_locale = editor.stores.i18n.locale();
 
 	if events.send(UiEvent::Ready).is_err() {
 		return;
@@ -158,6 +160,13 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 					scale = new_scale as f32;
 					ui_repaint = true;
 				}
+				UiCommand::SetLocale(locale) => {
+					if editor.stores.i18n.locale() != locale {
+						editor.stores.i18n.set_locale(locale);
+						latest_locale = locale;
+						ui_repaint = true;
+					}
+				}
 				UiCommand::Refresh => ui_repaint = true,
 				UiCommand::Message(messages) => {
 					#[cfg(feature = "interaction-bench")]
@@ -212,11 +221,21 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 				..Default::default()
 			};
 			editor::frame(&ctx, |frame| frame.incoming_drag = input.incoming_drag);
+			crate::i18n::set_context_locale(&ctx, editor.stores.i18n.locale());
 			#[cfg(feature = "interaction-bench")]
 			let layout_start = Instant::now();
 			let output = ctx.run_ui(raw_input, |ui| editor.ui(ui));
 			#[cfg(feature = "interaction-bench")]
 			crate::benchmark::elapsed("layout", layout_start);
+			let current_locale = editor.stores.i18n.locale();
+			if current_locale != latest_locale {
+				latest_locale = current_locale;
+				crate::i18n::set_context_locale(&ctx, current_locale);
+				if events.send(UiEvent::LocaleChanged(current_locale)).is_err() {
+					return;
+				}
+				ui_repaint = true;
+			}
 			focus_report = editor::frame(&ctx, |frame| press_hold.drawn(frame, &mut editor.commands));
 
 			let tooltip_was_visible = editor.stores.tooltip.visible_at.is_some();
@@ -262,6 +281,14 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 			if latest_kept_areas.as_ref() != Some(&kept_areas) {
 				latest_kept_areas = Some(kept_areas.clone());
 				if events.send(UiEvent::KeptAreas(kept_areas)).is_err() {
+					return;
+				}
+			}
+
+			let ime_area = output.platform_output.ime.map(|ime| window_area(ime.cursor_rect, scale));
+			if latest_ime_area != ime_area {
+				latest_ime_area = ime_area;
+				if events.send(UiEvent::ImeArea(ime_area)).is_err() {
 					return;
 				}
 			}

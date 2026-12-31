@@ -13,5 +13,6 @@ pub(crate) const APP_WINDOW_PLACEMENT_FILE_NAME: &str = "window.ron";
 pub(crate) const APP_CRASH_LOG_FILE_NAME: &str = "crash.log";
 pub(crate) const APP_PREVIOUS_CRASH_LOG_FILE_NAME: &str = "crash.previous.log";
 pub(crate) const APP_PREFERENCES_FILE_NAME: &str = "preferences.ron";
+pub(crate) const APP_LOCALE_FILE_NAME: &str = "locale.txt";
 pub(crate) const APP_DOCUMENTS_DIRECTORY_NAME: &str = "documents";
 pub(crate) const APP_RESOURCES_DIRECTORY_NAME: &str = "resources";

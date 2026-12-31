@@ -1,5 +1,6 @@
 use crate::components::editor::{Cx, keep_state, take_state};
 use crate::components::layout::scrollbar::{self, Look};
+use crate::i18n;
 use crate::theme::{self, *};
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use graphite_editor::messages::animation::AnimationMessage;
@@ -77,14 +78,14 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	let start = std::time::Instant::now();
 	let body = ui.max_rect();
 	let Some(document_id) = cx.stores.portfolio.documents.get(cx.stores.portfolio.active_document_index).map(|doc| doc.id) else {
-		draw_empty_message(ui, body, "Open a document to inspect its timeline.");
+		draw_empty_message(ui, body, i18n::tr_key(ui.ctx(), "timeline.empty_no_doc"));
 		return;
 	};
 
 	let view = cx.stores.portfolio.animation_views.get(&document_id).cloned();
 	let panel = cx.stores.portfolio.animation_panels.get(&document_id).cloned();
 	let (Some(view), Some(panel)) = (view, panel) else {
-		draw_empty_message(ui, body, "Waiting for timeline state...");
+		draw_empty_message(ui, body, i18n::tr_key(ui.ctx(), "timeline.waiting"));
 		return;
 	};
 
@@ -99,7 +100,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 
 	let content_rect = Rect::from_min_max(pos2(body.min.x, toolbar_rect.max.y), body.max);
 	let Some(clip) = panel.active_clip.as_ref() else {
-		draw_empty_message(ui, content_rect, "No animation clip in this document.");
+		draw_empty_message(ui, content_rect, i18n::tr_key(ui.ctx(), "timeline.empty_no_clip"));
 		keep_state(ui, id, state);
 		return;
 	};
@@ -219,27 +220,31 @@ fn show_toolbar(
 	bar.horizontal_centered(|ui| {
 		ui.spacing_mut().item_spacing.x = 6.;
 
-		let play_label = if panel.playing { "Pause" } else { "Play" };
+		let play_label = if panel.playing {
+			i18n::tr_key(ui.ctx(), "timeline.pause")
+		} else {
+			i18n::tr_key(ui.ctx(), "timeline.play")
+		};
 		if ui.button(play_label).clicked() {
 			cx.commands.push(AnimationMessage::ToggleLivePreview.into());
 		}
 
-		if ui.button("|<").on_hover_text("Restart Animation (Tick 0)").clicked() {
+		if ui.button("|<").on_hover_text(i18n::tr_key(ui.ctx(), "timeline.restart_tooltip")).clicked() {
 			cx.commands.push(AnimationMessage::RestartAnimation.into());
 		}
 
 		let step = u64::from(view.timebase.ticks_per_frame().max(1));
-		if ui.button("<").on_hover_text("Previous Frame").clicked() {
+		if ui.button("<").on_hover_text(i18n::tr_key(ui.ctx(), "timeline.prev_frame_tooltip")).clicked() {
 			cx.commands.push(AnimationMessage::SetTick { tick: current_tick.saturating_sub(step) }.into());
 		}
-		if ui.button(">").on_hover_text("Next Frame").clicked() {
+		if ui.button(">").on_hover_text(i18n::tr_key(ui.ctx(), "timeline.next_frame_tooltip")).clicked() {
 			let max_tick = panel.active_clip.as_ref().map_or(u64::MAX, |c| u64::from(c.duration));
 			cx.commands
 				.push(AnimationMessage::SetTick { tick: current_tick.saturating_add(step).min(max_tick) }.into());
 		}
 		if ui
-			.add_enabled(!panel.clips.is_empty(), egui::Button::new("Export G2DA…"))
-			.on_hover_text("Export the current document and all its clips as a G2DA v1 animation")
+			.add_enabled(!panel.clips.is_empty(), egui::Button::new(i18n::tr_key(ui.ctx(), "action.export_g2da")))
+			.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.export_g2da_tooltip"))
 			.clicked()
 		{
 			cx.stores.portfolio.export_g2da = Some(document_id);
@@ -272,9 +277,9 @@ fn show_toolbar(
 				.definitions
 				.iter()
 				.find(|d| d.definition_id == editing.definition_id)
-				.map_or("Symbol", |d| d.name.as_str());
-			ui.colored_label(COLOR_OVERLAY_BLUE, format!("Editing: {def_name}"));
-			if ui.button("Exit Symbol").clicked() {
+				.map_or(i18n::tr_key(ui.ctx(), "symbols.symbol_fallback"), |d| d.name.as_str());
+			ui.colored_label(COLOR_OVERLAY_BLUE, format!("{}: {def_name}", i18n::tr_key(ui.ctx(), "timeline.editing_prefix")));
+			if ui.button(i18n::tr_key(ui.ctx(), "timeline.exit_symbol")).clicked() {
 				cx.commands.push(AnimationMessage::ExitSymbolEdit { document_id }.into());
 			}
 		}
@@ -290,7 +295,7 @@ fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout
 	ui.painter().text(
 		pos2(header_rect.min.x + 8., header_rect.center().y),
 		Align2::LEFT_CENTER,
-		format!("Tracks ({})", clip.name),
+		format!("{} ({})", i18n::tr_key(ui.ctx(), "timeline.tracks"), clip.name),
 		FontId::proportional(11.),
 		COLOR_B_LIGHTGRAY,
 	);
@@ -361,7 +366,7 @@ fn draw_markers_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &Track
 	ui.painter().text(
 		pos2(rect.min.x + 8. + (indent as f32 * 14.), rect.center().y),
 		Align2::LEFT_CENTER,
-		format!("Markers ({})", markers.len()),
+		format!("{} ({})", i18n::tr_key(ui.ctx(), "timeline.markers"), markers.len()),
 		FontId::proportional(11.),
 		MARKER_COLOR,
 	);
@@ -408,7 +413,7 @@ fn draw_slot_row(
 
 	let header_rect = Rect::from_min_size(rect.min, vec2(layout.header_width, rect.height()));
 	let header_resp = ui.interact(header_rect, id.with("hdr"), Sense::click());
-	let active_art = slot.active_attachment(local_tick).unwrap_or("hidden");
+	let active_art = slot.active_attachment(local_tick).unwrap_or(i18n::tr_key(ui.ctx(), "timeline.hidden"));
 	let label = format!("{}: {active_art}", slot.slot);
 	ui.painter().text(
 		pos2(header_rect.min.x + 8. + (indent as f32 * 14.), header_rect.center().y),
@@ -491,7 +496,7 @@ fn draw_child_subtree(
 	let local_label = match local {
 		Some(lt) if lt.overridden => format!("F{} (T{}*)", lt.frame, lt.tick.round() as u64),
 		Some(lt) => format!("F{} (T{})", lt.frame, lt.tick.round() as u64),
-		None => "inactive".to_string(),
+		None => i18n::tr_key(ui.ctx(), "timeline.inactive").to_string(),
 	};
 	ui.painter().text(
 		pos2(toggle_rect.max.x + 4., row_rect.center().y),
@@ -536,9 +541,11 @@ fn draw_child_subtree(
 		ui.painter()
 			.line_segment([pos2(ruler_rect.min.x, ruler_rect.max.y), pos2(ruler_rect.max.x, ruler_rect.max.y)], Stroke::new(1., COLOR_1_NEARBLACK));
 		let parent_frame = (parent_tick.max(0.) as u64) / u64::from(parent_layout.ticks_per_frame);
+		let parent_label = i18n::tr_key(ui.ctx(), "timeline.parent_label");
+		let local_word = i18n::tr_key(ui.ctx(), "timeline.local_label");
 		let sub_label = match local {
-			Some(lt) => format!("Parent F{parent_frame} → Local F{} (T{})", lt.frame, lt.tick.round() as u64),
-			None => format!("Parent F{parent_frame} → Local inactive"),
+			Some(lt) => format!("{parent_label} F{parent_frame} → {local_word} F{} (T{})", lt.frame, lt.tick.round() as u64),
+			None => format!("{parent_label} F{parent_frame} → {local_word} {}", i18n::tr_key(ui.ctx(), "timeline.inactive")),
 		};
 		ui.painter().text(
 			pos2(origin_x + 12. + ((depth + 1) as f32 * 14.), ruler_rect.center().y),
@@ -618,7 +625,7 @@ fn show_exposure_editor_bar(
 	let mut bar = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect.shrink2(vec2(6., 3.))));
 	bar.horizontal_centered(|ui| {
 		ui.spacing_mut().item_spacing.x = 6.;
-		ui.label(format!("Slot: {}", slot.slot));
+		ui.label(format!("{}: {}", i18n::tr_key(ui.ctx(), "timeline.slot"), slot.slot));
 
 		if !slot.attachments.is_empty() {
 			egui::ComboBox::from_id_salt(id.with("att_select"))
@@ -633,8 +640,8 @@ fn show_exposure_editor_bar(
 		if let Some(local_tick) = slot_local_tick {
 			let local_frame = local_tick / u64::from(ticks_per_frame);
 			if ui
-				.button(format!("Redraw F{local_frame}"))
-				.on_hover_text("Split and replace only the current frame's exposure (single undo step)")
+				.button(format!("{} F{local_frame}", i18n::tr_key(ui.ctx(), "timeline.redraw")))
+				.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.redraw_tooltip"))
 				.clicked()
 				&& !state.draft_attachment.is_empty()
 			{
@@ -650,7 +657,7 @@ fn show_exposure_editor_bar(
 			}
 		}
 
-		ui.label("Span F");
+		ui.label(i18n::tr_key(ui.ctx(), "timeline.span"));
 		let max_frame = (clip_duration / ticks_per_frame).max(1);
 		ui.add(egui::DragValue::new(&mut state.draft_start_frame).range(0..=max_frame.saturating_sub(1)));
 		ui.label("..");
@@ -659,7 +666,7 @@ fn show_exposure_editor_bar(
 		}
 		ui.add(egui::DragValue::new(&mut state.draft_end_frame).range((state.draft_start_frame + 1)..=max_frame));
 
-		if ui.button("Set Exposure").clicked() && !state.draft_attachment.is_empty() {
+		if ui.button(i18n::tr_key(ui.ctx(), "timeline.set_exposure")).clicked() && !state.draft_attachment.is_empty() {
 			let start = state.draft_start_frame.saturating_mul(ticks_per_frame);
 			let end = state.draft_end_frame.saturating_mul(ticks_per_frame).min(clip_duration);
 			if start < end {
@@ -677,7 +684,10 @@ fn show_exposure_editor_bar(
 		}
 
 		if let Some(span) = active_span
-			&& ui.button("Clear Span").on_hover_text("Remove the explicit exposure span at the playhead").clicked()
+			&& ui
+				.button(i18n::tr_key(ui.ctx(), "timeline.clear_span"))
+				.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.clear_span_tooltip"))
+				.clicked()
 		{
 			cx.commands.push(
 				AnimationMessage::RemoveExposure {
@@ -690,7 +700,11 @@ fn show_exposure_editor_bar(
 			);
 		}
 
-		if ui.button("Undo").on_hover_text("Undo last timeline or drawing edit").clicked() {
+		if ui
+			.button(i18n::tr_key(ui.ctx(), "menu.edit.undo"))
+			.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.undo_tooltip"))
+			.clicked()
+		{
 			cx.commands.push(DocumentMessage::Undo.into());
 		}
 	});

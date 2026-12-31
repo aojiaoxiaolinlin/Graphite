@@ -31,6 +31,7 @@ pub(crate) enum UiCommand {
 	Input(InputEvent),
 	Resized { width: u32, height: u32 },
 	ScaleChanged(f64),
+	SetLocale(String),
 	Refresh,
 	Message(Vec<FrontendMessage>),
 }
@@ -51,6 +52,12 @@ pub(crate) enum UiEvent {
 	/// The parts of the viewport that take presses and scrolls instead of the canvas under them.
 	#[cfg_attr(not(feature = "ui_egui"), allow(dead_code))]
 	KeptAreas(Vec<WindowArea>),
+	/// Active IME cursor rectangle in physical window pixels, or `None` when no text input owns IME.
+	#[cfg_attr(not(feature = "ui_egui"), allow(dead_code))]
+	ImeArea(Option<WindowArea>),
+	/// Runtime UI locale changed by the user (`"en-US"` or `"zh-CN"`).
+	#[cfg_attr(not(feature = "ui_egui"), allow(dead_code))]
+	LocaleChanged(String),
 	Message(DesktopWrapperMessage),
 	Crashed,
 }

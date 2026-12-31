@@ -195,10 +195,26 @@ pub(super) fn show_text_input(ui: &mut Ui, cx: &mut Cx, id: Id, style: &Document
 		if has_focus && ui.input(|input| input.focused) && state.selection.is_collapsed() {
 			let caret = state.selection.focus().geometry(&laid_out.layout, 0.);
 			let ends = [caret.y0, caret.y1].map(|y| transform_point(to_screen, Point::new(caret.x0, y)));
-			let in_view = viewport.intersects(Rect::from_two_pos(ends[0], ends[1]).expand(style.text_caret_width));
+			let caret_rect = Rect::from_two_pos(ends[0], ends[1]).expand(style.text_caret_width);
+			let in_view = viewport.intersects(caret_rect);
 			if in_view && laid_out.shows_caret(&caret) && caret_blinks_on(ui, state.caret_shown_at) {
 				painter.line_segment(ends, Stroke::new(style.text_caret_width, color));
 			}
+		}
+
+		if has_focus {
+			let caret = state.selection.focus().geometry(&laid_out.layout, 0.);
+			let ends = [caret.y0, caret.y1].map(|y| transform_point(to_screen, Point::new(caret.x0, y)));
+			let cursor_rect = Rect::from_two_pos(ends[0], ends[1]).expand(style.text_caret_width).intersect(viewport);
+			let box_rect = screen_bounds(to_screen, size).intersect(viewport);
+			ui.ctx().output_mut(|output| {
+				output.ime = Some(egui::output::IMEOutput {
+					purpose: egui::IMEPurpose::Normal,
+					rect: if box_rect.is_positive() { box_rect } else { viewport },
+					cursor_rect: if cursor_rect.is_positive() { cursor_rect } else { viewport },
+					should_interrupt_composition: false,
+				});
+			});
 		}
 	}
 
@@ -717,5 +733,48 @@ mod tests {
 			}
 			assert!(!editing.pass(Vec::new()), "zoomed to {zoom}");
 		}
+	}
+
+	#[test]
+	fn ime_preedit_and_commit_update_canvas_text_and_publish_ime_cursor_area() {
+		let mut editing = Editing::new(textbox("", [1., 0., 0., 1., 100., 100.]));
+		let mut ime_output = None;
+		let run = |editing: &mut Editing, events: Vec<Event>, ime_output: &mut Option<egui::output::IMEOutput>| {
+			let raw = egui::RawInput {
+				screen_rect: Some(VIEWPORT),
+				events,
+				focused: true,
+				..Default::default()
+			};
+			let mut out = editing.ctx.run_ui(raw, |ui| {
+				let style: DocumentStyle = crate::theme::style(ui, &egui::class::Classes::default(), egui::widget_style::WidgetState::Noninteractive);
+				let mut cx = Cx {
+					stores: &mut editing.stores,
+					commands: &mut editing.commands,
+				};
+				show_text_input(&mut ui.new_child(UiBuilder::new().max_rect(VIEWPORT)), &mut cx, Id::unique("doc"), &style);
+			});
+			*ime_output = out.platform_output.ime;
+			out.textures_delta.clear();
+		};
+
+		// First frame focuses the textbox and publishes an IME cursor area.
+		run(&mut editing, Vec::new(), &mut ime_output);
+		assert!(ime_output.is_some(), "focused canvas text box must publish IME cursor area");
+
+		// IME preedit + commit inserts Chinese text into the canvas text box.
+		run(
+			&mut editing,
+			vec![
+				Event::Ime(egui::ImeEvent::Preedit {
+					text: "zhong".to_string(),
+					active_range_chars: Some(0..5),
+				}),
+				Event::Ime(egui::ImeEvent::Commit("画布中文".to_string())),
+			],
+			&mut ime_output,
+		);
+		let current_text = editor::frame(&editing.ctx, |frame| frame.text_tool_input.as_ref().map(|input| input.text.clone()));
+		assert_eq!(current_text.as_deref(), Some("画布中文"));
 	}
 }

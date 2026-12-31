@@ -1,6 +1,6 @@
 use crate::consts::APP_NAME;
 use crate::event::AppEventScheduler;
-use crate::ui::Cursor;
+use crate::ui::{Cursor, WindowArea};
 use crate::wrapper::messages::{MenuItem, MouseKeys};
 use crate::wrapper::{WgpuInstance, WgpuSurface};
 use rfd::AsyncFileDialog;
@@ -12,7 +12,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::monitor::{Fullscreen, MonitorHandle};
-use winit::window::{Window as WinitWindow, WindowAttributes};
+use winit::window::{ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData, Window as WinitWindow, WindowAttributes};
 
 /// Somewhere the pointer was between two of its events.
 pub(crate) struct PassedPosition {
@@ -82,6 +82,7 @@ pub(crate) struct Window {
 	/// How the window was placed as of the last time it was saved, or was about to be maximized or go fullscreen.
 	last_placement: WindowPlacement,
 	saved_placement: WindowPlacement,
+	ime_enabled: bool,
 }
 
 impl Window {
@@ -116,6 +117,7 @@ impl Window {
 			custom_cursors: HashMap::new(),
 			last_placement: placement.clone(),
 			saved_placement: placement,
+			ime_enabled: false,
 		}
 	}
 
@@ -289,6 +291,37 @@ impl Window {
 	pub(crate) fn end_pointer_lock(&self) {
 		let _ = self.winit_window.set_cursor_grab(winit::window::CursorGrabMode::None);
 		self.winit_window.set_cursor_visible(true);
+	}
+
+	/// Enables or disables OS IME input for the window and keeps its candidate popup anchored to the active text cursor area.
+	pub(crate) fn update_ime(&mut self, cursor_area: Option<WindowArea>) {
+		match cursor_area {
+			Some(area) => {
+				let position: winit::dpi::Position = area.position.into();
+				let size: winit::dpi::Size = area.size.into();
+				if !self.ime_enabled {
+					let caps = ImeCapabilities::new().with_hint_and_purpose().with_cursor_area();
+					let data = ImeRequestData::default()
+						.with_hint_and_purpose(ImeHint::NONE, ImePurpose::Normal)
+						.with_cursor_area(position, size);
+					if let Some(enable) = ImeEnableRequest::new(caps, data) {
+						if self.winit_window.request_ime_update(ImeRequest::Enable(enable)).is_ok() {
+							self.ime_enabled = true;
+						}
+					}
+				} else if self.winit_window.ime_capabilities().is_some_and(|caps| caps.cursor_area()) {
+					let _ = self
+						.winit_window
+						.request_ime_update(ImeRequest::Update(ImeRequestData::default().with_cursor_area(position, size)));
+				}
+			}
+			None => {
+				if self.ime_enabled {
+					let _ = self.winit_window.request_ime_update(ImeRequest::Disable);
+					self.ime_enabled = false;
+				}
+			}
+		}
 	}
 
 	pub(crate) fn touchpad_events(&self) -> Vec<WindowEvent> {

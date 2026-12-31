@@ -13,6 +13,8 @@ pub(crate) enum AppEvent {
 	},
 	DropTargetChange(Option<TransferTarget>),
 	KeptAreasChange(Vec<WindowArea>),
+	ImeAreaChange(Option<WindowArea>),
+	LocaleChanged(String),
 	UiInitialized,
 	DesktopWrapperMessage(DesktopWrapperMessage),
 	McpIpcRequest(McpIpcRequest),
