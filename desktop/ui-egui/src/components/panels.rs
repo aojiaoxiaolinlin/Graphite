@@ -1,3 +1,4 @@
+pub(crate) mod ai_workbench;
 pub(crate) mod collaboration;
 pub(crate) mod data;
 pub(crate) mod document;

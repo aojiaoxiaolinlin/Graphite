@@ -1,5 +1,6 @@
 use crate::components::editor::{Cx, TooltipExt};
 use crate::components::layout::atoms;
+use crate::components::panels::ai_workbench;
 use crate::components::widgets::widget_layout::{self, SpanClass, SpanStyle};
 use crate::i18n;
 use crate::stores::tooltip::TooltipContent;
@@ -12,10 +13,12 @@ use graphite_editor::messages::layout::utility_types::layout_widget::LayoutTarge
 pub(crate) const HEIGHT: f32 = 24.;
 const MARGIN: f32 = 4.;
 const FADE_WIDTH: f32 = 40.;
+const AI_BUTTON_WIDTH: f32 = 76.;
 const LOCALE_BUTTON_WIDTH: f32 = 42.;
 
 const HINTS: &str = "hints";
 const INFO: &str = "info";
+const AI_WORKBENCH: &str = "ai-workbench";
 const LOCALE: &str = "locale";
 
 #[derive(Clone, Debug)]
@@ -77,11 +80,13 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 	let info_width = widget_layout::natural_row_width(ui, &cx.stores.status_bar_info_layout, span(SpanClass::StatusBarInfo));
 	let mut info_group = container(&style.layout, Align2::RIGHT_TOP);
 	info_group.push_right(slot(INFO, vec2(info_width, rect.height())));
+	info_group.push_right(slot(AI_WORKBENCH, vec2(AI_BUTTON_WIDTH, rect.height())));
 	info_group.push_right(slot(LOCALE, vec2(LOCALE_BUTTON_WIDTH, rect.height())));
 	let custom = info_group.measure(ui, rect.size()).paint_at(ui, rect);
 	let Some(info) = atoms::custom_rect(&custom, IdSalt::new(INFO)) else {
 		return;
 	};
+	let ai_rect = atoms::custom_rect(&custom, IdSalt::new(AI_WORKBENCH));
 	let locale_rect = atoms::custom_rect(&custom, IdSalt::new(LOCALE));
 
 	let mut hints_layout = style.layout.clone();
@@ -118,6 +123,10 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 		|stores| &mut stores.status_bar_info_layout,
 		|cx, layout| widget_layout::show_row_of_natural_width(ui, cx, info.left_top(), layout, LayoutTarget::StatusBarInfo, span(SpanClass::StatusBarInfo)),
 	);
+
+	if let Some(ai_rect) = ai_rect {
+		ai_workbench::show_status_bar_toggle(ui, cx, ai_rect);
+	}
 
 	if let Some(locale_rect) = locale_rect {
 		let button_rect = locale_rect.shrink2(vec2(3., 3.));

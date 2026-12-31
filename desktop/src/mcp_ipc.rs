@@ -135,6 +135,12 @@ pub(crate) struct McpIpcHandle {
 	_task: tokio::task::JoinHandle<()>,
 }
 
+impl McpIpcHandle {
+	pub(crate) fn socket_path(&self) -> &Path {
+		&self.socket_path
+	}
+}
+
 impl Drop for McpIpcHandle {
 	fn drop(&mut self) {
 		if let Some(tx) = self.shutdown.take() {

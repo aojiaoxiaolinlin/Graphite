@@ -1,6 +1,6 @@
 use crate::data_transfer::TransferTarget;
 use crate::mcp_ipc::McpIpcRequest;
-use crate::ui::{Cursor, WindowArea};
+use crate::ui::{AiWorkbenchAction, Cursor, WindowArea};
 use crate::wrapper::Texture;
 use crate::wrapper::messages::{DataTransfer, DesktopWrapperMessage, IngestAction};
 
@@ -15,6 +15,7 @@ pub(crate) enum AppEvent {
 	KeptAreasChange(Vec<WindowArea>),
 	ImeAreaChange(Option<WindowArea>),
 	LocaleChanged(String),
+	AiWorkbenchAction(AiWorkbenchAction),
 	UiInitialized,
 	DesktopWrapperMessage(DesktopWrapperMessage),
 	McpIpcRequest(McpIpcRequest),
