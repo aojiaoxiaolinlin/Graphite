@@ -771,7 +771,10 @@ impl Editor {
 
 	fn editable_document(&self, document_id: &str, revision: &str) -> Result<(DocumentId, &DocumentMessageHandler), SelectionError> {
 		let (id, document) = self.selection_document()?;
-		if document.network_interface.transaction_status() != TransactionStatus::Finished || document.previewed_history_step().is_some() {
+		if document.network_interface.transaction_status() != TransactionStatus::Finished
+			|| document.previewed_history_step().is_some()
+			|| self.dispatcher.message_handlers.animation_message_handler.is_scrubbing(Some(id))
+		{
 			return Err(SelectionError::Busy);
 		}
 		if document_id != id.0.to_string() || revision != document.current_hash().to_string() {
@@ -790,7 +793,10 @@ impl Editor {
 
 	fn cached_request(&self, document_id: &str, request_id: &str) -> Result<Option<&idempotency::Cached>, SelectionError> {
 		let (id, document) = self.selection_document()?;
-		if document.network_interface.transaction_status() != TransactionStatus::Finished || document.previewed_history_step().is_some() {
+		if document.network_interface.transaction_status() != TransactionStatus::Finished
+			|| document.previewed_history_step().is_some()
+			|| self.dispatcher.message_handlers.animation_message_handler.is_scrubbing(Some(id))
+		{
 			return Err(SelectionError::Busy);
 		}
 		if document_id != id.0.to_string() {
@@ -908,9 +914,76 @@ impl Editor {
 		}
 		messages.insert(0, DocumentMessage::StartTransaction.into());
 		messages.push(DocumentMessage::EndTransaction.into());
+		messages.push(OverlaysMessage::Draw.into());
 		self.handle_message(Message::Batched {
 			messages: messages.into_boxed_slice(),
 		})
+	}
+
+	/// Select the global primary working color from a `#rrggbb` hex string (used by desktop IPC integration tests).
+	pub fn select_working_color_hex(&mut self, hex: &str) -> Result<Vec<FrontendMessage>, SelectionError> {
+		let color = Color::from(parse_color(hex)?);
+		Ok(self.handle_message(ToolMessage::SelectWorkingColor { color, primary: true }))
+	}
+
+	/// Inspect planar face regions, per-region fills, shared boundary segments, and boundary gap for a vector layer.
+	pub fn inspect_layer_topology(&self, layer_id: &str) -> Result<serde_json::Value, SelectionError> {
+		let (_, doc) = self.selection_document()?;
+		let layer = resolve_layer(&doc.network_interface, layer_id)?;
+		let vector = doc
+			.network_interface
+			.compute_modified_vector(layer)
+			.ok_or_else(|| SelectionError::UnsupportedPath(layer_id.to_owned()))?;
+		let regions = vector.construct_face_regions();
+		let fills = doc
+			.network_interface
+			.layer_path_node(layer)
+			.and_then(|(_, m)| m)
+			.map(|m| m.region_fills().clone())
+			.unwrap_or_default();
+		let layer_to_doc = doc.metadata().transform_to_document(layer);
+		let regions_json: Vec<serde_json::Value> = regions
+			.iter()
+			.map(|r| {
+				let doc_pt = layer_to_doc.transform_point2(r.interior_point);
+				let fill_hex = fills.get(&r.id).copied().map(|c| {
+					let css = graphene_std::color::SRGBA8::from(c).to_css_hex();
+					css.get(..7).unwrap_or(&css).to_ascii_lowercase()
+				});
+				serde_json::json!({
+					"id": serde_json::to_value(r.id).unwrap_or_default().to_string(),
+					"interiorPoint": [doc_pt.x, doc_pt.y],
+					"fill": fill_hex,
+				})
+			})
+			.collect();
+		let mut shared_segments = Vec::new();
+		for i in 0..regions.len() {
+			for j in (i + 1)..regions.len() {
+				for seg_id in graphene_std::vector::shared_boundary_segments(&regions[i], &regions[j]) {
+					if let Some((start_id, end_id, _)) = vector.segment_points_from_id(seg_id) {
+						let start_pos = vector.position_from_id(start_id).map(|p| layer_to_doc.transform_point2(p));
+						let end_pos = vector.position_from_id(end_id).map(|p| layer_to_doc.transform_point2(p));
+						shared_segments.push(serde_json::json!({
+							"id": seg_id.inner().to_string(),
+							"startAnchor": start_id.inner().to_string(),
+							"endAnchor": end_id.inner().to_string(),
+							"startPos": start_pos.map(|p| [p.x, p.y]),
+							"endPos": end_pos.map(|p| [p.x, p.y]),
+						}));
+					}
+				}
+			}
+		}
+		let gap = graphene_std::vector::max_shared_boundary_gap(&vector.vector, &vector.paths);
+		Ok(serde_json::json!({
+			"regionCount": regions.len(),
+			"regions": regions_json,
+			"sharedSegments": shared_segments,
+			"maxSharedBoundaryGap": gap,
+			"anchorCount": vector.anchor_points().count(),
+			"closed": vector.anchor_endpoints().count() == 0,
+		}))
 	}
 }
 

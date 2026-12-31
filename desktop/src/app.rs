@@ -82,6 +82,8 @@ pub(crate) struct App {
 	viewport_frames_bound: u64,
 	window_frames_presented: u64,
 	animation_views_sent: u64,
+	animation_panels_sent: u64,
+	playhead_updates_sent: u64,
 	viewport_logical_offset: DVec2,
 	exiting: bool,
 	exit_reason: ExitReason,
@@ -242,6 +244,8 @@ impl App {
 			viewport_frames_bound: 0,
 			window_frames_presented: 0,
 			animation_views_sent: 0,
+			animation_panels_sent: 0,
+			playhead_updates_sent: 0,
 			viewport_logical_offset: DVec2::ZERO,
 			exiting: false,
 			exit_reason: ExitReason::Shutdown,
@@ -940,6 +944,8 @@ impl App {
 						"viewportFramesBound": self.viewport_frames_bound,
 						"windowFramesPresented": self.window_frames_presented,
 						"animationViewsSent": self.animation_views_sent,
+						"animationPanelsSent": self.animation_panels_sent,
+						"playheadUpdatesSent": self.playhead_updates_sent,
 						"viewportSize": [texture.width(), texture.height()],
 						"pixel": pixel_info,
 					})));
@@ -991,8 +997,16 @@ impl App {
 	}
 
 	fn send_or_queue_ui_message(&mut self, message: Vec<FrontendMessage>) {
-		if self.mcp_ipc_handle.is_some() && message.iter().any(|item| matches!(item, FrontendMessage::UpdateAnimationView { .. })) {
-			self.animation_views_sent += 1;
+		if self.mcp_ipc_handle.is_some() {
+			if message.iter().any(|item| matches!(item, FrontendMessage::UpdateAnimationView { .. })) {
+				self.animation_views_sent += 1;
+			}
+			if message.iter().any(|item| matches!(item, FrontendMessage::UpdateAnimationPanel { .. })) {
+				self.animation_panels_sent += 1;
+			}
+			if message.iter().any(|item| matches!(item, FrontendMessage::UpdateAnimationPlayhead { .. })) {
+				self.playhead_updates_sent += 1;
+			}
 		}
 		if self.ui_initialized {
 			self.ui.send(UiCommand::Message(message));

@@ -153,6 +153,8 @@ pub struct AnimationMessageHandler {
 	animation_time_mode: AnimationTimeMode,
 	/// The playback of each document that has been played, seeked, or restarted, while every other document is stopped at tick 0.
 	playbacks: HashMap<DocumentId, Playback>,
+	/// Documents whose timeline playhead is actively being scrubbed by the user.
+	scrubbing: HashSet<DocumentId>,
 	pub(crate) view_subscribed: bool,
 	view_options: HashMap<DocumentId, AnimationViewOptions>,
 	last_view: Option<AnimationView>,
@@ -164,11 +166,16 @@ impl AnimationMessageHandler {
 			return;
 		}
 		self.view_options.retain(|id, _| portfolio.documents.contains_key(id));
+		self.scrubbing.retain(|id| portfolio.documents.contains_key(id));
 		let Some(id) = portfolio.active_document_id.filter(|id| portfolio.documents.contains_key(id)) else {
 			self.last_view = None;
 			self.last_panel = None;
+			self.scrubbing.clear();
 			return;
 		};
+		if self.last_view.as_ref().is_some_and(|prev| prev.document_id != id) {
+			self.scrubbing.clear();
+		}
 		let animation = &portfolio.documents[&id].animation;
 		let tick = self.playback_position(Some(id), animation.timebase).tick;
 		let options = self.view_options.get(&id).cloned().unwrap_or_default();
@@ -251,11 +258,15 @@ impl AnimationMessageHandler {
 		self.playback(document_id).is_playing()
 	}
 
+	pub fn is_scrubbing(&self, document_id: Option<DocumentId>) -> bool {
+		document_id.is_some_and(|id| self.scrubbing.contains(&id))
+	}
+
 	pub fn animation_time_mode(&self) -> AnimationTimeMode {
 		self.animation_time_mode
 	}
 
-	pub(crate) fn view_options(&self, document_id: DocumentId) -> AnimationViewOptions {
+	pub fn view_options(&self, document_id: DocumentId) -> AnimationViewOptions {
 		self.view_options.get(&document_id).cloned().unwrap_or_default()
 	}
 
@@ -428,6 +439,16 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				responses.add(OverlaysMessage::Draw);
 				// Update the restart and pause/play buttons
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
+			}
+			AnimationMessage::SetScrubbing { scrubbing } => {
+				self.scrubbing.retain(|id| portfolio.documents.contains_key(id));
+				if scrubbing {
+					if let Some(document_id) = portfolio.active_document_id.filter(|id| portfolio.documents.contains_key(id)) {
+						self.scrubbing.insert(document_id);
+					}
+				} else {
+					self.scrubbing.clear();
+				}
 			}
 			AnimationMessage::SetFrame { frame } => {
 				let Some(document) = portfolio.active_document() else { return };

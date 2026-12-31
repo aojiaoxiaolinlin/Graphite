@@ -15,6 +15,11 @@ impl Editor {
 		Some((id, portfolio.document(id)?))
 	}
 
+	/// Read-only access to the animation playback/view handler for desktop IPC inspection.
+	pub fn animation_handler(&self) -> &AnimationMessageHandler {
+		&self.dispatcher.message_handlers.animation_message_handler
+	}
+
 	pub fn handle_message<T: Into<Message>>(&mut self, message: T) -> Vec<FrontendMessage> {
 		self.dispatcher.handle_message(message, true);
 
