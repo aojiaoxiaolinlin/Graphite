@@ -35,6 +35,8 @@ struct Manifest {
 struct Source {
 	id: String,
 	#[serde(default)]
+	rig: animation_asset::Rig,
+	#[serde(default)]
 	parameters: Vec<Parameter>,
 	#[serde(default)]
 	joints: Vec<Joint>,
@@ -112,6 +114,7 @@ impl Source {
 		}
 		Ok(Definition {
 			id: self.id,
+			rig: self.rig,
 			parameters: self.parameters,
 			joints: self.joints,
 			sockets: self.sockets,

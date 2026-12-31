@@ -58,6 +58,12 @@ impl Hash for Deformation {
 	}
 }
 
+impl Hash for TwoBoneIk {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		(&self.root, &self.mid, &self.tip, self.clockwise, &self.target, bits(self.weight)).hash(state);
+	}
+}
+
 impl Hash for Rig {
 	fn hash<H: Hasher>(&self, state: &mut H) {
 		if self.is_empty() {

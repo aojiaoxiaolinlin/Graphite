@@ -34,14 +34,14 @@ impl Rig {
 		self.parameters.is_empty() && self.joints.is_empty() && self.slots.is_empty() && !self.has_advanced_bindings()
 	}
 
-	/// Authoring-only in v1. G2DA v1 needs these baked into ordinary channels and exposures before export.
+	/// The exporter emits the G2DA v1 advanced rig block only for assets using these bindings.
 	pub fn has_advanced_bindings(&self) -> bool {
 		!self.two_bone_ik.is_empty() || !self.skins.is_empty() || !self.layers.is_empty()
 	}
 }
 
 /// Two consecutive bones. The tip is the end effector, with the bend measured in Y-down definition space.
-#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TwoBoneIk {
 	pub root: String,
@@ -49,6 +49,9 @@ pub struct TwoBoneIk {
 	pub tip: String,
 	pub clockwise: bool,
 	pub target: IkTarget,
+	/// Fraction of the shortest local rotation from the blended pose to the IK solution.
+	#[serde(default = "normal_rate")]
+	pub weight: f64,
 }
 
 /// Names of live scalar parameters in definition-local design units. Instance overrides use the existing ranges.
@@ -273,6 +276,8 @@ pub enum TimelineError {
 	Transform(String),
 	#[error("Invalid parameter: {0}")]
 	Parameter(String),
+	#[error("Invalid IK weight for tip {0}")]
+	IkWeight(String),
 	#[error("Invalid blend weight for motion layer {0}")]
 	LayerWeight(String),
 	#[error("Invalid sampler {1} in {0:?}")]

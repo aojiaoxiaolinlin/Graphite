@@ -1,11 +1,14 @@
 use super::*;
-use animation_asset::{Child, Clip, Definition, Mode, Path, Value};
+use animation_asset::{Child, Definition, Mode, Path, Value};
+use animation_rig::{Bone, solve_two_bone};
+use std::borrow::Cow;
 
 /// Host-owned inputs for one character. Sampling borrows these immutably.
 pub struct Instance<'a> {
 	player: &'a Player,
 	parameters: Vec<Value>,
 	clocks: Vec<Option<f64>>,
+	rigs: BTreeMap<usize, RigInputs>,
 	display_scale: f64,
 }
 
@@ -96,6 +99,7 @@ impl Player {
 			player: self,
 			parameters: defaults(self.root_definition()),
 			clocks: vec![None; self.clocks.len()],
+			rigs: BTreeMap::new(),
 			display_scale: 1.,
 		}
 	}
@@ -105,11 +109,12 @@ fn defaults(definition: &Definition) -> Vec<Value> {
 	definition.parameters.iter().map(|p| p.default).collect()
 }
 
-struct BoundLayer {
+struct BoundLayer<'a> {
 	clip: usize,
 	tick: f64,
 	weight: f64,
-	mask: Option<Vec<Target>>,
+	mask: Option<Cow<'a, [Target]>>,
+	input: Option<&'a LayerInput>,
 }
 
 impl<'a> Instance<'a> {
@@ -131,6 +136,46 @@ impl<'a> Instance<'a> {
 		Ok(())
 	}
 
+	/// Replace the live controls for one placement. An empty path selects the root.
+	/// Resolve and validate everything before replacing the previous controls.
+	pub fn set_rig(&mut self, path: &[&str], inputs: &RigInputs) -> Result<()> {
+		let mut index = 0;
+		for &id in path {
+			let node = &self.player.nodes[index];
+			let plan = &self.player.plans[node.definition];
+			let Target::Child(child) = lookup(&plan.targets, "instance", id)? else {
+				return Err(Error::Invalid(format!("{id}: expected instance")));
+			};
+			index = node.first_child + child;
+		}
+		let definition = self.player.nodes[index].definition;
+		let plan = &self.player.plans[definition];
+		let def = &self.player.asset.definitions[definition];
+		if let Some(name) = &inputs.skin
+			&& !plan.skins.contains_key(name)
+		{
+			return Err(Error::Unknown { kind: "skin", id: name.clone() });
+		}
+		for (tip, weight) in &inputs.ik_weights {
+			if !def.rig.two_bone_ik.iter().any(|ik| ik.tip == *tip) || !(0.0..=1.).contains(weight) {
+				return Err(Error::Invalid(format!("{tip}: invalid IK weight or tip")));
+			}
+		}
+		for (id, input) in &inputs.layers {
+			if !def.rig.layers.iter().any(|layer| layer.id == *id) || !input.valid() {
+				return Err(Error::Invalid(format!("{id}: invalid motion layer input")));
+			}
+			for (name, &value) in &input.parameters {
+				let parameter = lookup(&plan.parameters, "layer parameter", name)?;
+				if !def.parameters[parameter].accepts(value) {
+					return Err(Error::Parameter(name.clone()));
+				}
+			}
+		}
+		self.rigs.insert(index, inputs.clone());
+		Ok(())
+	}
+
 	/// Supply a local tick directly, or use None to follow the authored time mapping again.
 	pub fn set_time(&mut self, name: &str, tick: Option<f64>) -> Result<()> {
 		let id = lookup(&self.player.clocks, "time channel", name)?;
@@ -145,7 +190,7 @@ impl<'a> Instance<'a> {
 		self.blend(&[Layer::new(clip, tick)], 0)
 	}
 
-	fn bind(&self, layer: &Layer) -> Result<BoundLayer> {
+	fn bind(&self, layer: &Layer) -> Result<BoundLayer<'static>> {
 		let plan = self.player.root();
 		let clip = lookup(&plan.clip_ids, "clip", layer.clip)?;
 		if !layer.tick.is_finite() || !(0.0..=1.0).contains(&layer.weight) {
@@ -160,7 +205,8 @@ impl<'a> Instance<'a> {
 			clip,
 			tick: local_time(layer.tick, duration, layer.looping),
 			weight: layer.weight,
-			mask,
+			mask: mask.map(Cow::Owned),
+			input: None,
 		})
 	}
 
@@ -198,12 +244,26 @@ impl<'a> Instance<'a> {
 				tick: pose.tick,
 				weight: 1.,
 				mask: None,
+				input: None,
 			}];
 			let active = if i == 0 { layers.as_slice() } else { &nested };
 			for layer in active {
-				pose.apply(layer, &definition.clips[layer.clip], &plan.clips[layer.clip], &self.clocks, children, &mut samples)?;
+				pose.apply(layer, definition, plan, &self.clocks, children, &mut samples)?;
 			}
-			pose.solve(plan, definition, visible_tick, children, self.display_scale)?;
+			let inputs = self.rigs.get(&i);
+			for (layer, binding) in definition.rig.layers.iter().zip(&plan.layers) {
+				let input = inputs.and_then(|controls| controls.layers.get(&layer.id));
+				let tick = input.and_then(|value| value.tick).unwrap_or(pose.tick);
+				let bound = BoundLayer {
+					clip: binding.clip,
+					tick: local_time(tick, definition.clips[binding.clip].duration, input.is_some_and(|value| value.looping)),
+					weight: input.and_then(|value| value.weight).unwrap_or(layer.weight),
+					mask: Some(Cow::Borrowed(&binding.mask)),
+					input,
+				};
+				pose.apply(&bound, definition, plan, &self.clocks, children, &mut samples)?;
+			}
+			pose.solve(plan, definition, visible_tick, children, self.display_scale, inputs)?;
 		}
 		Ok(Frame { poses })
 	}
@@ -289,20 +349,26 @@ impl<'a> Pose<'a> {
 		&self.slots
 	}
 
-	fn scalar(&self, id: usize) -> f64 {
-		let Value::Scalar(value) = self.parameters[id] else { unreachable!("checked scalar binding") };
+	fn scalar(input: Value) -> f64 {
+		let Value::Scalar(value) = input else { unreachable!("checked scalar binding") };
 		value
 	}
 
-	fn apply(&mut self, layer: &BoundLayer, clip: &Clip, compiled: &ClipPlan, clocks: &[Option<f64>], children: &mut [Option<Self>], samples: &mut Vec<f64>) -> Result<()> {
+	fn apply(&mut self, layer: &BoundLayer, definition: &Definition, plan: &Plan, clocks: &[Option<f64>], children: &mut [Option<Self>], samples: &mut Vec<f64>) -> Result<()> {
 		if layer.weight == 0. {
 			return Ok(());
 		}
+		let clip = &definition.clips[layer.clip];
+		let compiled = &plan.clips[layer.clip];
+		let scalar = |i: usize| {
+			let value = layer.input.and_then(|input| input.parameters.get(&definition.parameters[i].name));
+			Self::scalar(value.copied().unwrap_or(self.parameters[i]))
+		};
 		samples.clear();
 		for (sampler, input) in clip.samplers.iter().zip(&compiled.inputs) {
 			let value = match input {
 				Input::Time(id) => id.and_then(|i| clocks[i]).unwrap_or(layer.tick),
-				Input::Parameter(i) => self.scalar(*i),
+				Input::Parameter(i) => scalar(*i),
 			};
 			samples.push(curve::evaluate(sampler, value));
 		}
@@ -312,10 +378,10 @@ impl<'a> Pose<'a> {
 			}
 			let mut value = match track.source {
 				Source::Sampler(i) => samples[i],
-				Source::Parameter(i) => self.scalar(i),
+				Source::Parameter(i) => scalar(i),
 			};
 			if let Some(i) = track.scale_by {
-				value *= self.scalar(i);
+				value *= scalar(i);
 			}
 			if !value.is_finite() {
 				return Err(Error::Invalid(format!("{}: non-finite channel output", clip.name)));
@@ -345,12 +411,44 @@ impl<'a> Pose<'a> {
 		binding.parent.map_or(self.world, |index| self.transforms[index].world)
 	}
 
-	fn solve(&mut self, plan: &Plan, definition: &'a Definition, tick: f64, children: &mut [Option<Self>], display_scale: f64) -> Result<()> {
+	fn solve_ik(&mut self, plan: &Plan, definition: &Definition, inputs: Option<&RigInputs>) -> Result<()> {
+		for (ik, binding) in definition.rig.two_bone_ik.iter().zip(&plan.ik) {
+			let weight = inputs.and_then(|controls| controls.ik_weights.get(&ik.tip)).copied().unwrap_or(ik.weight);
+			let target = DVec2::new(Self::scalar(self.parameters[binding.x]), Self::scalar(self.parameters[binding.y]));
+			// Compose only the ancestor chain. Earlier constraints are already in the locals.
+			let mut parent = DAffine2::IDENTITY;
+			let mut ancestor = plan.transforms[binding.root].parent;
+			while let Some(i) = ancestor {
+				parent = affine(self.transforms[i].local) * parent;
+				ancestor = plan.transforms[i].parent;
+			}
+			let bone = |index: usize| {
+				let local = self.transforms[index].local;
+				Bone {
+					translation: local.translation.into(),
+					rotation: local.rotation,
+					scale: local.scale.into(),
+				}
+			};
+			let tip = self.transforms[binding.tip].local.translation.into();
+			let [root, mid] = solve_two_bone(parent, bone(binding.root), bone(binding.mid), tip, target, ik.clockwise, weight);
+			if !root.is_finite() || !mid.is_finite() {
+				return Err(Error::Invalid(format!("{}: non-finite IK solution", ik.tip)));
+			}
+			self.transforms[binding.root].local.rotation = root;
+			self.transforms[binding.mid].local.rotation = mid;
+		}
+		Ok(())
+	}
+
+	fn solve(&mut self, plan: &Plan, definition: &'a Definition, tick: f64, children: &mut [Option<Self>], display_scale: f64, inputs: Option<&RigInputs>) -> Result<()> {
 		for (parameter, &value) in definition.parameters.iter().zip(&self.parameters) {
 			if !parameter.accepts(value) {
 				return Err(Error::Parameter(parameter.name.clone()));
 			}
 		}
+		self.solve_ik(plan, definition, inputs)?;
+		let skin = inputs.and_then(|controls| controls.skin.as_ref()).map(|name| &plan.skins[name]);
 		for &i in &plan.order {
 			let parent = self.parent_world(&plan.transforms[i]);
 			self.transforms[i].world = parent * affine(self.transforms[i].local);
@@ -360,7 +458,12 @@ impl<'a> Pose<'a> {
 			let spans = &plan.clips[self.clip].exposures[i];
 			let next = spans.partition_point(|span| f64::from(span.end) <= tick);
 			let active = spans.get(next).filter(|span| f64::from(span.start) <= tick);
-			if let Some(index) = active.map_or(slot.default, |span| span.attachment) {
+			// A skin supplies the slot drawing, while an explicit blank exposure still hides it.
+			if active.is_some_and(|span| span.attachment.is_none()) {
+				continue;
+			}
+			let remap = skin.and_then(|mapping| mapping.get(&i)).copied();
+			if let Some(index) = remap.or_else(|| active.map_or(slot.default, |span| span.attachment)) {
 				let art = &definition.slots[i].attachments[index];
 				self.slots[i].draw(art, &slot.drawings[index], &self.transforms, display_scale)?;
 			}

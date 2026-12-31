@@ -35,6 +35,7 @@ name = "animation-player"
 version = "0.1.0"
 dependencies = [
  "animation-asset",
+ "animation-rig",
  "glam",
  "kurbo",
  "serde_json",
@@ -50,6 +51,15 @@ dependencies = [
  "clap",
  "resvg",
  "tempfile",
+]
+
+[[package]]
+name = "animation-rig"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "kurbo",
+ "serde",
 ]
 
 [[package]]
