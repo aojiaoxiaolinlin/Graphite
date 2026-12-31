@@ -439,7 +439,7 @@ MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA python3 animation-bevy/acceptance.py
 
 ### 统一场景与测量边界
 
-基线 `75c95f79b`，含桌面同画布联调和 Bevy 联调。按第二轮第 3 项，每项从同一份 AOJIAO-27 保存重开的双角色工程启动独立桌面进程。两人共享手、剑和剑光，保留双骨骼 IK、蒙皮、换装及上下身分层。原样例的主片段没有换画，压测时按 24,000 tick/s、24 fps 延长到 12 秒，每秒的第 12、13 帧切到 `night` 袖口。固定窗口 1200 × 800、UI 比例 1、画布 500%，展开 101 → 102 → 103 → 104，洋葱皮前后各两帧，透明度 0.45。初始 16 层，第 12 帧取得 42 条洋葱皮轮廓。[评估条件](ROADMAP-NEXT.md#第二轮集成) · [原画生成](tools/graphite-animation-export/tests/project/advanced.rs) · [压测脚本](tools/graphite-mcp/tests/egui_interaction_bench.py)
+基线 `75c95f79b`，含桌面同画布联调和 Bevy 联调。按第二轮第 3 项，每项从同一份 AOJIAO-27 保存重开的双角色工程启动独立桌面进程。两人共享手、剑和剑光，保留双骨骼 IK、蒙皮、换装及上下身分层。原样例的主片段没有换画，压测时按 24,000 tick/s、24 fps 延长到 12 秒，每秒的第 12、13 帧切到 `night` 袖口。固定窗口 1200 × 800、UI 比例 1、画布 500%，展开 101 → 102 → 103 → 104，洋葱皮前后各两帧，透明度 0.45。初始 16 层，第 12 帧取得 42 条洋葱皮轮廓。[评估条件](https://github.com/aojiaoxiaolinlin/Graphite/blob/75c95f79b/ROADMAP-NEXT.md#第二轮集成) · [原画生成](tools/graphite-animation-export/tests/project/advanced.rs) · [压测脚本](tools/graphite-mcp/tests/egui_interaction_bench.py)
 
 - ① 每秒 120 个桌面指针事件，24 个一笔，压力按正弦从 0.2 升至接近 1 后回落，开启平滑与变宽轮廓。校验两名角色的四个洋葱皮偏移、新增图层数及末笔闭合轮廓。悬停只计入负载。每个有效笔样本取编辑器处理完成后开始求值、生成视口纹理、绑定并呈现的首帧，同一帧可以包含多个采样点。
 - ② 按住 Shift 往返拖动标尺，每秒发出 60 次移动，位置由实际标尺矩形换算，经 egui 指针事件和 `SetTick` 回到面板。用往返互异的 tick 匹配播放头，校验子轨道展开、曝光区间及增量消息。
@@ -515,9 +515,9 @@ done
 
 脚本输出逐项 JSON 汇总，`--output` 保存带纳秒时间戳的输入、前端消息、纹理提交和呈现事件，另存内存与 CPU 样本。只有编译 `interaction-bench` 且由脚本给子进程设置 `GRAPHITE_INTERACTION_BENCH` 才启用采集和驱动命令。将测试命令中的特性换成 `graphite-desktop/ui_egui` 可核对普通构建。两种配置各通过 653 项（桌面 30、egui 603、导出 14、MCP 6），0 失败。
 
-## 第四、五阶段合入索引（PR #20–#39）
+## 第四、五阶段合入索引（PR #20–#41）
 
-按 `develop` 第一父链列出合并提交。验收列摘录各任务在交付版本上的结果，测试范围随任务而变。第四阶段收口于 `0ec6f23dd`，第五阶段前两波收口于 `23056cc42`。
+按 `develop` 第一父链列出合并提交。验收列摘录各任务在交付版本上的结果，测试范围随任务而变。第四阶段收口于 `0ec6f23dd`，第五阶段收口于 `78bb19c20`。
 
 ### 第四阶段 · 双角色边跑边挥剑
 
@@ -548,6 +548,8 @@ done
 | [#37](https://github.com/aojiaoxiaolinlin/Graphite/pull/37) | `8d71b38fa` | AOJIAO-36 | 修正时间轴 IPC 的 ikTargets 序列化 | F11–13 均返回双手腕目标，未绑定工程返回空数组，wrapper 与桌面共 662 项通过 |
 | [#38](https://github.com/aojiaoxiaolinlin/Graphite/pull/38) | `79e3ee79b` | AOJIAO-37 | 统一播放栏、时间轴和元件库，接入曲线与序列导出 | 专项 15 项通过，曝光、子片段、曲线撤销重做与 GDD 重开一致，共 1,998 项通过 |
 | [#39](https://github.com/aojiaoxiaolinlin/Graphite/pull/39) | `23056cc42` | AOJIAO-38 | AI 协作面板、范围、四联预览、采纳 / 拒绝与历史定位 | 桌面 IPC 第 5e 步验证采纳仅一次、幂等重放、拒绝零历史，日志级别 error 下七步通过 |
+| [#40](https://github.com/aojiaoxiaolinlin/Graphite/pull/40) | `2fa76b522` | AOJIAO-39 | 中文工作台联调、按视口更新序号等待呈现帧、修复序列导出的片段名解析 | 默认日志下 IPC 第 1–8 步通过，覆盖中文保存重开、IK、曲线和 F11–14 离线对照 |
+| [#41](https://github.com/aojiaoxiaolinlin/Graphite/pull/41) | `78bb19c20` | AOJIAO-40 | Windows RTX 4080 负载复测，IPC 直接读取 `document_geometry_pending` | 720 次压感请求进入编辑器前的累计耗时减少 92.36%，压感 / 拖动 / 播放并发 MCP 输入 P95 为 16.985 / 14.032 / 11.019 ms。1,999 项通过，2 项忽略 |
 
 ### 分阶段回归命令
 
@@ -721,4 +723,109 @@ foreach ($rev in '23056cc42','314f350d6','0ec6f23dd','d8c1a2ad9') {
 
 ```powershell
 cargo test --locked --profile fast-bench -p graphite-desktop -p graphite-mcp -p graphite-animation-export --no-default-features --features graphite-desktop/interaction-bench --test project run_and_swing_on_shared_rig
+```
+
+## 2027-01-01 · 第六阶段合入索引（PR #42–#44）
+
+以下是各 PR 交付时的记录。AOJIAO-42 在合并后的同一基线上重新生成工程、测量误差并核验四工作区。
+
+| PR | 合并提交 | AOJIAO | 交付 | 验收记录 |
+| --- | --- | --- | --- | --- |
+| [#42](https://github.com/aojiaoxiaolinlin/Graphite/pull/42) | `954fa12c1` | AOJIAO-45 | 播放器复用 `SampleScratch`，Bevy 共享资产与多实体基准 | Release 100 实例 `sample_into` 稳态 0 次分配 / 0 B，P50 67.28 µs，加速 1.32 倍。100 实体无头 `App::update()` P50 915.41 µs，每实体 25.5 KiB。运行时 49 项、Bevy 8 项通过 |
+| [#43](https://github.com/aojiaoxiaolinlin/Graphite/pull/43) | `5730144ab` | AOJIAO-43 | 绑定与导出工作区、双语检查器、四套独立布局 | 1,974 项通过，2 项忽略。4 工作区 × 2 种语言 × 4 档缩放 × 4 种宽度共 128 组切换通过。F11–14 PNG RGBA 和 SVG 与独立渲染器一致 |
+| [#44](https://github.com/aojiaoxiaolinlin/Graphite/pull/44) | `843d1347c` | AOJIAO-46 | 桌面默认启用 `ui_egui`，保留旧命令与显式 `cef_bundle` | 桌面 37 项、egui 641 项通过。15 组特性解析覆盖默认无 CEF 和显式 CEF 入口。WSL2 实窗 IPC 第 1–8 步 11.46 s 通过 |
+
+### 第六阶段回归
+
+AOJIAO-42 从 `develop@843d1347c` 切出 `feature/phase6-acceptance`。环境为 WSL2 Linux x86_64、Core i7-1355U、12 个逻辑 CPU、Rust / Cargo 1.98.1。
+
+**四工作区 IPC 修复**。新增第 8 步断言后，在基线默认构建上切到 `Rigging` 即返回 `InvalidParams`。原适配器只解析两项 `WorkspacePreset`，直接读取 `layout.preset` 也会将绑定和导出报告为绘制。现在[桌面 IPC](desktop/wrapper/src/mcp_ipc.rs) 复用工作区栏的 `DesktopWorkspace` 与 `SwitchDesktopWorkspace`，切换响应和后续查询都用 `desktop_workspace()` 识别当前布局，保留旧存档格式。
+
+**默认 egui 实窗**。[第 1–8 步](tools/graphite-mcp/tests/e2e_desktop_ipc.py) 在默认日志下用时 **12.41 s**。第 7 步独立填色与画布像素一致，拖动共享边、保存重开再编辑的间隙均为 0。第 8 步在 F12（12000 tick）进入元件路径 `10 → 20 → 30 → 40`，依次切换动画、绑定、导出、绘制，逐次核对可见面板、文档 ID 与版本、视点、播放头、选区、编辑路径和历史长度。随后在绑定工作区拖动双骨 IK，在动画工作区修改曲线，在导出工作区经 IPC 导出序列。中文命名经 GDD 重开保留，重启保留 `zh-CN`。
+
+**独立渲染对照**。指定本轮构建的 `ANIMATION_RENDER_BIN`，显式路径失效时测试报错。双角色 `swing` 的 F11–14 与同一份 G2DA v1 的 `scene` 输出按帧对应，24 fps、512 × 512、透明背景。四帧共 1,048,576 个像素的 RGBA 全部相同，PNG 压缩文件字节有差异。四份 SVG 分别为 604 / 298 / 592 / 598 B，逐字节相同。原生文件选择器和 Windows 键盘输入不在本轮实窗覆盖内。
+
+**全量测试**。三个工作区合计 **2,196 项通过，0 失败，0 编译警告**。编辑器沿用 2 项单测和 5 项文档测试的忽略标记。默认桌面依赖树含 `graphite-desktop-ui-egui`，无 CEF。独立 `animation-runtime` 工作区的锁定依赖树中 Bevy 包数为 0。
+
+| 范围 | 通过 | 重点核验 |
+| --- | ---: | --- |
+| `graphite-desktop` / `graphite-desktop-ui-egui --lib` | 37 / 641 | 四工作区 128 组切换、曲线选区与 AI 协作、绑定和导出检查器 |
+| `graphite-editor` / `document-format` | 1,319 / 114 | 旧布局恢复、视点与选区、动画事务、存储与迁移 |
+| `graphite-animation-export` / `graphite-desktop-wrapper` / `graphite-mcp` | 18 / 4 / 6 | 工程直出、程序化烘焙、独立渲染对照和导出错误处理 |
+| `animation-runtime` / `animation-bevy` | 49 / 8 | 采样一致性、缓存回退、2 / 32 / 100 实体共享 G2DA v1、时钟与换装隔离、剑尖与袖口挂点误差小于 0.5 px |
+
+#### 同源工程与几何误差
+
+通过 `GRAPHITE_SWING_DIR` 同时保存编辑器参考姿势和 G2DA v1，独立播放器与 Bevy 读取相同的导出资产。按[既有距离算法](tools/graphite-animation-export/tests/project/metric.rs)对编辑器、播放器和 Bevy 两两比较。表内取三组中的最大值，单位为 px，均严格小于 0.5。
+
+| 场景 | G2DA 字节 | 姿势 / 轮廓 | 剑尖最大误差 | 轮廓最大误差 | 验证结果 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `swing` | 14,106 | 30 / 312 | 0.0000302505 | 0.231492 | 网格复用 12 次，翻转回退 6 次 |
+| `run+swing` | 5,835 | 12 / 72 | 0.0000350712 | 0.117750 | 6/6 次换装保持 ID、顺序与剑尖稳定，4/4 次标记命中，暂停或定位没有重复事件 |
+
+WSL2 上用 Mesa 25.2.8 D3D12（Intel Iris Xe）离屏回放 Bevy 网格。双角色 `swing` 与 `run+swing` 的 GPU P50 / P95 分别为 36.927 / 48.385 µs 和 32.968 / 41.875 µs，计时不含窗口呈现。
+
+#### 多实例采样
+
+两个 Release 示例各自构造一份共享资产。[播放器](animation-runtime/animation-bench/examples/multi_instance.rs) 用线程 CPU 时间，预热 60 轮后测 360 轮，逐实例核对两种采样输出。[Bevy](animation-bevy/examples/multi_instance_bench.rs) 测设置时刻和无头更新的墙钟时间，预热 30 轮后测 180 轮。耗时均为整批 P50 / P95，单位 µs。零分配仅指预热后的 `sample_into`。
+
+| 实例数 | `sample` | `sample_into` | 复用后堆分配次数 / 字节 | Bevy 更新 | 含姿势与网格的每实体增量 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1.79 / 2.35 | 1.29 / 1.34 | 0 / 0 | 18.39 / 20.05 | 26.3 KiB |
+| 32 | 23.30 / 25.61 | 17.93 / 19.43 | 0 / 0 | 182.53 / 365.46 | 22.8 KiB |
+| 100 | 71.68 / 118.16 | 53.58 / 90.51 | 0 / 0 | 575.07 / 947.23 | 24.7 KiB |
+
+100 实例原接口每批分配 1,465 次、267,840 B，复用后 P50 加速 1.34 倍。此处比较同轮两种接口，历史 PR #42 的运行环境和调度可能不同。
+
+**Windows 待办**。待 Windows 节点上线后，AOJIAO-44 补齐原生桌面 MCP IPC、发现与重连、跨平台自动化。AOJIAO-41 在 PR #44 的默认 egui 构建上验证 Windows 启动，并选择性移植上游 [PR #5314](https://github.com/GraphiteEditor/Graphite/pull/5314) 的 IME、候选窗和修饰键修复。[验收范围与下一阶段候选](ROADMAP-NEXT.md)
+
+#### 复现本轮验收
+
+在 Linux 图形会话的仓库根目录执行。首次构建按[桌面说明](desktop/README.md)准备资源。本轮按 [CI](.github/workflows/check.yml) 校验并解压字体、图标归档，第三方许可文件用测试占位。为限定在两个缓存目录内，分步运行 [acceptance.py](animation-bevy/acceptance.py) 的测试和示例，两个独立工作区串行共用动画缓存。
+
+```sh
+set -e
+export CARGO_TARGET_DIR="$HOME/.cache/graphite-target-p6-w2-accept"
+export CARGO_BUILD_JOBS=8
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=0
+anim="$HOME/.cache/graphite-anim-target-p6-w2-accept"
+export GRAPHITE_SWING_DIR="$CARGO_TARGET_DIR/scene"
+export ANIMATION_RENDER_BIN="$anim/debug/animation-render"
+mkdir -p "$GRAPHITE_SWING_DIR"
+
+cargo build --locked -p graphite-desktop -p graphite-mcp
+cargo tree --locked -p graphite-desktop --prefix none > "$CARGO_TARGET_DIR/desktop.tree"
+grep '^graphite-desktop-ui-egui ' "$CARGO_TARGET_DIR/desktop.tree"
+if grep -Ei '^(graphite-desktop-ui-cef|cef[-_ ]|libcef)' "$CARGO_TARGET_DIR/desktop.tree"; then exit 1; fi
+(
+    cd animation-runtime
+    export CARGO_TARGET_DIR="$anim"
+    cargo test --workspace --locked
+    cargo build --locked -p animation-render
+    cargo tree --workspace --locked --prefix none > "$anim/runtime.tree"
+    if grep -i '^bevy' "$anim/runtime.tree"; then exit 1; fi
+)
+python3 -B tools/graphite-mcp/tests/e2e_desktop_ipc.py
+cargo test --locked -p graphite-desktop -p graphite-editor -p graphite-animation-export \
+    -p graphite-desktop-wrapper -p graphite-mcp -p document-format
+cargo test --locked -p graphite-desktop-ui-egui --lib
+(
+    export CARGO_TARGET_DIR="$anim"
+    cd animation-bevy
+    cargo test --workspace --locked
+    cd ../animation-runtime
+    cargo run --release --locked -p animation-bench --example multi_instance
+    cargo run --release --locked -p animation-bench --example swing -- "$GRAPHITE_SWING_DIR/swing.g2da"
+    cd ../animation-bevy
+    cargo run --release --locked --example multi_instance_bench
+    cargo run --release --locked --example acceptance -- "$GRAPHITE_SWING_DIR"
+)
+```
+
+同一图形环境下继续运行离屏检查，需 C++17、EGL 和 OpenGL 开发库。
+
+```sh
+c++ -std=c++17 -O2 animation-bevy/examples/acceptance/gpu.cpp -lEGL -lGL -o "$GRAPHITE_SWING_DIR/gpu"
+EGL_PLATFORM=surfaceless GALLIUM_DRIVER=d3d12 "$GRAPHITE_SWING_DIR/gpu" \
+    "$GRAPHITE_SWING_DIR/mesh-1.bin" "$GRAPHITE_SWING_DIR/mesh-2.bin" "$GRAPHITE_SWING_DIR/run-swing.bin"
 ```
