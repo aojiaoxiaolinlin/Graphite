@@ -12,6 +12,9 @@ pub enum AnimationMessage {
 	RefreshView,
 	/// Enter definition editing from the Symbol Library panel (view-only, plus optional source layer selection).
 	EnterSymbolEdit { document_id: DocumentId, path: super::view::SymbolEditPath },
+	/// Pop a single breadcrumb, restoring the parent canvas when available.
+	ReturnToParent { document_id: DocumentId },
+	EditInstance { document_id: DocumentId, revision: String, path: super::view::SymbolEditPath, edit: super::view::InstanceEdit },
 	/// Return from definition editing to the root scene timeline.
 	ExitSymbolEdit { document_id: DocumentId },
 	/// Single-frame redraw on a slot exposure (splits containing span or creates a 1-frame exposure; single undo step).

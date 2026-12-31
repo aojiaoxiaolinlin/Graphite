@@ -387,6 +387,14 @@ pub enum DocumentMessage {
 	UngroupLayer {
 		layer: LayerNodeIdentifier,
 	},
+	SetSymbolOpacity {
+		instance: document_format::animation::InstanceId,
+		opacity: Option<f64>,
+	},
+	RestoreSymbolView {
+		ptz: super::utility_types::misc::PTZ,
+		selection: Vec<NodeId>,
+	},
 	PTZUpdate,
 	SelectionStepBack,
 	SelectionStepForward,

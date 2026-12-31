@@ -2300,6 +2300,21 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				responses.add(NodeGraphMessage::SelectedNodesUpdated);
 				responses.add(NodeGraphMessage::SendGraph);
 			}
+			DocumentMessage::SetSymbolOpacity { instance, opacity } => {
+				if let Err(error) = self.set_symbol_opacity(instance, opacity) {
+					responses.add(DialogMessage::DisplayDialogError {
+						title: "Edit Instance Failed".into(),
+						description: error.to_string(),
+					});
+				}
+			}
+			DocumentMessage::RestoreSymbolView { ptz, mut selection } => {
+				// A layer may have been removed while editing the symbol.
+				selection.retain(|node| self.network_interface.document_network().nodes.contains_key(node));
+				self.document_ptz = ptz;
+				responses.add(DocumentMessage::PTZUpdate);
+				responses.add(NodeGraphMessage::SelectedNodesSet { nodes: selection });
+			}
 			DocumentMessage::PTZUpdate => {
 				if !self.graph_view_overlay_open {
 					let transform = self.navigation_handler.calculate_offset_transform(viewport.center_in_viewport_space().into(), &self.document_ptz);

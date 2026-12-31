@@ -8,7 +8,8 @@ use crate::messages::prelude::*;
 use super::TimingInformation;
 use super::contract::{CurveEditorMessage, RigGizmoDelta, RigGizmoHandle, RigGizmoMessage};
 use super::panel::AnimationPanelState;
-use super::view::{AnimationView, AnimationViewOptions};
+use super::view::{AnimationView, AnimationViewOptions, InstanceEdit, SymbolEditPath};
+use crate::messages::portfolio::document::utility_types::misc::PTZ;
 use document_format::animation::{ClipId, InstanceId};
 use graph_craft::document::NodeId;
 
@@ -160,6 +161,14 @@ struct ActiveRigDrag {
 	handle: RigGizmoHandle,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct SymbolBookmark {
+	path: Option<SymbolEditPath>,
+	clip: Option<ClipId>,
+	ptz: PTZ,
+	selection: Vec<NodeId>,
+}
+
 #[derive(Default, Debug, Clone, PartialEq, ExtractField)]
 pub struct AnimationMessageHandler {
 	timestamp: f64,
@@ -170,6 +179,7 @@ pub struct AnimationMessageHandler {
 	scrubbing: HashSet<DocumentId>,
 	pub(crate) view_subscribed: bool,
 	view_options: HashMap<DocumentId, AnimationViewOptions>,
+	symbol_parents: HashMap<DocumentId, Vec<SymbolBookmark>>,
 	last_view: Option<AnimationView>,
 	last_panel: Option<AnimationPanelState>,
 	/// Pre-preview `(document_id, committed_revision, baseline_animation)` held while dragging a curve handle/keyframe.
@@ -184,6 +194,7 @@ impl AnimationMessageHandler {
 		if !self.view_subscribed {
 			return;
 		}
+		self.symbol_parents.retain(|id, _| portfolio.documents.contains_key(id));
 		self.view_options.retain(|id, _| portfolio.documents.contains_key(id));
 		self.scrubbing.retain(|id| portfolio.documents.contains_key(id));
 		let Some(id) = portfolio.active_document_id.filter(|id| portfolio.documents.contains_key(id)) else {
@@ -222,6 +233,68 @@ impl AnimationMessageHandler {
 		if self.last_panel.as_ref() != Some(&panel) {
 			self.last_panel = Some(panel.clone());
 			responses.add(FrontendMessage::UpdateAnimationPanel { state: Box::new(panel) });
+		}
+	}
+
+	/// Save only actual ancestors. Jumping directly into a deep placement still
+	/// permits walking up its path, with the original scene saved until exit.
+	fn navigate_symbol(&mut self, portfolio: &PortfolioMessageHandler, document_id: DocumentId, next: Option<SymbolEditPath>, responses: &mut VecDeque<Message>) {
+		let Some(doc) = portfolio.active_document().filter(|_| portfolio.active_document_id == Some(document_id)) else {
+			return;
+		};
+		let view = self.view_options.entry(document_id).or_default();
+		if next == view.editing || next.as_ref().is_some_and(|path| !path.valid(&doc.animation)) {
+			return;
+		}
+		let parents = self.symbol_parents.entry(document_id).or_default();
+		let mut restore = None;
+		if let Some(index) = parents.iter().position(|bookmark| bookmark.path == next) {
+			restore = Some(parents.remove(index));
+			parents.truncate(index);
+		} else if let Some(path) = &next {
+			let ancestor = |entry: &SymbolEditPath| !entry.instance_path.is_empty() && (path.instance_path.is_empty() || path.instance_path.starts_with(&entry.instance_path));
+			parents.retain(|bookmark| bookmark.path.as_ref().is_none_or(ancestor));
+			if view.editing.as_ref().is_none_or(ancestor) {
+				parents.push(SymbolBookmark {
+					path: view.editing.clone(),
+					clip: view.clip_id,
+					ptz: doc.document_ptz,
+					selection: doc.network_interface.selected_nodes().selected_nodes().copied().collect(),
+				});
+			}
+		} else {
+			parents.clear();
+		}
+		let layer = next.as_ref().and_then(|path| doc.animation.definitions[&path.definition_id].layer_id);
+		// A definition can have several clips. Follow the placement's actual clip mapping.
+		view.clip_id = if let Some(bookmark) = &restore {
+			bookmark.clip
+		} else {
+			next.as_ref().and_then(|path| {
+				let (root, children) = path.instance_path.split_first()?;
+				let clip = doc.animation.instances.get(root)?.clip_id?;
+				children.iter().try_fold(clip, |clip, child| {
+					doc.animation
+						.clips
+						.get(&clip)?
+						.timeline
+						.children
+						.iter()
+						.find(|mapping| mapping.instance == *child)
+						.map(|mapping| mapping.clip)
+				})
+			})
+		};
+		view.editing = next;
+		self.view_subscribed = true;
+		self.refresh_view(portfolio, responses);
+		if let Some(bookmark) = restore {
+			responses.add(DocumentMessage::RestoreSymbolView {
+				ptz: bookmark.ptz,
+				selection: bookmark.selection,
+			});
+		} else if let Some(layer) = layer {
+			responses.add(NodeGraphMessage::SelectedNodesSet { nodes: vec![NodeId(layer)] });
 		}
 	}
 
@@ -636,40 +709,88 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 			AnimationMessage::SetView { document_id, options } => {
 				if portfolio.active_document_id == Some(document_id) && (0.0..=1.).contains(&options.onion_skin.opacity) {
 					self.view_subscribed = true;
+					if self.view_options.get(&document_id).and_then(|view| view.editing.as_ref()) != options.editing.as_ref() {
+						self.symbol_parents.remove(&document_id);
+					}
 					self.view_options.insert(document_id, options);
 					self.refresh_view(portfolio, responses);
 					responses.add(OverlaysMessage::Draw);
 				}
 			}
 			AnimationMessage::RefreshView => self.refresh_view(portfolio, responses),
-			AnimationMessage::EnterSymbolEdit { document_id, path } => {
-				if portfolio.active_document_id != Some(document_id) {
+			AnimationMessage::EnterSymbolEdit { document_id, path } => self.navigate_symbol(portfolio, document_id, Some(path), responses),
+			AnimationMessage::ExitSymbolEdit { document_id } => self.navigate_symbol(portfolio, document_id, None, responses),
+			AnimationMessage::ReturnToParent { document_id } => {
+				let Some(document) = portfolio.documents.get(&document_id) else { return };
+				let Some(current) = self.view_options.get(&document_id).and_then(|view| view.editing.as_ref()) else {
 					return;
-				}
-				self.view_subscribed = true;
-				let definition_id = path.definition_id;
-				let entry = self.view_options.entry(document_id).or_default();
-				entry.editing = Some(path);
-				entry.clip_id = None;
-				self.refresh_view(portfolio, responses);
-				if let Some(layer_id) = portfolio
-					.documents
-					.get(&document_id)
-					.and_then(|doc| doc.animation.definitions.get(&definition_id))
-					.and_then(|def| def.layer_id)
-				{
-					responses.add(NodeGraphMessage::SelectedNodesSet { nodes: vec![NodeId(layer_id)] });
-				}
+				};
+				let mut path = current.instance_path.clone();
+				path.pop();
+				let parent = if current.instance_path.is_empty() {
+					self.symbol_parents
+						.get(&document_id)
+						.and_then(|stack| stack.last()?.path.clone())
+						.filter(|path| path.valid(&document.animation))
+				} else {
+					path.last().and_then(|id| document.animation.instances.get(id)).map(|instance| SymbolEditPath {
+						definition_id: instance.definition_id,
+						instance_path: path,
+					})
+				};
+				self.navigate_symbol(portfolio, document_id, parent, responses);
 			}
-			AnimationMessage::ExitSymbolEdit { document_id } => {
-				if portfolio.active_document_id != Some(document_id) {
+			AnimationMessage::EditInstance { document_id, revision, path, edit } => {
+				let Some(document) = portfolio.active_document().filter(|_| portfolio.active_document_id == Some(document_id)) else {
+					return;
+				};
+				let Some((&root, relative)) = path.instance_path.split_first() else { return };
+				if !path.valid(&document.animation) || document.current_hash().to_string() != revision || self.rig_drag.is_some() || self.curve_preview_baseline.is_some() {
 					return;
 				}
-				self.view_subscribed = true;
-				let entry = self.view_options.entry(document_id).or_default();
-				entry.editing = None;
-				entry.clip_id = None;
-				self.refresh_view(portfolio, responses);
+				let instance = &document.animation.instances[&root];
+				if relative.is_empty() && instance.layer_id.is_some() {
+					let opacity = match edit {
+						InstanceEdit::Opacity(value) if instance.opacity != Some(value) && (0.0..=1.0).contains(&value) => Some(value),
+						InstanceEdit::Restore if instance.opacity.is_some() || !instance.overrides.parameters.is_empty() => None,
+						_ => return,
+					};
+					responses.add(DocumentMessage::StartTransaction);
+					responses.add(DocumentMessage::SetSymbolOpacity { instance: root, opacity });
+					responses.add(DocumentMessage::NameInteraction {
+						action: "Edit Instance Override".into(),
+					});
+					responses.add(DocumentMessage::EndTransaction);
+					responses.add(DocumentMessage::DocumentStructureChanged);
+					responses.add(AnimationMessage::RefreshView);
+					responses.add(NodeGraphMessage::RunDocumentGraph);
+					return;
+				}
+				self.commit_animation_edit(portfolio, responses, "Edit Instance Override", |animation| {
+					let Some(instance) = animation.instances.get_mut(&root) else { return Ok(()) };
+					if relative.is_empty() {
+						match edit {
+							InstanceEdit::Opacity(value) if (0.0..=1.0).contains(&value) => instance.opacity = Some(value),
+							InstanceEdit::Restore => {
+								instance.opacity = None;
+								instance.overrides.parameters.clear();
+							}
+							_ => {}
+						}
+					} else if !matches!(edit, InstanceEdit::Opacity(_)) {
+						let offsets = &mut instance.overrides.offsets;
+						if let InstanceEdit::Offset(offset) = edit {
+							if let Some(binding) = offsets.iter_mut().find(|binding| binding.path == relative) {
+								binding.offset = offset;
+							} else {
+								offsets.push(document_format::animation::OffsetOverride { path: relative.to_vec(), offset });
+							}
+						} else {
+							offsets.retain(|binding| binding.path != relative);
+						}
+					}
+					Ok(())
+				});
 			}
 			AnimationMessage::RedrawFrame { clip_id, slot, tick, attachment } => {
 				self.commit_animation_edit(portfolio, responses, "Redraw Frame", |animation| {
