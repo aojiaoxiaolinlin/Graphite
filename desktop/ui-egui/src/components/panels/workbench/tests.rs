@@ -363,3 +363,46 @@ fn export_panel_keeps_the_full_ntsc_fraction_on_the_request() {
 	let request = h.state_mut().stores.portfolio.export_sequence.take().unwrap();
 	assert_eq!((request.fps, request.fps_denominator, request.step), (24000, 1001, 5));
 }
+
+#[test]
+fn batch_export_selects_distinct_placements_with_shared_or_individual_ranges() {
+	use graphite_animation_export::sequence::SequencePlan;
+	for &locale in Locale::ALL {
+		let mut h = harness(DesktopWorkspace::Export, locale);
+		let tr = |key| translate(locale, key);
+		h.run();
+		for key in ["timeline.seq_format_svg", "export.batch"] {
+			h.get_by_label(tr(key)).click();
+			h.run();
+		}
+		h.get_by_label(tr("export.select"));
+		h.get_by_label(&format!("grip #102 · {}", tr("export.local")));
+		for name in ["swing #10", "swing #11"] {
+			h.get_by_label(name).click();
+			h.run();
+		}
+		h.get_by_role_and_label(Role::SpinButton, tr("export.step")).set_value_accesskit(5.);
+		h.run();
+		h.get_by_role_and_label(Role::SpinButton, tr("export.start")).set_value_accesskit(3.);
+		h.run();
+		h.get_by_label(tr("timeline.seq_choose_folder")).click();
+		h.run();
+		let SequencePlan::Batch(shared) = h.state_mut().stores.portfolio.export_sequence.take().unwrap().plan() else {
+			panic!()
+		};
+		assert_eq!(shared.len(), 2);
+		assert_eq!((&*shared[0].clip, &*shared[1].clip), ("10/101", "11/101"));
+		assert!(shared.iter().all(|o| (o.start_frame, o.end_frame, o.step) == (3, 23, 5)));
+		h.get_by_label(tr("export.individual")).click();
+		h.run();
+		h.get_by_role_and_label(Role::SpinButton, &format!("swing #11 · {}", tr("export.end"))).set_value_accesskit(10.);
+		h.run();
+		h.get_by_label(tr("timeline.seq_choose_folder")).click();
+		h.run();
+		let SequencePlan::Batch(individual) = h.state_mut().stores.portfolio.export_sequence.take().unwrap().plan() else {
+			panic!()
+		};
+		assert_eq!((individual[0].end_frame, individual[1].end_frame), (23, 10));
+		assert!(h.state().commands.is_empty());
+	}
+}

@@ -604,8 +604,15 @@ fn show_sequence_export_dialog(
 				if ui.button(i18n::tr_key(ctx, "timeline.seq_cancel")).clicked() {
 					dialog.open = false;
 				}
-				if ui.add_enabled(validation_error.is_none(), egui::Button::new(i18n::tr_key(ctx, "timeline.seq_choose_folder"))).clicked() {
+				if ui
+					.add_enabled(
+						validation_error.is_none() && !cx.stores.portfolio.exporting(),
+						egui::Button::new(i18n::tr_key(ctx, "timeline.seq_choose_folder")),
+					)
+					.clicked()
+				{
 					cx.stores.portfolio.export_sequence = Some(SequenceExportRequest {
+						batch: Vec::new(),
 						document_id,
 						clip_name: clip.name.clone(),
 						format: dialog.format,

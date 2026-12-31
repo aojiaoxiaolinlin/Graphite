@@ -518,16 +518,13 @@ impl App {
 				});
 			}
 			DesktopFrontendMessage::ExportSequence(job) => {
-				let scheduler = self.app_event_scheduler.clone();
+				let control = job.control.clone();
 				let (reply, result) = oneshot::channel();
 				mcp_ipc::export_sequence(&self.async_runtime_handle, job, reply);
 				self.async_runtime_handle.spawn(async move {
-					let description = match result.await {
-						Ok(Ok(_)) => return,
-						Ok(Err(error)) => error.message,
-						Err(_) => "The sequence export task stopped unexpectedly.".into(),
-					};
-					scheduler.schedule(AppEvent::DesktopWrapperMessage(DesktopWrapperMessage::ExportSequenceFailed { description }));
+					if result.await.is_err() {
+						control.stop(Some("The sequence export task stopped unexpectedly.".into()));
+					}
 				});
 			}
 			DesktopFrontendMessage::OpenFileDialog { title, options, action } => {

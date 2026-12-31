@@ -1,4 +1,5 @@
 pub(crate) mod release_candidate_expiry;
+mod sequence;
 mod workspace_bar;
 
 use super::{panel_subdivision, status_bar, title_bar};
@@ -111,6 +112,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 	ui.painter()
 		.set(background, Shape::Vec(fill_around(window, editor::frame(ui.ctx(), |frame| frame.viewport), style.background)));
 
+	sequence::show(ui.ctx(), cx);
 	if cx.stores.dialog.visible {
 		dialog::show(ui, cx);
 	}

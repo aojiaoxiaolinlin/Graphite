@@ -156,14 +156,19 @@ pub enum UiCommand {
 	Message(Vec<FrontendMessage>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SequenceExportFormat {
-	Png,
-	Svg,
+pub use graphite_animation_export::sequence::SequenceFormat as SequenceExportFormat;
+use graphite_animation_export::sequence::{SequenceControl, SequenceExportOptions, SequencePlan};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipRange {
+	pub clip: String,
+	pub start: u32,
+	pub end: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequenceExportRequest {
+	pub batch: Vec<ClipRange>,
 	pub document_id: graphite_editor::messages::prelude::DocumentId,
 	pub clip_name: String,
 	pub format: SequenceExportFormat,
@@ -176,6 +181,26 @@ pub struct SequenceExportRequest {
 	pub step: u32,
 	pub width: u32,
 	pub height: u32,
+}
+
+impl SequenceExportRequest {
+	pub fn plan(&self) -> SequencePlan {
+		let options = |clip: &str, start, end| SequenceExportOptions {
+			scale: self.scale,
+			transparent_background: self.transparent_background,
+			width: self.width,
+			height: self.height,
+			fps: self.fps,
+			fps_denominator: self.fps_denominator,
+			step: self.step,
+			..SequenceExportOptions::new(clip, self.format, start, end)
+		};
+		if self.batch.is_empty() {
+			SequencePlan::Single(options(&self.clip_name, self.start_frame, self.end_frame))
+		} else {
+			SequencePlan::Batch(self.batch.iter().map(|range| options(&range.clip, range.start, range.end)).collect())
+		}
+	}
 }
 
 #[derive(Debug)]
@@ -203,7 +228,7 @@ pub enum UiEvent {
 		reply: Sender<Result<animation_player::Player, String>>,
 	},
 	ExportG2da(graphite_editor::messages::prelude::DocumentId),
-	ExportSequence(SequenceExportRequest),
+	ExportSequence(SequenceExportRequest, SequenceControl),
 	AiWorkbenchAction(AiWorkbenchAction),
 	Message(Box<Message>),
 	Failure(String),
