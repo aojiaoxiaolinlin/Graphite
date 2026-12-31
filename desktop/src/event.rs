@@ -22,6 +22,7 @@ pub(crate) enum AppEvent {
 	ViewportTexture {
 		texture: Option<Texture>,
 		updated: bool,
+		update_seq: Option<u64>,
 	},
 	BeginFrame,
 	ClipboardRead(IngestAction),

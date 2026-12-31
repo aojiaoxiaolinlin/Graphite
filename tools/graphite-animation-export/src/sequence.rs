@@ -285,6 +285,38 @@ pub fn export_asset_sequence(asset: Asset, output_dir: &Path, options: &Sequence
 	})
 }
 
+/// Resolve an editor-visible clip name (such as `"swing"` from the timeline panel) against the
+/// compiled G2DA root definition (`scene` / `<instanceId>/<clipId>`).
+fn resolve_project_clip_name(animation: &Animation, asset: &Asset, requested: &str) -> String {
+	let Some(root) = asset.definitions.iter().find(|d| d.id == asset.root) else {
+		return requested.to_string();
+	};
+	if root.clips.iter().any(|c| c.name == requested) {
+		return requested.to_string();
+	}
+	let matching_suffixes: Vec<String> = animation
+		.clips
+		.iter()
+		.filter(|(_, clip)| clip.name == requested)
+		.map(|(id, _)| format!("/{}", id.0))
+		.collect();
+	if !matching_suffixes.is_empty() {
+		let matching_root_clips: Vec<&str> = root
+			.clips
+			.iter()
+			.filter(|c| matching_suffixes.iter().any(|suffix| c.name.ends_with(suffix)))
+			.map(|c| c.name.as_str())
+			.collect();
+		if matching_root_clips.len() == 1 {
+			return matching_root_clips[0].to_string();
+		}
+		if matching_root_clips.len() > 1 && root.clips.iter().any(|c| c.name == "scene") {
+			return "scene".to_string();
+		}
+	}
+	requested.to_string()
+}
+
 /// Compile an editor project document to G2DA v1 (including post-quantization validation)
 /// and export the requested PNG or SVG frame sequence.
 pub async fn export_project_sequence(animation: &Animation, doc: OpenedDocument, output_dir: &Path, options: &SequenceExportOptions) -> Result<SequenceExportReport> {
@@ -294,5 +326,7 @@ pub async fn export_project_sequence(animation: &Animation, doc: OpenedDocument,
 	let player = Player::compile(project::build(animation, doc).await?)?;
 	let bytes = Binary::encode(player.asset())?;
 	let decoded = Binary::decode(&bytes)?;
-	export_asset_sequence(decoded, output_dir, options)
+	let mut resolved = options.clone();
+	resolved.clip = resolve_project_clip_name(animation, &decoded, &options.clip);
+	export_asset_sequence(decoded, output_dir, &resolved)
 }

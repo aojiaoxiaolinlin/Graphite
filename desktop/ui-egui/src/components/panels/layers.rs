@@ -468,4 +468,62 @@ mod tests {
 		assert!(drag_layer(&mut panel, events).0);
 		assert!(editor::frame(&panel.ctx, |frame| frame.claimed_drop.is_none()));
 	}
+
+	#[test]
+	fn chinese_ime_preedit_and_commit_renames_layer_cleanly() {
+		let mut panel = Panel::new();
+		panel.stores.portfolio.layer_structure[0].selected = true;
+		if let Some(entry) = panel.stores.portfolio.layer_cache.get_mut(&NodeId(1)) {
+			entry.selected = true;
+			entry.alias = "Original".into();
+		}
+
+		// Frame 1: Render panel to populate layout and select layer 1.
+		let (_, _) = drag_layer(&mut panel, Vec::new());
+
+		// Frame 2: Press F2 to open the inline rename field.
+		let f2 = egui::Event::Key {
+			key: egui::Key::F2,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+		let (_, _) = drag_layer(&mut panel, vec![f2]);
+		// Frame 3: Field mounts and takes focus with select-all.
+		let (_, _) = drag_layer(&mut panel, Vec::new());
+
+		// Frame 4: IME preedit (composing) must not commit yet.
+		let (_, cmds_preedit) = drag_layer(
+			&mut panel,
+			vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+				text: "zhujue".into(),
+				active_range_chars: Some(0..6),
+			})],
+		);
+		let premature_rename: Message = EditorCommand::SetLayerName { id: 1, name: "zhujue".into() }.into();
+		assert!(
+			!cmds_preedit.contains(&premature_rename),
+			"IME preedit must not commit layer rename prematurely: {cmds_preedit:?}"
+		);
+
+		// Frame 5: IME commit Chinese + ASCII mixed name and press Enter to confirm.
+		let enter = egui::Event::Key {
+			key: egui::Key::Enter,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+		let (_, cmds_commit) = drag_layer(&mut panel, vec![egui::Event::Ime(egui::ImeEvent::Commit("主角长剑 / Sword".into())), enter]);
+		let expected: Message = EditorCommand::SetLayerName {
+			id: 1,
+			name: "主角长剑 / Sword".into(),
+		}
+		.into();
+		assert!(
+			cmds_commit.contains(&expected),
+			"Expected SetLayerName('主角长剑 / Sword') after IME commit + Enter, got: {cmds_commit:?}"
+		);
+	}
 }

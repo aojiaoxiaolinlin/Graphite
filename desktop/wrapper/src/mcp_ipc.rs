@@ -8,13 +8,15 @@ use super::DesktopWrapperMessageDispatcher;
 use super::intercept_frontend_message::intercept_frontend_message;
 use super::messages::DesktopFrontendMessage;
 use glam::DVec2;
-use graphite_editor::messages::animation::panel::{ClipId, DefinitionId};
+use graphite_editor::messages::animation::contract::CurveEditorMessage;
+use graphite_editor::messages::animation::panel::{AnimationPanelState, ClipId, DefinitionId, InstanceId};
 use graphite_editor::messages::animation::request::AnimationRequest;
-use graphite_editor::messages::animation::view::OnionSkin;
+use graphite_editor::messages::animation::view::{OnionSkin, SymbolEditPath};
 use graphite_editor::messages::input_mapper::utility_types::keyboard::ModifierKeys;
 use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPointerState, MouseKeys};
 use graphite_editor::messages::portfolio::document::overlays::animation_overlays::build_animation_overlays;
 use graphite_editor::messages::portfolio::document::overlays::utility_types::AnimationOverlayElement;
+use graphite_editor::messages::portfolio::utility_types::{PanelType, WorkspacePreset};
 use graphite_editor::messages::prelude::*;
 use graphite_editor::messages::tool::common_functionality::stroke_options::StrokeOptionsUpdate;
 use graphite_editor::messages::tool::tool_messages::freehand_tool::FreehandOptionsUpdate;
@@ -22,7 +24,7 @@ use graphite_editor::selection::{
 	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DocumentSnapshot, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers,
 	MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, SelectionError, WriteOutcome,
 };
-pub use graphite_mcp::animation::ExportJob;
+pub use graphite_mcp::animation::{ExportJob, SequenceExportJob, SequenceExportOptions, SequenceFormat};
 use graphite_mcp::animation::{self, Response};
 pub use graphite_mcp::engine::selection_error_code;
 use serde::Deserialize;
@@ -88,6 +90,7 @@ pub enum PointerActionKind {
 
 pub enum IpcDispatchOutcome {
 	ExportG2da(Box<ExportJob>),
+	ExportSequence(Box<SequenceExportJob>),
 	/// Completed synchronously with JSON result (plus any frontend messages for the desktop UI).
 	Immediate(Value),
 	/// Wait until the active document changes from `previous` and finishes initial geometry evaluation.
@@ -722,6 +725,235 @@ impl DesktopWrapper {
 				let mut all_messages = messages;
 				all_messages.extend(self.editor.handle_message(DocumentMessage::ZoomCanvasToFitAll));
 				Ok((IpcDispatchOutcome::WaitSnapshot, all_messages))
+			}
+			"desktop_workspace_state" => {
+				let mut messages = self.editor.handle_message(WorkspaceMessage::UpdatePanelsLayout);
+				let layout = messages
+					.iter()
+					.rev()
+					.find_map(|msg| match msg {
+						FrontendMessage::UpdateWorkspacePanelLayout { panel_layout } => Some(panel_layout.clone()),
+						_ => None,
+					});
+				messages.clear();
+				let Some(layout) = layout else {
+					return Err(wrap_err(IpcError::new("InternalError", "Workspace panel layout unavailable")));
+				};
+				let all_panels = [
+					PanelType::Document,
+					PanelType::Layers,
+					PanelType::Inspector,
+					PanelType::Data,
+					PanelType::Collaboration,
+					PanelType::History,
+					PanelType::Timeline,
+					PanelType::Symbols,
+				];
+				let visible_panels: Vec<PanelType> = all_panels
+					.iter()
+					.copied()
+					.filter(|&panel| !layout.focus_document && layout.is_panel_visible(panel))
+					.collect();
+				let present_panels: Vec<PanelType> = all_panels.iter().copied().filter(|&panel| layout.is_panel_present(panel)).collect();
+				let mut state = serde_json::json!({
+					"preset": layout.preset,
+					"focusDocument": layout.focus_document,
+					"visiblePanels": visible_panels,
+					"presentPanels": present_panels,
+				});
+				if let Some((doc_id, doc)) = self.editor.active_document() {
+					let anim_handler = self.editor.animation_handler();
+					let pos = anim_handler.playback_position(Some(doc_id), doc.animation.timebase);
+					let options = anim_handler.view_options(doc_id);
+					let rev = doc.current_hash().to_string();
+					let panel_state = AnimationPanelState::new(doc_id, rev.clone(), &doc.animation, anim_handler.is_playing(Some(doc_id)), options.clip_id, options.editing.clone());
+					let selected_layer_ids: Vec<String> = self
+						.editor
+						.document_snapshot()
+						.map(|snap| snap.selected_layer_ids)
+						.unwrap_or_default();
+					let ptz = &doc.document_ptz;
+					if let Some(obj) = state.as_object_mut() {
+						obj.insert("documentId".into(), serde_json::json!(doc_id.0.to_string()));
+						obj.insert("revision".into(), serde_json::json!(rev));
+						obj.insert("selectedLayerIds".into(), serde_json::json!(selected_layer_ids));
+						obj.insert(
+							"ptz".into(),
+							serde_json::json!({
+								"pan": [ptz.pan.x, ptz.pan.y],
+								"zoom": ptz.zoom(),
+								"tilt": ptz.tilt(),
+							}),
+						);
+						obj.insert("tick".into(), serde_json::json!(pos.tick));
+						obj.insert("frame".into(), serde_json::json!(pos.frame(doc.animation.timebase)));
+						obj.insert("editing".into(), serde_json::json!(options.editing));
+						obj.insert("panelState".into(), serde_json::json!(panel_state));
+					}
+				}
+				Ok((IpcDispatchOutcome::Immediate(state), Vec::new()))
+			}
+			"desktop_switch_workspace" => {
+				#[derive(Default, Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct Args {
+					preset: Option<WorkspacePreset>,
+					#[serde(default)]
+					reset: bool,
+				}
+				let args: Args =
+					serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_switch_workspace: {e}"))))?;
+				let mut messages = Vec::new();
+				if let Some(preset) = args.preset {
+					messages.extend(self.editor.handle_message(WorkspaceMessage::SwitchWorkspace { preset }));
+				}
+				if args.reset {
+					messages.extend(self.editor.handle_message(WorkspaceMessage::ResetWorkspaceLayout));
+				}
+				let layout = messages
+					.iter()
+					.rev()
+					.find_map(|msg| match msg {
+						FrontendMessage::UpdateWorkspacePanelLayout { panel_layout } => Some(panel_layout.clone()),
+						_ => None,
+					})
+					.or_else(|| {
+						self.editor
+							.handle_message(WorkspaceMessage::UpdatePanelsLayout)
+							.into_iter()
+							.rev()
+							.find_map(|msg| match msg {
+								FrontendMessage::UpdateWorkspacePanelLayout { panel_layout } => Some(panel_layout),
+								_ => None,
+							})
+					});
+				let Some(layout) = layout else {
+					return Err(wrap_err(IpcError::new("InternalError", "Workspace panel layout unavailable")));
+				};
+				Ok((
+					IpcDispatchOutcome::Immediate(serde_json::json!({
+						"preset": layout.preset,
+						"timelineVisible": layout.is_panel_visible(PanelType::Timeline),
+						"symbolsVisible": layout.is_panel_visible(PanelType::Symbols),
+						"inspectorVisible": layout.is_panel_visible(PanelType::Inspector),
+						"layersVisible": layout.is_panel_visible(PanelType::Layers),
+					})),
+					messages,
+				))
+			}
+			"desktop_symbol_scope" => {
+				#[derive(Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct EnterArgs {
+					definition_id: u64,
+					#[serde(default)]
+					instance_path: Vec<u64>,
+				}
+				#[derive(Default, Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct Args {
+					enter: Option<EnterArgs>,
+					#[serde(default)]
+					exit: bool,
+				}
+				let args: Args = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_symbol_scope: {e}"))))?;
+				let (doc_id, _) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;
+				let mut messages = Vec::new();
+				if let Some(enter) = args.enter {
+					let path = SymbolEditPath {
+						definition_id: DefinitionId(enter.definition_id),
+						instance_path: enter.instance_path.into_iter().map(InstanceId).collect(),
+					};
+					messages.extend(self.editor.handle_message(AnimationMessage::EnterSymbolEdit { document_id: doc_id, path }));
+				} else if args.exit {
+					messages.extend(self.editor.handle_message(AnimationMessage::ExitSymbolEdit { document_id: doc_id }));
+				}
+				let (doc_id, doc) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;
+				let anim_handler = self.editor.animation_handler();
+				let options = anim_handler.view_options(doc_id);
+				let panel_state = AnimationPanelState::new(
+					doc_id,
+					doc.current_hash().to_string(),
+					&doc.animation,
+					anim_handler.is_playing(Some(doc_id)),
+					options.clip_id,
+					options.editing.clone(),
+				);
+				Ok((
+					IpcDispatchOutcome::Immediate(serde_json::json!({
+						"editing": options.editing,
+						"panelState": panel_state,
+					})),
+					messages,
+				))
+			}
+			"desktop_curve_edit" => {
+				#[derive(Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct Args {
+					message: CurveEditorMessage,
+				}
+				let args: Args = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_curve_edit: {e}"))))?;
+				self.ensure_active_document().map_err(wrap_err)?;
+				let messages = self.editor.handle_message(AnimationMessage::CurveEdit { message: args.message });
+				for message in &messages {
+					if let FrontendMessage::DisplayDialog { title, .. } = message {
+						return Err((IpcError::new("CurveEditFailed", title.to_string()), messages));
+					}
+				}
+				let (doc_id, doc) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;
+				let history_len = doc.storage().map(|s| s.session().history_len()).unwrap_or(0);
+				Ok((
+					IpcDispatchOutcome::Immediate(serde_json::json!({
+						"documentId": doc_id.0.to_string(),
+						"revision": doc.current_hash().to_string(),
+						"historyLen": history_len,
+					})),
+					messages,
+				))
+			}
+			"desktop_export_sequence" => {
+				#[derive(Deserialize)]
+				#[serde(rename_all = "camelCase", deny_unknown_fields)]
+				struct Args {
+					output_dir: PathBuf,
+					clip: String,
+					format: SequenceFormat,
+					start_frame: u32,
+					end_frame: u32,
+					#[serde(default = "default_scale")]
+					scale: f32,
+					#[serde(default = "default_transparent")]
+					transparent_background: bool,
+					#[serde(default)]
+					width: u32,
+					#[serde(default)]
+					height: u32,
+					#[serde(default)]
+					fps: u32,
+				}
+				fn default_scale() -> f32 {
+					1.0
+				}
+				fn default_transparent() -> bool {
+					true
+				}
+				let args: Args =
+					serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_export_sequence: {e}"))))?;
+				let options = SequenceExportOptions {
+					clip: args.clip.clone(),
+					format: args.format,
+					start_frame: args.start_frame,
+					end_frame: args.end_frame,
+					scale: args.scale,
+					transparent_background: args.transparent_background,
+					width: args.width,
+					height: args.height,
+					fps: args.fps,
+					..SequenceExportOptions::new(args.clip, args.format, args.start_frame, args.end_frame)
+				};
+				let job = SequenceExportJob::snapshot(&self.editor, args.output_dir, options).map_err(|error| wrap_err(error.into()))?;
+				Ok((IpcDispatchOutcome::ExportSequence(Box::new(job)), Vec::new()))
 			}
 			"desktop_history_status" => {
 				let (doc_id, doc) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;
