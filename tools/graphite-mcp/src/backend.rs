@@ -19,6 +19,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 /// `graphite_editor::selection` and `graphite-mcp`, so `DesktopIpcBackend` can forward requests
 /// over the local socket without re-defining or duplicating editor selection types.
 pub trait EngineBackend {
+	fn animation<'a>(&'a mut self, method: &'a str, args: Value) -> BoxFuture<'a, EngineResult<Value>>;
 	fn new_document(&mut self, name: String) -> BoxFuture<'_, EngineResult<Value>>;
 	fn open_document(&mut self, path: PathBuf) -> BoxFuture<'_, EngineResult<Value>>;
 	fn save_document(&mut self, path: PathBuf) -> BoxFuture<'_, EngineResult<SaveOutcome>>;
@@ -47,6 +48,13 @@ pub trait EngineBackend {
 pub type HeadlessBackend = HeadlessEngine;
 
 impl EngineBackend for HeadlessEngine {
+	fn animation<'a>(&'a mut self, method: &'a str, args: Value) -> BoxFuture<'a, EngineResult<Value>> {
+		Box::pin(async move {
+			let request = crate::schema::AnimationRequest::parse(method, args).map_err(EngineError::invalid_params)?;
+			self.dispatch_animation(request).await
+		})
+	}
+
 	fn new_document(&mut self, name: String) -> BoxFuture<'_, EngineResult<Value>> {
 		Box::pin(async move { to_value(HeadlessEngine::new_document(self, name).await?) })
 	}
@@ -187,7 +195,7 @@ impl EngineBackend for HeadlessEngine {
 	}
 }
 
-fn to_value<T: Serialize>(value: T) -> EngineResult<Value> {
+pub(crate) fn to_value<T: Serialize>(value: T) -> EngineResult<Value> {
 	serde_json::to_value(value).map_err(|e| EngineError::runtime(format!("Serialization error: {e}")))
 }
 
@@ -382,6 +390,10 @@ impl DesktopIpcBackend {
 
 #[cfg(unix)]
 impl EngineBackend for DesktopIpcBackend {
+	fn animation<'a>(&'a mut self, method: &'a str, args: Value) -> BoxFuture<'a, EngineResult<Value>> {
+		Box::pin(async move { self.call(method, args).await })
+	}
+
 	fn new_document(&mut self, name: String) -> BoxFuture<'_, EngineResult<Value>> {
 		Box::pin(async move { self.call("new_document", json!({ "name": name })).await })
 	}

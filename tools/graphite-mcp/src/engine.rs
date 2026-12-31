@@ -190,7 +190,7 @@ enum Pending {
 	Export { path: Option<PathBuf>, png_bytes: Option<Vec<u8>> },
 }
 
-fn write_output(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_output(path: &Path, bytes: &[u8]) -> io::Result<()> {
 	if let Some(parent) = path.parent()
 		&& !parent.as_os_str().is_empty()
 	{
@@ -251,6 +251,27 @@ fn drag_message(document: &DocumentMessageHandler, tool: DragTool, from: DVec2, 
 	}
 }
 
+/// Match the native driver's distinction between a legacy JSON project and a GDD archive.
+pub fn open_document_message(path: &Path) -> EngineResult<PortfolioMessage> {
+	let content = std::fs::read(path).map_err(|e| EngineError::from_code("IoError", format!("Failed to read {}: {e}", path.display())))?;
+	let document_name = path.file_stem().map(|name| name.to_string_lossy().into_owned());
+	if content.trim_ascii_start().starts_with(b"{") {
+		let document_serialized_content = String::from_utf8(content).map_err(|e| EngineError::from_code("InvalidDocument", e.to_string()))?;
+		Ok(PortfolioMessage::OpenLegacyDocumentFile {
+			document_name,
+			document_path: None,
+			document_serialized_content,
+		})
+	} else {
+		Ok(PortfolioMessage::OpenDocumentFile {
+			document_name,
+			document_path: None,
+			content,
+			fresh_identity: true,
+		})
+	}
+}
+
 pub struct HeadlessEngine {
 	editor: Editor,
 	runtime: NodeRuntime,
@@ -308,6 +329,15 @@ impl HeadlessEngine {
 		}
 	}
 
+	pub(crate) async fn dispatch_animation(&mut self, request: crate::schema::AnimationRequest) -> EngineResult<serde_json::Value> {
+		use crate::animation::{self, Response};
+		match animation::dispatch(&mut self.editor, request)? {
+			Response::Read(value) => Ok(value),
+			Response::Write(messages, outcome) => crate::backend::to_value(self.settle_outcome(messages, outcome).await?),
+			Response::Export(job) => job.run().await,
+		}
+	}
+
 	pub async fn new_document(&mut self, name: String) -> EngineResult<DocumentSnapshot> {
 		let previous = self.editor.active_document().map(|(id, _)| id);
 		let messages = self.editor.handle_message(PortfolioMessage::NewDocumentWithName { name });
@@ -315,14 +345,8 @@ impl HeadlessEngine {
 	}
 
 	pub async fn open_document(&mut self, path: PathBuf) -> EngineResult<DocumentSnapshot> {
-		let content = std::fs::read(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
 		let previous = self.editor.active_document().map(|(id, _)| id);
-		let messages = self.editor.handle_message(PortfolioMessage::OpenDocumentFile {
-			document_name: path.file_stem().map(|name| name.to_string_lossy().into_owned()),
-			document_path: None,
-			content,
-			fresh_identity: true,
-		});
+		let messages = self.editor.handle_message(open_document_message(&path)?);
 		self.settle_snapshot(messages, Pending::Open(previous)).await
 	}
 

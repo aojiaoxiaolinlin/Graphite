@@ -185,6 +185,86 @@ struct LayerSample<'a> {
 }
 
 impl Pose {
+	fn rest(rig: &Rig, definition_id: DefinitionId, instance_id: InstanceId, clip_id: ClipId, path: Vec<InstanceId>, tick: f64) -> Self {
+		let parameters: BTreeMap<_, _> = rig.parameters.iter().map(|(name, parameter)| (name.clone(), parameter.default_value())).collect();
+		Pose {
+			path,
+			instance_id,
+			definition_id,
+			clip_id,
+			tick,
+			frame: 0,
+			parameters,
+			local: LocalTransform::default(),
+			world: DAffine2::IDENTITY,
+			opacity: 1.,
+			joints: rig
+				.joints
+				.iter()
+				.map(|joint| {
+					(
+						joint.id.clone(),
+						JointPose {
+							local: joint.rest,
+							world: DAffine2::IDENTITY,
+						},
+					)
+				})
+				.collect(),
+			slots: Vec::new(),
+		}
+	}
+
+	/// A clip edit belongs to its definition, independent of scene placements and their overrides.
+	pub(super) fn clip_slot(animation: &Animation, network: &NodeNetworkInterface, clip_id: ClipId, slot: &str, tick: u32) -> Result<SlotPose, Error> {
+		let clip = &animation.clips[&clip_id];
+		let definition = &animation.definitions[&clip.definition_id];
+		let mut pose = Self::rest(&definition.rig, clip.definition_id, InstanceId(0), clip_id, Vec::new(), f64::from(tick));
+		let visible = pose.tick.min(f64::from(clip.duration.get()).next_down());
+		pose.evaluate_rig(animation, network, visible, &BTreeMap::new(), None, &mut BTreeMap::new())?;
+		pose.slots.into_iter().find(|drawing| drawing.id == slot).ok_or_else(|| TimelineError::reference("slot", slot).into())
+	}
+
+	/// Both a clip-local proposal and a placed instance apply the base clip, masked layers,
+	/// IK, exposure/skin selection and point deformation in the same order.
+	fn evaluate_rig(
+		&mut self,
+		animation: &Animation,
+		network: &NodeNetworkInterface,
+		visible: f64,
+		clocks: &BTreeMap<String, f64>,
+		inputs: Option<&RigInputs>,
+		children: &mut BTreeMap<InstanceId, Pose>,
+	) -> Result<(), TimelineError> {
+		let clip = &animation.clips[&self.clip_id];
+		let definition = &animation.definitions[&self.definition_id];
+		let base = LayerSample {
+			mask: None,
+			tick: self.tick,
+			weight: 1.,
+			input: None,
+		};
+		let morphs = self.apply_channels(clip, base, clocks, children)?;
+		for layer in &definition.rig.layers {
+			let input = inputs.and_then(|controls| controls.layers.get(&layer.id));
+			let weight = input.and_then(|input| input.weight).unwrap_or(layer.weight);
+			if weight == 0. {
+				continue;
+			}
+			let motion = &animation.clips[&layer.clip_id];
+			let tick = local_time(input.and_then(|input| input.tick).unwrap_or(self.tick), motion, input.is_some_and(|input| input.looping));
+			let sample = LayerSample {
+				mask: Some(&layer.mask),
+				tick,
+				weight,
+				input,
+			};
+			self.apply_channels(motion, sample, clocks, children)?;
+		}
+		self.solve(&definition.rig, clip, visible, inputs)?;
+		self.deform(definition, network, &morphs)
+	}
+
 	fn apply_channels<'a>(&mut self, clip: &'a Clip, layer: LayerSample, clocks: &BTreeMap<String, f64>, children: &mut BTreeMap<InstanceId, Pose>) -> Result<MorphWeights<'a>, TimelineError> {
 		let mut morphs = MorphWeights::new();
 		let samples: Vec<_> = clip
@@ -298,34 +378,11 @@ impl Evaluation<'_> {
 	fn pose(&self, instance_id: InstanceId, clip_id: ClipId, path: Vec<InstanceId>, tick: f64) -> Pose {
 		let instance = &self.animation.instances[&instance_id];
 		let rig = &self.animation.definitions[&instance.definition_id].rig;
-		let mut parameters: BTreeMap<_, _> = rig.parameters.iter().map(|(name, parameter)| (name.clone(), parameter.default_value())).collect();
-		parameters.extend(instance.overrides.parameters.clone());
-		Pose {
-			path,
-			instance_id,
-			definition_id: instance.definition_id,
-			clip_id,
-			tick,
-			frame: 0,
-			parameters,
-			local: instance.transform,
-			world: DAffine2::IDENTITY,
-			opacity: instance.opacity.unwrap_or(1.),
-			joints: rig
-				.joints
-				.iter()
-				.map(|joint| {
-					(
-						joint.id.clone(),
-						JointPose {
-							local: joint.rest,
-							world: DAffine2::IDENTITY,
-						},
-					)
-				})
-				.collect(),
-			slots: Vec::new(),
-		}
+		let mut pose = Pose::rest(rig, instance.definition_id, instance_id, clip_id, path, tick);
+		pose.parameters.extend(instance.overrides.parameters.clone());
+		pose.local = instance.transform;
+		pose.opacity = instance.opacity.unwrap_or(1.);
+		pose
 	}
 
 	fn child_pose(&self, parent: &Pose, child: &Child) -> Pose {
@@ -382,32 +439,8 @@ impl Evaluation<'_> {
 					children.insert(child.instance, self.child_pose(&pose, child));
 				}
 			}
-			let base = LayerSample {
-				mask: None,
-				tick: pose.tick,
-				weight: 1.,
-				input: None,
-			};
-			let morphs = pose.apply_channels(clip, base, &self.request.clocks, &mut children)?;
 			let inputs = self.request.rigs.get(&pose.instance_id);
-			for layer in &definition.rig.layers {
-				let input = inputs.and_then(|controls| controls.layers.get(&layer.id));
-				let weight = input.and_then(|input| input.weight).unwrap_or(layer.weight);
-				if weight == 0. {
-					continue;
-				}
-				let motion = &animation.clips[&layer.clip_id];
-				let tick = local_time(input.and_then(|input| input.tick).unwrap_or(pose.tick), motion, input.is_some_and(|input| input.looping));
-				let sample = LayerSample {
-					mask: Some(&layer.mask),
-					tick,
-					weight,
-					input,
-				};
-				pose.apply_channels(motion, sample, &self.request.clocks, &mut children)?;
-			}
-			pose.solve(&definition.rig, clip, visible, inputs)?;
-			pose.deform(definition, self.network, &morphs)?;
+			pose.evaluate_rig(animation, self.network, visible, &self.request.clocks, inputs, &mut children)?;
 			for mapping in &clip.timeline.children {
 				if let Some(mut child) = children.remove(&mapping.instance) {
 					child.world = pose.parent_world(mapping.joint.as_deref());

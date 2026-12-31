@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 pub(super) type MorphWeights<'a> = BTreeMap<(&'a str, &'a str), f64>;
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ContourPose {
 	pub start: u32,
 	/// Each segment lists its zero, one or two handles followed by its endpoint.
@@ -23,6 +23,12 @@ pub struct ContourPose {
 }
 
 fn source(network: &NodeNetworkInterface, layer: Option<u64>, name: &str, binding: &Deformation) -> Result<(LayerNodeIdentifier, VectorGeometry), TimelineError> {
+	let (layer, vector) = drawing(network, layer, name)?;
+	binding.check_point_count(name, vector.point_count())?;
+	Ok((layer, vector))
+}
+
+fn drawing(network: &NodeNetworkInterface, layer: Option<u64>, name: &str) -> Result<(LayerNodeIdentifier, VectorGeometry), TimelineError> {
 	let id = layer.ok_or_else(|| TimelineError::reference("deformation layer", name))?;
 	let layer = LayerNodeIdentifier::new_unchecked(NodeId(id));
 	let vector = network
@@ -39,7 +45,6 @@ fn source(network: &NodeNetworkInterface, layer: Option<u64>, name: &str, bindin
 			Some(geometry)
 		})
 		.ok_or_else(|| TimelineError::reference("deformation vector layer", id))?;
-	binding.check_point_count(name, vector.point_count())?;
 	Ok((layer, vector))
 }
 
@@ -99,6 +104,19 @@ fn attachment_transform(layer: LayerNodeIdentifier, definition: &Definition, net
 		}
 	}
 	transform
+}
+
+/// The unmodified pool is the reference for an inbetween's morph offsets, even for a rigid drawing.
+pub(super) fn rest_drawing(slot: &mut super::SlotPose, definition: &Definition, network: &NodeNetworkInterface) -> Result<Vec<DVec2>, TimelineError> {
+	let name = slot.attachment.as_deref().unwrap_or_default();
+	let (layer, vector) = drawing(network, slot.layer_id, name)?;
+	let transform = attachment_transform(layer, definition, network);
+	let rest: Vec<_> = vector.positions().map(|point| transform.transform_point2(point)).collect();
+	if slot.points.is_empty() {
+		slot.contours = outlines(&vector, None, name)?;
+		slot.points = rest.iter().map(|&point| slot.world.transform_point2(point)).collect();
+	}
+	Ok(rest)
 }
 
 impl Pose {

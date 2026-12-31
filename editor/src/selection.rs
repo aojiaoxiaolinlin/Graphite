@@ -275,7 +275,7 @@ pub enum SelectionError {
 	InvalidParent,
 	#[error("Invalid move destination or hierarchy cycle")]
 	InvalidMove,
-	#[error("Request ID must be nonempty")]
+	#[error("Request ID must be nonempty and unique to one operation")]
 	InvalidRequestId,
 	#[error("Invalid or unknown in-batch reference: {0}")]
 	InvalidReference(String),
@@ -781,6 +781,14 @@ impl Editor {
 	}
 
 	fn check_idempotent(&self, document_id: &str, request_id: &str) -> Result<Option<idempotency::IdempotentRecord>, SelectionError> {
+		match self.cached_request(document_id, request_id)? {
+			Some(idempotency::Cached::Edit(record)) => Ok(Some(record.clone())),
+			Some(idempotency::Cached::Proposal(_)) => Err(SelectionError::InvalidRequestId),
+			None => Ok(None),
+		}
+	}
+
+	fn cached_request(&self, document_id: &str, request_id: &str) -> Result<Option<&idempotency::Cached>, SelectionError> {
 		let (id, document) = self.selection_document()?;
 		if document.network_interface.transaction_status() != TransactionStatus::Finished || document.previewed_history_step().is_some() {
 			return Err(SelectionError::Busy);
@@ -788,7 +796,7 @@ impl Editor {
 		if document_id != id.0.to_string() {
 			return Err(SelectionError::StaleDocument);
 		}
-		Ok(self.idempotency.get(id, request_id).cloned())
+		Ok(self.idempotency.get(id, request_id))
 	}
 
 	/// Selected artwork in layer-panel order, including layers with inherited locks.

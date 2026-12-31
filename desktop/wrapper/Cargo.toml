@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 # Local dependencies
 graphite-editor = { workspace = true }
+graphite-mcp = { path = "../../tools/graphite-mcp" }
 graph-craft = { workspace = true }
 wgpu-executor = { workspace = true }
 

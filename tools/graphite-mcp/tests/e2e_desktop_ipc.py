@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Desktop egui IPC acceptance test for AOJIAO-10.
+"""Desktop egui IPC acceptance tests for AOJIAO-10 and AOJIAO-22.
 
 Implements the 4-step acceptance test specified in `tools/graphite-mcp/README.md#desktop-ipc-acceptance-tests`
 against a live `graphite` (egui) desktop editor process and `graphite-mcp --connect`:
@@ -21,9 +21,12 @@ against a live `graphite` (egui) desktop editor process and `graphite-mcp --conn
 4. Replay the successful `edit_layers` request with its original `requestId` -> assert `replayed: true`.
    Execute one undo in the desktop editor -> verify restoration to the post-drag revision and presented
    pixel color. Then call MCP `redo` -> verify the recolor reappears in the same desktop window.
+5. Inspect swing.graphite, preview and accept an inbetween, redraw, undo and export G2DA.
+6. Interpolate two vector drawings and compare the accepted control points with the preview.
 """
 
 import argparse
+import base64
 import json
 import os
 import socket
@@ -37,6 +40,9 @@ from tempfile import TemporaryDirectory
 
 TARGET_COLOR = "#ff3366"
 TARGET_RGB = (0xFF, 0x33, 0x66)
+SWING = Path(__file__).resolve().parents[3] / "editor/src/messages/portfolio/document/storage_tests/fixtures/swing.graphite"
+BETWEEN = {"clipId": 101, "slot": "armArt", "startTick": 11000, "tick": 12000, "endTick": 13000}
+REDRAW = {"op": "redrawFrame", "clipId": 101, "slot": "armArt", "tick": 12000, "attachment": "redrawn"}
 
 
 def parse_hex_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -216,7 +222,142 @@ def find_layer(snapshot: dict, name: str) -> dict:
     raise KeyError(f"Layer '{name}' not found in document")
 
 
-def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path):
+def version(snapshot):
+    return {key: snapshot[key] for key in ("documentId", "revision")}
+
+
+def preview(mcp, arguments, path):
+    reply = mcp.request("tools/call", {"name": "propose_inbetween", "arguments": arguments})
+    assert not reply["result"]["isError"], reply
+    metadata, image = reply["result"]["content"]
+    proposal = json.loads(metadata["text"])
+    assert image["type"] == "image" and image["mimeType"] == "image/png"
+    png = base64.b64decode(image["data"], validate=True)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert int.from_bytes(png[16:20], "big") == proposal["preview"]["width"]
+    assert int.from_bytes(png[20:24], "big") == proposal["preview"]["height"]
+    path.write_bytes(png)
+    assert version(proposal) == version(proposal["accept"]) == version(arguments)
+    assert proposal["weight"] == 0.5 and not proposal["replayed"]
+    return proposal
+
+
+def export_asset(mcp, snapshot, path):
+    result = mcp.call_tool("export_g2da", {"path": str(path)})
+    assert version(result) == version(snapshot)
+    data = path.read_bytes()
+    assert len(data) == result["byteLength"] and data[:8] == b"G2DA\x01\x00\x00\x00"
+    print(f"[Export] {path.name} v1, {len(data)} bytes, revision={result['revision']}")
+
+
+def check_swing(mcp, desktop, output):
+    tools = {tool["name"] for tool in mcp.request("tools/list")["result"]["tools"]}
+    assert {"read_symbols", "read_timeline", "sample_timeline", "export_g2da", "edit_symbols", "edit_timeline", "propose_inbetween"} <= tools
+    opened = mcp.call_tool("open_document", {"path": str(SWING)})
+    before = mcp.call_tool("read_timeline")
+    symbols = mcp.call_tool("read_symbols")
+    assert version(opened) == version(before) == version(symbols)
+    assert any(i["id"] == "10" and i["clipId"] == "101" for i in symbols["instances"])
+    clip = before["animation"]["clips"]["101"]
+    assert clip["samplers"][1]["keys"] == [0, 12000, 24000]
+
+    def sample(tick):
+        return mcp.call_tool("sample_timeline", {"instanceId": 10, "tick": tick})[0]
+
+    def presented(state, previous=None):
+        # A metadata-only exposure change refreshes egui while reusing the viewport texture.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            frame = desktop.call_ok("desktop_wait_presented", {"revision": state["revision"]})
+            assert version(frame) == version(state)
+            if previous is None or (frame["windowFramesPresented"] > previous["windowFramesPresented"]
+                                    and frame["animationViewsSent"] > previous["animationViewsSent"]):
+                return frame
+            time.sleep(0.03)
+        raise AssertionError((previous, frame))
+
+    assert sample(11000)["joints"]["arm"]["local"]["rotation"] < 0 < sample(13000)["joints"]["arm"]["local"]["rotation"]
+    assert sample(12000)["slots"][0]["attachment"] == "smear"
+    history = desktop.call_ok("desktop_history_status")
+    args = {**version(before), **BETWEEN, "requestId": "preview-swing"}
+    proposal = preview(mcp, args, output / "swing.png")
+    assert [proposal[k]["attachment"] for k in ("start", "original", "candidate", "end")] == ["sleeve", "smear", "sleeve", "smear"]
+    assert mcp.call_tool("read_timeline") == before
+    assert desktop.call_ok("desktop_history_status")["historyLen"] == history["historyLen"]
+    print(f"[Step 5] swing.graphite keys={clip['samplers'][1]['keys']}, swing.png generated, preview added 0 undo steps")
+    for key, payload, replacement in [
+        ("accept", proposal["accept"], "sleeve"),
+        ("redraw", {**version(before), "operations": [REDRAW]}, "redrawn"),
+    ]:
+        old_frame = presented(before)
+        edit = {**payload, "requestId": key}
+        changed = mcp.call_tool("edit_timeline", edit)
+        assert changed["revision"] != before["revision"] and not changed["replayed"]
+        frame = presented(changed, old_frame)
+        assert [sample(t)["slots"][0]["attachment"] for t in (11999, 12000, 12999, 13000, 14000)] == ["sleeve", replacement, replacement, "smear", "sleeve"]
+        replay = mcp.call_tool("edit_timeline", edit)
+        assert replay["replayed"] and version(replay) == version(changed)
+        mcp.call_tool("edit_timeline", {**edit, "requestId": key + "-stale"}, expect_error="StaleDocument")
+        if key == "accept":
+            replay = mcp.call_tool("propose_inbetween", args)
+            assert replay == {**proposal, "replayed": True}
+            mcp.call_tool("propose_inbetween", {**args, "requestId": "stale-preview"}, expect_error="StaleDocument")
+            export_asset(mcp, changed, output / "swing.g2da")
+        restored = desktop.call_ok("undo")
+        assert version(restored) == version(before)
+        assert mcp.call_tool("read_timeline") == before
+        presented(restored, frame)
+        print(f"[Step 5] {key} [12000,13000)={replacement}, UI updates={frame['animationViewsSent']}, "
+              f"window frame={frame['windowFramesPresented']}, replayed once, desktop undo restored original exposure and revision")
+
+
+def check_vector(mcp, output):
+    state = mcp.call_tool("new_document", {"name": "Vector inbetween"})
+    shapes = []
+    for name, y in [("a", -54), ("b", 86)]:
+        shapes.append({"name": name, "clientId": name, "fill": "#81e6ee", "geometry": {
+            "type": "path", "start": [0, -16], "closed": True, "segments": [
+                {"type": "cubic", "control1": [28, y - 16], "control2": [70, y - 16], "to": [104, -16]},
+                {"type": "line", "to": [110, 16]},
+                {"type": "cubic", "control1": [70, y + 16], "control2": [28, y + 16], "to": [0, 16]},
+            ],
+        }})
+    group = mcp.call_tool("apply_document_batch", {**version(state), "operations": [
+        {"op": "createShapes", "shapes": shapes},
+        {"op": "groupLayers", "clientId": "source", "name": "Art", "layerIds": ["$a", "$b"]},
+    ]})
+    create = {**version(group), "requestId": "symbol-source", "operation": {"op": "createDefinition", "layerId": group["refs"]["source"]}}
+    definition = mcp.call_tool("edit_symbols", create)
+    assert mcp.call_tool("edit_symbols", create)["replayed"]
+    definition_id = definition["refs"]["definitionId"]
+    placed = mcp.call_tool("edit_symbols", {**version(definition), "operation": {"op": "placeInstance", "definitionId": definition_id}})
+    instance_id = int(placed["refs"]["instanceId"])
+    attachments = {key: int(group["refs"][key]) for key in ("a", "b")}
+    rig = {"slots": [{"id": "armArt", "defaultAttachment": "a", "attachments": attachments}]}
+    clip = {"definitionId": int(definition_id), "duration": 24000, "name": "bend", "exposures": [
+        {"slot": "armArt", "start": 13000, "end": 24000, "attachment": "b"},
+    ]}
+    bound = mcp.call_tool("edit_timeline", {**version(placed), "operations": [
+        {"op": "setRig", "definitionId": int(definition_id), "rig": rig},
+        {"op": "putClip", "clipId": 101, "clip": clip},
+        {"op": "bindInstance", "instanceId": instance_id, "clipId": 101},
+    ]})
+    original = mcp.call_tool("read_timeline")
+    proposal = preview(mcp, {**version(bound), **BETWEEN}, output / "contour.png")
+    start, end = proposal["start"]["points"], proposal["end"]["points"]
+    assert start != end and len(start) == len(end) == 8
+    expected = [[(x + y) / 2 for x, y in zip(a, b)] for a, b in zip(start, end)]
+    assert proposal["candidate"]["points"] == expected
+    accepted = mcp.call_tool("edit_timeline", proposal["accept"])
+    slot = mcp.call_tool("sample_timeline", {"instanceId": instance_id, "tick": 12000})[0]["slots"][0]
+    assert slot == proposal["candidate"], (slot, proposal["candidate"])
+    export_asset(mcp, accepted, output / "contour.g2da")
+    mcp.call_tool("undo")
+    assert mcp.call_tool("read_timeline") == original
+    print(f"[Step 6] contour.png, {len(expected)} points including cubic handles match the accepted pose, rig + clip restored by one undo")
+
+
+def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path, output: Path | None):
     t0 = time.perf_counter()
     with TemporaryDirectory(prefix="graphite-desktop-ipc-") as tmp:
         tmp_dir = Path(tmp)
@@ -233,6 +374,8 @@ def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path):
                 str(discovery_path),
                 str(fixture),
             ],
+            # Isolate autosave and window preferences so every run starts with the source fixture.
+            env={**os.environ, "XDG_DATA_HOME": str(tmp_dir / "data"), "XDG_CONFIG_HOME": str(tmp_dir / "config")},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -329,6 +472,13 @@ def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path):
 
             # --- STEP 2 ---
             # 2a. Send edit_layers over IPC during the active drag -> expect Busy.
+            animation_edits = {
+                "propose_inbetween": BETWEEN,
+                "edit_timeline": {"operations": [REDRAW]},
+                "edit_symbols": {"operation": {"op": "createDefinition", "layerId": blade_id}},
+            }
+            for tool, edit in animation_edits.items():
+                mcp.call_tool(tool, {**version(doc1), **edit, "requestId": f"busy-{tool}"}, expect_error="Busy")
             busy_text = mcp.call_tool(
                 "edit_layers",
                 {
@@ -350,6 +500,9 @@ def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path):
             assert rev_after_drag != rev1, "Dragging blade tip did not advance document revision"
             hist_after_drag = desktop_ipc.call_ok("desktop_history_status")
             assert hist_after_drag["transactionStatus"] == "Finished", hist_after_drag
+            for tool, edit in animation_edits.items():
+                mcp.call_tool(tool, {**version(doc1), **edit, "requestId": f"stale-{tool}"}, expect_error="StaleDocument")
+            print("[Step 2] All three animation writers rejected active drag (Busy) and old revision (StaleDocument)")
 
             stale_text = mcp.call_tool(
                 "edit_layers",
@@ -452,12 +605,15 @@ def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path):
                 f"Expected MCP redo to restore {TARGET_COLOR} on desktop viewport, got {presented_redo['pixel']}"
             )
 
-            elapsed = time.perf_counter() - t0
             print(
                 f"[Step 4] Replay (replayed=True), desktop undo ({presented_undo['pixel']['hex']}), "
                 f"and MCP redo ({presented_redo['pixel']['hex']}) all verified!"
             )
-            print(f"PASS: Desktop egui IPC 4-step acceptance test succeeded in {elapsed:.2f}s")
+            artifacts = output or tmp_dir
+            artifacts.mkdir(parents=True, exist_ok=True)
+            check_swing(mcp, desktop_ipc, artifacts)
+            check_vector(mcp, artifacts)
+            print(f"PASS: Desktop egui IPC acceptance succeeded in {time.perf_counter() - t0:.2f}s")
         finally:
             if mcp is not None:
                 try:
@@ -480,7 +636,8 @@ def default_target_dir() -> Path:
 
 def main():
     repo_root = Path(__file__).resolve().parents[3]
-    parser = argparse.ArgumentParser(description="Run 4-step desktop egui IPC acceptance test for graphite-mcp.")
+    parser = argparse.ArgumentParser(description="Run desktop egui IPC acceptance tests for graphite-mcp.")
+    parser.add_argument("--output", type=Path, help="Keep the comparison PNGs and G2DA assets here")
     parser.add_argument("--desktop-bin", type=Path, default=default_target_dir() / "debug" / "graphite")
     parser.add_argument("--mcp-bin", type=Path, default=default_target_dir() / "debug" / "graphite-mcp")
     parser.add_argument(
@@ -494,7 +651,7 @@ def main():
         if not path.exists():
             raise SystemExit(f"Missing {label}: {path}")
 
-    run_acceptance(args.desktop_bin, args.mcp_bin, args.fixture)
+    run_acceptance(args.desktop_bin, args.mcp_bin, args.fixture, args.output.resolve() if args.output else None)
 
 
 if __name__ == "__main__":

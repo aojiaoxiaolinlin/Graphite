@@ -1,8 +1,10 @@
 //! Authoring operations share the document revision, request cache and GDD undo history
 //! with layer edits. Evaluation is read-only, including time channels and marker queries.
 
+mod inbetween;
 mod sample;
 mod skin;
+pub use inbetween::Inbetween;
 pub use sample::{JointPose, LayerInput, Pose, RigInputs, SampleTimeline, SlotPose};
 pub use skin::ContourPose;
 
@@ -25,6 +27,8 @@ pub enum Error {
 	Storage,
 	#[error("Timeline result is too large")]
 	Limit,
+	#[error("Expected startTick < tick < endTick within clip duration {0}")]
+	InvalidInterval(u32),
 }
 
 impl From<TimelineError> for Error {
@@ -36,7 +40,7 @@ impl From<TimelineError> for Error {
 impl Error {
 	pub fn code(&self) -> &'static str {
 		match self {
-			Self::Time(_) => "InvalidTick",
+			Self::Time(_) | Self::InvalidInterval(_) => "InvalidTick",
 			Self::Animation(AnimationError::Timeline(TimelineError::Exposure { .. })) => "InvalidExposure",
 			Self::Animation(AnimationError::Timeline(TimelineError::JointCycle(_)) | AnimationError::ReferenceCycle(_)) => "ReferenceCycle",
 			Self::Animation(AnimationError::Timeline(TimelineError::Reference { .. }) | AnimationError::WrongOwner(..) | AnimationError::ClipOwner(..) | AnimationError::MissingClip(..)) => {
@@ -52,16 +56,17 @@ impl Error {
 	}
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EditTimeline {
 	pub document_id: String,
 	pub revision: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub request_id: Option<String>,
 	pub operations: Vec<Operation>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Operation {
 	SetRig {

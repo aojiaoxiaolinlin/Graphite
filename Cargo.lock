@@ -3358,6 +3358,7 @@ dependencies = [
  "glam",
  "graph-craft",
  "graphite-editor",
+ "graphite-mcp",
  "image",
  "keyboard-types",
  "serde",
@@ -3432,12 +3433,18 @@ dependencies = [
 name = "graphite-mcp"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
+ "animation-asset",
+ "animation-player",
  "base64 0.23.1",
  "glam",
  "graph-craft",
+ "graphene-cli",
+ "graphite-animation-export",
  "graphite-editor",
  "serde",
  "serde_json",
+ "tiny-skia",
  "tokio",
 ]
 

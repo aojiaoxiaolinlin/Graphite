@@ -196,7 +196,7 @@ fn layer_edit_schema() -> Value {
 }
 
 pub fn all_tools() -> Vec<ToolDefinition> {
-	vec![
+	let mut tools = vec![
 		ToolDefinition {
 			name: "new_document",
 			description: "Create a new blank Graphite document in the active session and return its DocumentSnapshot.",
@@ -210,7 +210,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 		},
 		ToolDefinition {
 			name: "open_document",
-			description: "Open an existing local .graphite project file into the active session and return its DocumentSnapshot.",
+			description: "Open a local .graphite project (GDD archive or legacy JSON) and return its DocumentSnapshot.",
 			input_schema: json!({
 				"type": "object",
 				"additionalProperties": false,
@@ -576,7 +576,9 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 				}
 			}),
 		},
-	]
+	];
+	tools.extend(animation_tools());
+	tools
 }
 
 #[cfg(test)]
