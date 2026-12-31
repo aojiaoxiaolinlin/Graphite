@@ -280,6 +280,11 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 				return;
 			}
 		}
+		if let Some(document_id) = editor.stores.portfolio.export_g2da.take()
+			&& events.send(UiEvent::ExportG2da(document_id)).is_err()
+		{
+			return;
+		}
 		if let Some((focused, answered_presses)) = focus_report
 			&& events.send(UiEvent::TextFieldFocus { focused, answered_presses }).is_err()
 		{

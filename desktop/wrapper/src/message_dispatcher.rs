@@ -7,7 +7,7 @@ use super::intercept_frontend_message::intercept_frontend_message;
 use super::messages::{DesktopFrontendMessage, DesktopWrapperMessage, EditorMessage};
 
 pub(crate) struct DesktopWrapperMessageDispatcher<'a> {
-	editor: &'a mut Editor,
+	pub(super) editor: &'a mut Editor,
 	desktop_wrapper_message_queue: VecDeque<DesktopWrapperMessage>,
 	editor_message_queue: Vec<EditorMessage>,
 	responses: Vec<DesktopFrontendMessage>,

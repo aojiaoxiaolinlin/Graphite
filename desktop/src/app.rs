@@ -407,6 +407,19 @@ impl App {
 	fn handle_desktop_frontend_message(&mut self, message: DesktopFrontendMessage, responses: &mut Vec<DesktopWrapperMessage>) {
 		match message {
 			DesktopFrontendMessage::ToUi(messages) => self.send_or_queue_ui_message(messages),
+			DesktopFrontendMessage::ExportG2da(job) => {
+				let scheduler = self.app_event_scheduler.clone();
+				let (reply, result) = oneshot::channel();
+				mcp_ipc::export_g2da(&self.async_runtime_handle, job, reply);
+				self.async_runtime_handle.spawn(async move {
+					let description = match result.await {
+						Ok(Ok(_)) => return,
+						Ok(Err(error)) => error.message,
+						Err(_) => "The export task stopped unexpectedly.".into(),
+					};
+					scheduler.schedule(AppEvent::DesktopWrapperMessage(DesktopWrapperMessage::ExportG2daFailed { description }));
+				});
+			}
 			DesktopFrontendMessage::OpenFileDialog { title, options, action } => {
 				let app_event_scheduler = self.app_event_scheduler.clone();
 				let (dialog, owner) = self.file_dialog();

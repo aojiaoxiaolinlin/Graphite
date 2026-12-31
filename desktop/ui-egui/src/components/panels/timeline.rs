@@ -224,6 +224,13 @@ fn show_toolbar(
 			cx.commands
 				.push(AnimationMessage::SetTick { tick: current_tick.saturating_add(step).min(max_tick) }.into());
 		}
+		if ui
+			.add_enabled(!panel.clips.is_empty(), egui::Button::new("Export G2DA…"))
+			.on_hover_text("Export the current document and all its clips as a G2DA v1 animation")
+			.clicked()
+		{
+			cx.stores.portfolio.export_g2da = Some(document_id);
+		}
 
 		let fps = view.timebase.fps();
 		let fps_text = if fps.q == 1 { format!("{} fps", fps.p) } else { format!("{}/{} fps", fps.p, fps.q) };
@@ -840,6 +847,18 @@ mod tests {
 				},
 				swing_host(),
 			)
+	}
+
+	#[test]
+	fn export_requests_the_active_document_only_once() {
+		let mut h = harness();
+		h.step();
+		h.get_by_label("Export G2DA…").click();
+		h.step();
+		assert_eq!(h.state_mut().stores.portfolio.export_g2da.take(), Some(DocumentId(1)));
+		h.step();
+		assert!(h.state().stores.portfolio.export_g2da.is_none());
+		assert!(h.state().commands.is_empty());
 	}
 
 	#[test]
