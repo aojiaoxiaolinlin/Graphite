@@ -492,6 +492,16 @@ impl App {
 	fn handle_desktop_frontend_message(&mut self, message: DesktopFrontendMessage, responses: &mut Vec<DesktopWrapperMessage>) {
 		match message {
 			DesktopFrontendMessage::ToUi(messages) => self.send_or_queue_ui_message(messages),
+			DesktopFrontendMessage::PreviewScene { snapshot, reply } => {
+				let runtime = self.async_runtime_handle.clone();
+				let ui = self.ui.clone();
+				self.async_runtime_handle.spawn_blocking(move || {
+					let result = snapshot.and_then(|snapshot| runtime.block_on(snapshot.preview()));
+					if reply.send(result).is_ok() {
+						ui.send(UiCommand::Refresh);
+					}
+				});
+			}
 			DesktopFrontendMessage::ExportG2da(job) => {
 				let scheduler = self.app_event_scheduler.clone();
 				let (reply, result) = oneshot::channel();

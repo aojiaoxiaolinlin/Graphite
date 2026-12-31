@@ -24,12 +24,49 @@ static DEMO_ARTWORK: &[(&str, &[u8])] = &[
 	("valley-of-spires.graphite", include_bytes!("../../../../demo-artwork/valley-of-spires.graphite")),
 ];
 
+/// Compile at most one snapshot at a time. Intermediate edits are coalesced
+/// while the worker is busy. Scrubs and workspace switches reuse the player.
+#[derive(Default)]
+pub(crate) struct ScenePreview {
+	key: Option<(DocumentId, String)>,
+	pending: Option<std::sync::mpsc::Receiver<Result<animation_player::Player, String>>>,
+	result: Option<Result<animation_player::Player, String>>,
+	pub request: Option<crate::UiEvent>,
+}
+
+impl ScenePreview {
+	pub fn player(&mut self, document_id: DocumentId, revision: &str) -> Option<Result<&animation_player::Player, &str>> {
+		if let Some(pending) = &self.pending {
+			let result = match pending.try_recv() {
+				Ok(result) => result,
+				Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+				Err(_) => Err("Scene preview stopped unexpectedly.".into()),
+			};
+			self.pending = None;
+			self.result = Some(result);
+		}
+		if self.key.as_ref().is_none_or(|(doc, rev)| *doc != document_id || rev != revision) {
+			let (reply, pending) = std::sync::mpsc::channel();
+			self.key = Some((document_id, revision.into()));
+			self.result = None;
+			self.pending = Some(pending);
+			self.request = Some(crate::UiEvent::PreviewScene {
+				document_id,
+				revision: revision.into(),
+				reply,
+			});
+		}
+		self.result.as_ref().map(|result| result.as_ref().map_err(String::as_str))
+	}
+}
+
 #[derive(Default)]
 pub(crate) struct PortfolioStore {
 	pub documents: Vec<DocumentInfo>,
 	pub animation_views: HashMap<DocumentId, Box<AnimationView>>,
 	pub animation_panels: HashMap<DocumentId, Box<AnimationPanelState>>,
 	pub export_g2da: Option<DocumentId>,
+	pub scene_preview: ScenePreview,
 	pub export_sequence: Option<crate::SequenceExportRequest>,
 	pub loading_documents: HashSet<DocumentId>,
 	pub joining_documents: HashMap<DocumentId, JoinStage>,
@@ -60,6 +97,9 @@ impl PortfolioStore {
 			FrontendMessage::UpdateOpenDocumentsList { open_documents, loading_documents } => {
 				let active_document_id = self.documents.get(self.active_document_index).map(|document| document.id);
 				self.documents = open_documents;
+				if self.scene_preview.key.as_ref().is_some_and(|(id, _)| !self.documents.iter().any(|doc| doc.id == *id)) {
+					self.scene_preview = ScenePreview::default();
+				}
 				self.animation_views.retain(|id, _| self.documents.iter().any(|document| document.id == *id));
 				self.animation_panels.retain(|id, _| self.documents.iter().any(|document| document.id == *id));
 				self.loading_documents = loading_documents.into_iter().collect();

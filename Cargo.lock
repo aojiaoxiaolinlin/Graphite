@@ -3309,6 +3309,8 @@ dependencies = [
 name = "graphite-desktop-ui-egui"
 version = "0.0.0"
 dependencies = [
+ "animation-asset",
+ "animation-player",
  "base64 0.23.1",
  "bytemuck",
  "chrono",
@@ -3321,6 +3323,7 @@ dependencies = [
  "graph-craft",
  "graph-ui-icons",
  "graphene-std",
+ "graphite-animation-export",
  "graphite-desktop-ui-types",
  "graphite-editor",
  "graphite-wasm-wrapper",

@@ -144,3 +144,48 @@ fn invalid_layer_cycle_or_mesh_preserves_previous_file() {
 		assert_eq!(fs::read(&file).unwrap(), b"previous");
 	}
 }
+
+#[test]
+fn swing_inspector_preserves_socket_visibility_and_paint_order_on_every_frame() {
+	use animation_player::PoseOverrides;
+	use graphite_animation_export::{
+		preview::Scene,
+		sequence::{SequenceExportOptions, SequenceFormat, render_frame_svg},
+	};
+	let tmp = tempfile::tempdir().unwrap();
+	let file = tmp.path().join("swing.g2da");
+	assert!(export(Path::new("examples/swing.json"), &file).status.success());
+	let bytes = fs::read(file).unwrap();
+	let player = Player::compile(Binary::decode(&bytes).unwrap()).unwrap();
+	let exported = Player::compile(Binary::decode(&bytes).unwrap()).unwrap();
+	let options = SequenceExportOptions::new("swing", SequenceFormat::Svg, 0, 23);
+	let mut max_error = 0_f64;
+	for index in 0..24 {
+		let tick = index * 1000;
+		let wind = Value::Scalar((index % 3) as f64);
+		let mut inputs = PoseOverrides::default();
+		inputs.parameters.insert("wind".into(), wind);
+		let actual = Scene::sample(&player, "swing", tick, &[], &Default::default(), inputs).unwrap();
+		let mut actor = exported.instance();
+		actor.set_parameter("wind", wind).unwrap();
+		let reference = actor.sample("swing", tick as f64).unwrap();
+		let tip = actual.sockets.iter().find(|s| s.id == "tip").unwrap();
+		max_error = max_error.max(tip.position.distance(reference.root().transform("tip").unwrap().world.translation));
+		let cuff = actual.sockets.iter().find(|s| s.id == "cuff");
+		let sleeve = reference.root().slot("cloth").unwrap();
+		assert_eq!(cuff.is_some(), !(12..14).contains(&index));
+		assert_eq!(cuff.is_some(), !sleeve.surface_sockets.is_empty());
+		if let Some(cuff) = cuff {
+			max_error = max_error.max(cuff.position.distance(sleeve.surface_sockets[0].position));
+		}
+		let order = |frame: &animation_player::Frame| frame.root().slots().iter().map(|slot| slot.id.to_owned()).collect::<Vec<_>>();
+		assert_eq!(order(&actual.frame), order(&reference));
+		assert_eq!(
+			render_frame_svg(&actual.frame, &options, 512, 512).unwrap(),
+			render_frame_svg(&reference, &options, 512, 512).unwrap(),
+			"paint order at F{index}"
+		);
+	}
+	eprintln!("swing: 24 frames, 24 tips, 22 cuffs, max error {max_error:.6} px");
+	assert!(max_error < 0.5);
+}

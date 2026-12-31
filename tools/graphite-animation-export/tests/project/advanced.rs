@@ -292,3 +292,67 @@ fn rig_gizmo_ik_drag_on_run_swing_writes_keyframe_undo_redo_and_matches_player()
 		);
 	});
 }
+
+#[test]
+fn run_swing_inspector_matches_both_exported_actors_on_every_frame() {
+	use animation_player::{PoseOverrides, RigInputs};
+	use graphite_animation_export::{
+		preview::Scene,
+		project,
+		sequence::{SequenceExportOptions, SequenceFormat, render_frame_svg},
+	};
+	run_editor_test(|| async {
+		let mut studio = Studio::new().await;
+		let swing = author(&mut studio).await;
+		let bytes = studio.save().await;
+		let exported = Player::compile(Binary::decode(&export_binary(&bytes)).unwrap()).unwrap();
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("run-swing.graphite");
+		fs::write(&path, bytes).unwrap();
+		let mut doc = graphene_cli::open_document(&path, true).await.unwrap();
+		let animation = std::mem::take(&mut doc.animation);
+		let preview = Player::compile(project::compiled_asset(&animation, doc).await.unwrap()).unwrap();
+		let options = SequenceExportOptions::new("scene", SequenceFormat::Svg, 0, 23);
+		let mut max_error = 0_f64;
+		for index in 0..24 {
+			let tick = index * 1000;
+			let selected = swing.actors[index as usize % 2].to_string();
+			let rig: RigInputs = serde_json::from_value(json!({
+				"skin": if index < 12 {"night"} else {"day"},
+				"layers": {"lower":{"looping":true, "weight":0.8}, "upper":{"weight":0.6}}
+			}))
+			.unwrap();
+			let mut inputs = PoseOverrides::default();
+			let mut actor = exported.instance();
+			for (name, value) in [("wind", 1.5), ("aimX", 7.), ("aimY", -4.)] {
+				inputs.parameters.insert(name.into(), Value::Scalar(value));
+				actor.set_parameter(&format!("{selected}.{name}"), Value::Scalar(value)).unwrap();
+			}
+			actor.set_rig(&[&selected], &rig).unwrap();
+			let expected = actor.sample("scene", tick as f64).unwrap();
+			let actual = Scene::sample(&preview, "scene", tick, &[&selected], &rig, inputs).unwrap();
+			let tips = actual.sockets.iter().filter(|s| s.id == "tip").collect::<Vec<_>>();
+			assert_eq!(tips.len(), 2);
+			for tip in tips {
+				let reference = expected.pose(&actual.paths[tip.pose_index]).unwrap().transform("tip").unwrap().world.translation;
+				max_error = max_error.max(reference.distance(tip.position) * SCALE);
+			}
+			let order = |frame: &animation_player::Frame| {
+				frame
+					.poses()
+					.flat_map(|p| p.slots())
+					.filter_map(|s| s.attachment.map(|a| (s.id.to_owned(), a.to_owned())))
+					.collect::<Vec<_>>()
+			};
+			assert_eq!(order(&actual.frame), order(&expected), "slot order at F{index}");
+			assert_eq!(
+				render_frame_svg(&actual.frame, &options, 512, 512).unwrap(),
+				render_frame_svg(&expected, &options, 512, 512).unwrap(),
+				"paint order at F{index}"
+			);
+			assert!(actual.render(320, 160).unwrap().1.pixels().iter().any(|p| p.alpha() != 0));
+		}
+		eprintln!("run-swing: 24 frames, 48 tips, max error {max_error:.6} px");
+		assert!(max_error < 0.5);
+	});
+}

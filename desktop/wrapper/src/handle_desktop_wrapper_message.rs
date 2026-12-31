@@ -51,6 +51,10 @@ pub(super) fn handle_desktop_wrapper_message(dispatcher: &mut DesktopWrapperMess
 		DesktopWrapperMessage::DropOnWidget { layout_target, widget_id, file } => {
 			dispatcher.queue_editor_message(LayoutMessage::WidgetValueFileDrop { layout_target, widget_id, file });
 		}
+		DesktopWrapperMessage::PreviewScene { document_id, revision, reply } => {
+			let snapshot = animation::SceneSnapshot::for_preview(dispatcher.editor, document_id.0, &revision).map(Box::new);
+			dispatcher.respond(DesktopFrontendMessage::PreviewScene { snapshot, reply });
+		}
 		DesktopWrapperMessage::ExportG2da { document_id } => {
 			let Some((_, document)) = dispatcher.editor.active_document().filter(|(id, _)| *id == document_id) else {
 				return;
@@ -219,6 +223,8 @@ mod tests {
 			scale: 1.0,
 			transparent_background: true,
 			fps: 24,
+			fps_denominator: 1,
+			step: 1,
 			width: 512,
 			height: 512,
 		}

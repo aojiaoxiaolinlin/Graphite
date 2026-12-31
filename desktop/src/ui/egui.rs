@@ -41,6 +41,7 @@ impl UiBackend for Ui {
 			egui::UiEvent::KeptAreas(areas) => UiEvent::KeptAreas(areas),
 			egui::UiEvent::ImeArea(area) => UiEvent::ImeArea(area),
 			egui::UiEvent::LocaleChanged(locale) => UiEvent::LocaleChanged(locale.code().to_string()),
+			egui::UiEvent::PreviewScene { document_id, revision, reply } => UiEvent::Message(DesktopWrapperMessage::PreviewScene { document_id, revision, reply }),
 			egui::UiEvent::ExportG2da(document_id) => UiEvent::Message(DesktopWrapperMessage::ExportG2da { document_id }),
 			egui::UiEvent::ExportSequence(request) => UiEvent::Message(DesktopWrapperMessage::ExportSequence {
 				document_id: request.document_id,
@@ -55,6 +56,8 @@ impl UiBackend for Ui {
 					scale: request.scale,
 					transparent_background: request.transparent_background,
 					fps: request.fps,
+					fps_denominator: request.fps_denominator,
+					step: request.step,
 					width: request.width,
 					height: request.height,
 				},

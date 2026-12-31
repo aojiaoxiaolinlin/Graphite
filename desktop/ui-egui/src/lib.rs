@@ -172,6 +172,8 @@ pub struct SequenceExportRequest {
 	pub scale: f32,
 	pub transparent_background: bool,
 	pub fps: u32,
+	pub fps_denominator: u32,
+	pub step: u32,
 	pub width: u32,
 	pub height: u32,
 }
@@ -195,6 +197,11 @@ pub enum UiEvent {
 	ImeArea(Option<WindowArea>),
 	/// Runtime UI locale changed by the user.
 	LocaleChanged(i18n::Locale),
+	PreviewScene {
+		document_id: graphite_editor::messages::prelude::DocumentId,
+		revision: String,
+		reply: Sender<Result<animation_player::Player, String>>,
+	},
 	ExportG2da(graphite_editor::messages::prelude::DocumentId),
 	ExportSequence(SequenceExportRequest),
 	AiWorkbenchAction(AiWorkbenchAction),

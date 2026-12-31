@@ -167,3 +167,58 @@ fn invalid_frame_range_scale_and_unwritable_paths_fail_cleanly() {
 		assert!(fs::read_dir(&readonly_dir).unwrap().next().is_none());
 	}
 }
+
+#[test]
+fn stepped_sequences_keep_source_indices_and_sample_absolute_rational_ticks() {
+	use graphite_animation_export::sequence::{render_frame_svg, render_svg_to_png};
+	let tmp = tempfile::tempdir().unwrap();
+	let bytes = compile_swing_g2da_bytes(&tmp.path().join("swing.g2da"));
+	let player = Player::compile(decode(&bytes)).unwrap();
+	let actor = player.instance();
+	for (p, q, step, start, end, indices) in [
+		(24, 1, 5, 3, 22, vec![3, 8, 13, 18]),
+		(24000, 1001, 5, 2, 22, vec![2, 7, 12, 17, 22]),
+		(30000, 1001, 1, 14, 16, vec![14, 15, 16]),
+		(24, 1, u32::MAX, 11, 14, vec![11]),
+	] {
+		for format in [SequenceFormat::Png, SequenceFormat::Svg] {
+			let dir = tmp.path().join(format!("{p}-{step}-{}", format.extension()));
+			let mut opts = SequenceExportOptions::new("swing", format, start, end);
+			opts.fps = p;
+			opts.fps_denominator = q;
+			opts.step = step;
+			let result = export_asset_sequence(decode(&bytes), &dir, &opts).unwrap();
+			assert_eq!(result.frame_count, indices.len());
+			assert_eq!(fs::read_dir(&dir).unwrap().count(), indices.len());
+			for (&index, file) in indices.iter().zip(result.files) {
+				assert_eq!(file, dir.join(format!("frame-{index:06}.{}", format.extension())));
+				let tick = f64::from(index) * 24000. * f64::from(q) / f64::from(p);
+				let frame = actor.sample("swing", tick).unwrap();
+				let svg = render_frame_svg(&frame, &opts, 512, 512).unwrap();
+				let expected = match format {
+					SequenceFormat::Png => render_svg_to_png(&svg, 512, 512).unwrap(),
+					SequenceFormat::Svg => svg.into_bytes(),
+				};
+				assert_eq!(fs::read(file).unwrap(), expected, "frame {index} at {tick} ticks");
+			}
+		}
+	}
+}
+
+#[test]
+fn integer_requests_default_to_consecutive_frames_and_reject_zero_divisors() {
+	let opts = SequenceExportOptions::new("swing", SequenceFormat::Svg, 1, 5);
+	let mut legacy = serde_json::to_value(&opts).unwrap();
+	legacy.as_object_mut().unwrap().remove("step");
+	legacy.as_object_mut().unwrap().remove("fps_denominator");
+	assert_eq!(serde_json::from_value::<SequenceExportOptions>(legacy).unwrap(), opts);
+	for (fps, denominator, step) in [(0, 1, 1), (24, 0, 1), (24, 1, 0)] {
+		let invalid = SequenceExportOptions {
+			fps,
+			fps_denominator: denominator,
+			step,
+			..opts.clone()
+		};
+		assert!(invalid.validate_basic().is_err());
+	}
+}

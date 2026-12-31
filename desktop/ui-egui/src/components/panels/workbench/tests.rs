@@ -175,22 +175,18 @@ fn export_preview_and_exact_step_use_the_desktop_requests() {
 
 		h.get_by_label(tr("timeline.seq_format_png")).click();
 		h.run();
-		h.get_by_role_and_label(Role::SpinButton, tr("export.step")).set_value_accesskit(2.);
+		h.get_by_role_and_label(Role::SpinButton, tr("export.step")).set_value_accesskit(5.);
 		h.run();
 		h.get_by_role_and_label(Role::SpinButton, tr("export.start")).set_value_accesskit(3.);
 		h.run();
-		h.get_by_label(tr("export.bad_start"));
-		h.get_by_label(tr("timeline.seq_choose_folder")).click();
-		h.run();
-		assert!(h.state().stores.portfolio.export_sequence.is_none());
-		h.get_by_role_and_label(Role::SpinButton, tr("export.start")).set_value_accesskit(4.);
-		h.run();
+		h.get_by_label(&format!("{}  000003 · 000008 · 000013 · 000018 · 000023", tr("export.files")));
+		h.get_by_label(&format!("5 {} · 24/5 fps · Δ 5000 tick", tr("export.frames")));
 		h.get_by_label(tr("timeline.seq_choose_folder")).click();
 		h.run();
 		let png = h.state_mut().stores.portfolio.export_sequence.take().unwrap();
 		assert!(png.transparent_background);
 		assert_eq!(png.format, SequenceExportFormat::Png);
-		assert_eq!((png.start_frame, png.end_frame, png.fps), (2, 11, 12));
+		assert_eq!((png.start_frame, png.end_frame, png.step, png.fps, png.fps_denominator), (3, 23, 5, 24, 1));
 		assert_eq!(png.clip_name, "10/101");
 		for key in ["timeline.seq_format_svg", "export.scene", "timeline.seq_choose_folder"] {
 			h.get_by_label(tr(key)).click();
@@ -285,4 +281,85 @@ fn export_follows_the_placement_selected_for_rigging() {
 	h.get_by_label("Choose Folder & Export…").click();
 	h.run();
 	assert_eq!(h.state().stores.portfolio.export_sequence.as_ref().unwrap().clip_name, "11/101");
+}
+
+#[test]
+fn scene_preview_tracks_nested_sockets_and_reuses_the_revision_across_workspaces() {
+	use serde_json::json;
+	let mut h = harness(DesktopWorkspace::Rigging, Locale::EnUs);
+	h.run();
+	let crate::UiEvent::PreviewScene { document_id, revision, reply } = h.state_mut().stores.portfolio.scene_preview.request.take().unwrap() else {
+		panic!()
+	};
+	assert_eq!(document_id, DOC);
+	assert_eq!(revision, "rev-1");
+	let mut asset: serde_json::Value = serde_json::from_str(include_str!("../../../../../../animation-runtime/samples/swing.json")).unwrap();
+	asset["root"] = json!("scene");
+	asset["definitions"][0]["id"] = json!("1");
+	asset["definitions"][0]["rig"] = json!({"skins":{"winter":{"armArt":"sleeve"}}});
+	asset["definitions"].as_array_mut().unwrap().push(json!({
+		"id":"scene",
+		"instances":[{"id":"10","definition":"1"},{"id":"11","definition":"1","local":{"translation":[100,0]}}],
+		"clips":[
+			{"name":"scene","duration":24000,"children":[{"instance":"10","clip":"swing"},{"instance":"11","clip":"swing"}]},
+			{"name":"10/101","duration":24000,"children":[{"instance":"10","clip":"swing"}]}
+		]
+	}));
+	reply.send(Ok(animation_player::Player::compile(serde_json::from_value(asset).unwrap()).unwrap())).unwrap();
+	h.step();
+	h.run();
+	h.get_by_label("#10/sword · tip   18.00, 3.00");
+	h.get_by_label("#11/sword · tip   118.00, 3.00");
+	h.get_by_label("winter").click();
+	h.run();
+	h.get_by_label("Visible slots · back to front").click();
+	h.run();
+	h.get_by_label("#10 · armArt → sleeve");
+	h.get_by_label("#11 · armArt → smear");
+	h.state_mut().stores.portfolio.panel_layout.switch_desktop_workspace(DesktopWorkspace::Export).unwrap();
+	h.step();
+	h.run();
+	h.get_by_label("#11/sword · tip   118.00, 3.00");
+	h.get_by_label("PNG Sequence").click();
+	h.run();
+	h.get_by_label("#10/sword · tip   18.00, 3.00");
+	assert!(h.query_by_label("#11/sword · tip   118.00, 3.00").is_none());
+	h.state_mut().stores.portfolio.animation_views.get_mut(&DOC).unwrap().tick = 1000;
+	h.step();
+	h.run();
+	assert!(h.query_by_label("#10/sword · tip   18.00, 3.00").is_none());
+	assert!(h.state().stores.portfolio.scene_preview.request.is_none());
+	// A library clip without a visible placement must not hide the rest of the scene.
+	let panel = h.state_mut().stores.portfolio.animation_panels.get_mut(&DOC).unwrap();
+	let active = panel.active_clip.as_mut().unwrap();
+	active.clip_id = ClipId(103);
+	active.definition_id = graphite_editor::messages::animation::panel::DefinitionId(3);
+	h.step();
+	h.run();
+	if h.query_by_label("#10 · armArt → sleeve").is_none() {
+		h.get_by_label("Visible slots · back to front").click();
+		h.run();
+	}
+	h.get_by_label("#10 · armArt → sleeve");
+	h.get_by_label("#11 · armArt → sleeve");
+	h.state_mut().stores.portfolio.animation_panels.get_mut(&DOC).unwrap().document_revision = "rev-2".into();
+	h.step();
+	h.run();
+	assert!(matches!(&h.state().stores.portfolio.scene_preview.request, Some(crate::UiEvent::PreviewScene {revision, ..}) if revision == "rev-2"));
+}
+
+#[test]
+fn export_panel_keeps_the_full_ntsc_fraction_on_the_request() {
+	let mut h = harness(DesktopWorkspace::Export, Locale::EnUs);
+	h.state_mut().stores.portfolio.animation_panels.get_mut(&DOC).unwrap().timebase = graphite_editor::messages::animation::panel::Timebase::new(24_000, 24_000, 1001).unwrap();
+	h.step();
+	h.get_by_label("SVG Sequence").click();
+	h.run();
+	h.get_by_role_and_label(Role::SpinButton, "Step").set_value_accesskit(5.);
+	h.run();
+	h.get_by_label("5 frames · 4800/1001 fps · Δ 5005 tick");
+	h.get_by_label("Choose Folder & Export…").click();
+	h.run();
+	let request = h.state_mut().stores.portfolio.export_sequence.take().unwrap();
+	assert_eq!((request.fps, request.fps_denominator, request.step), (24000, 1001, 5));
 }

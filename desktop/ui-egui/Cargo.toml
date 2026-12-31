@@ -18,6 +18,9 @@ workspace = true
 interaction-bench = []
 
 [dependencies]
+animation-asset = { path = "../../animation-runtime/animation-asset" }
+animation-player = { path = "../../animation-runtime/animation-player" }
+graphite-animation-export = { path = "../../tools/graphite-animation-export" }
 graphite-desktop-ui-types = { path = "../ui-types" }
 graphite-editor = { workspace = true }
 graphite-wasm-wrapper = { path = "../../frontend/wrapper", default-features = false, features = ["editor"] }

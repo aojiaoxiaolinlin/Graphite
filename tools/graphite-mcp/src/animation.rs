@@ -69,15 +69,14 @@ pub fn dispatch(editor: &mut Editor, request: AnimationRequest) -> EngineResult<
 
 /// Capture the live graph and animation in the same turn, including unsaved edits. Exporting
 /// this owned snapshot neither saves the project nor changes its path, dirty state or selection.
-pub struct ExportJob {
+pub struct SceneSnapshot {
 	document_id: String,
 	revision: String,
-	path: String,
 	document: OpenedDocument,
 }
 
-impl ExportJob {
-	fn snapshot(editor: &Editor, path: String) -> EngineResult<Self> {
+impl SceneSnapshot {
+	fn capture(editor: &Editor) -> EngineResult<Self> {
 		let snapshot = editor.read_timeline()?;
 		let (_, document) = editor.active_document().ok_or(SelectionError::NoDocument)?;
 		let network = &document.network_interface;
@@ -92,7 +91,6 @@ impl ExportJob {
 		Ok(Self {
 			document_id: snapshot.document_id,
 			revision: snapshot.revision,
-			path,
 			document: OpenedDocument {
 				animation: snapshot.animation.clone(),
 				network: network.document_network().clone(),
@@ -100,6 +98,36 @@ impl ExportJob {
 				names: Some(names),
 				gdd: None,
 			},
+		})
+	}
+
+	pub fn for_preview(editor: &Editor, document_id: u64, revision: &str) -> Result<Self, String> {
+		let snapshot = Self::capture(editor).map_err(|error| error.message)?;
+		if snapshot.document_id != document_id.to_string() || snapshot.revision != revision {
+			return Err("The active document or revision changed.".into());
+		}
+		Ok(snapshot)
+	}
+
+	pub async fn preview(mut self) -> Result<Player, String> {
+		let animation = std::mem::take(&mut self.document.animation);
+		let asset = project::compiled_asset(&animation, self.document).await.map_err(|e| e.to_string())?;
+		Player::compile(asset).map_err(|e| e.to_string())
+	}
+}
+
+pub type PreviewReply = std::sync::mpsc::Sender<Result<Player, String>>;
+
+pub struct ExportJob {
+	snapshot: SceneSnapshot,
+	path: String,
+}
+
+impl ExportJob {
+	fn snapshot(editor: &Editor, path: String) -> EngineResult<Self> {
+		Ok(Self {
+			snapshot: SceneSnapshot::capture(editor)?,
+			path,
 		})
 	}
 
@@ -113,59 +141,38 @@ impl ExportJob {
 	}
 
 	pub async fn run(self) -> EngineResult<Value> {
-		let bytes = Self::encode(self.document).await.map_err(|error| EngineError::from_code("ExportFailed", error.to_string()))?;
+		let bytes = Self::encode(self.snapshot.document).await.map_err(|error| EngineError::from_code("ExportFailed", error.to_string()))?;
 		write_output(Path::new(&self.path), &bytes).map_err(|error| EngineError::from_code("IoError", error.to_string()))?;
-		Ok(json!({"documentId":self.document_id, "revision":self.revision, "path":self.path, "byteLength":bytes.len()}))
+		Ok(json!({"documentId":self.snapshot.document_id, "revision":self.snapshot.revision, "path":self.path, "byteLength":bytes.len()}))
 	}
 }
 
 /// Capture the live graph and animation in the same turn for offline PNG/SVG sequence export.
 pub struct SequenceExportJob {
-	document_id: String,
-	revision: String,
+	snapshot: SceneSnapshot,
 	output_dir: PathBuf,
 	options: SequenceExportOptions,
-	document: OpenedDocument,
 }
 
 impl SequenceExportJob {
 	pub fn snapshot(editor: &Editor, output_dir: PathBuf, options: SequenceExportOptions) -> EngineResult<Self> {
 		options.validate_basic().map_err(|msg| EngineError::from_code("InvalidParams", msg))?;
 		graphite_animation_export::sequence::validate_output_dir(&output_dir).map_err(|msg| EngineError::from_code("InvalidParams", msg))?;
-		let snapshot = editor.read_timeline()?;
-		let (_, document) = editor.active_document().ok_or(SelectionError::NoDocument)?;
-		let network = &document.network_interface;
-		let layers = network.layer_paths();
-		let names = layers
-			.iter()
-			.filter_map(|path| {
-				let (node, parent) = path.split_last()?;
-				Some((path.clone(), network.display_name(node, parent)))
-			})
-			.collect();
 		Ok(Self {
-			document_id: snapshot.document_id,
-			revision: snapshot.revision,
+			snapshot: SceneSnapshot::capture(editor)?,
 			output_dir,
 			options,
-			document: OpenedDocument {
-				animation: snapshot.animation.clone(),
-				network: network.document_network().clone(),
-				layers,
-				names: Some(names),
-				gdd: None,
-			},
 		})
 	}
 
 	pub async fn run(mut self) -> EngineResult<Value> {
-		let animation = std::mem::take(&mut self.document.animation);
-		let report = graphite_animation_export::sequence::export_project_sequence(&animation, self.document, &self.output_dir, &self.options)
+		let animation = std::mem::take(&mut self.snapshot.document.animation);
+		let report = graphite_animation_export::sequence::export_project_sequence(&animation, self.snapshot.document, &self.output_dir, &self.options)
 			.await
 			.map_err(|error| EngineError::from_code("ExportFailed", error.to_string()))?;
 		Ok(json!({
-			"documentId": self.document_id,
-			"revision": self.revision,
+			"documentId": self.snapshot.document_id,
+			"revision": self.snapshot.revision,
 			"outputDir": report.output_dir,
 			"clip": report.clip,
 			"format": report.format,

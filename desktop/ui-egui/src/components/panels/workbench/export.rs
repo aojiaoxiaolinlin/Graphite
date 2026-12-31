@@ -1,7 +1,7 @@
-use super::{Inspector, Message, Parameters, Ui, WorkbenchIcon, controls, heading, preview::Pose, tokens};
+use super::{Inspector, Message, Ui, WorkbenchIcon, controls, heading, preview::Pose, tokens};
 use crate::{SequenceExportFormat, SequenceExportRequest};
 use egui::DragValue;
-use graphite_editor::messages::animation::panel::{Parameter, ParameterValue, Timebase};
+use graphite_editor::messages::animation::panel::Timebase;
 
 #[derive(Clone)]
 struct Settings {
@@ -13,6 +13,14 @@ struct Settings {
 	height: u32,
 	transparent: bool,
 	scene: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct Samples {
+	count: u32,
+	files: String,
+	fps: String,
+	tick_step: u64,
 }
 
 impl Settings {
@@ -29,28 +37,40 @@ impl Settings {
 		}
 	}
 
-	/// The desktop writer accepts consecutive samples at an integer output rate.
-	/// Map only exact source grids. Never truncate rational rates or shift the first pose.
-	fn samples(&self, timebase: Timebase, duration: u32) -> Result<(u32, u32, u32), &'static str> {
-		if self.start > self.end {
+	fn samples(&self, timebase: Timebase, duration: u32) -> Result<Samples, &'static str> {
+		if self.start > self.end || self.step == 0 {
 			return Err("timeline.seq_invalid_range");
 		}
 		if self.end > duration.saturating_sub(1) / timebase.ticks_per_frame() {
 			return Err("timeline.seq_range_exceeds");
 		}
-		let rate = timebase.fps();
-		let divisor = rate.q.checked_mul(self.step).filter(|&n| n != 0 && rate.p.is_multiple_of(n)).ok_or("export.bad_rate")?;
-		if !self.start.is_multiple_of(self.step) {
-			return Err("export.bad_start");
+		let count = (self.end - self.start) / self.step + 1;
+		let mut files = (self.start..=self.end).step_by(self.step as usize).take(4).map(|n| format!("{n:06}")).collect::<Vec<_>>();
+		if count > 4 {
+			if count > 5 {
+				files.push("…".into());
+			}
+			files.push(format!("{:06}", self.start + (count - 1) * self.step));
 		}
-		Ok((self.start / self.step, self.end / self.step, rate.p / divisor))
+		// Reduce the effective rate without multiplying the frame rate's u32 denominator.
+		let tick_step = u64::from(timebase.ticks_per_frame()) * u64::from(self.step);
+		let rate = u64::from(timebase.ticks_per_second());
+		let (mut gcd, mut rem) = (rate, tick_step);
+		while rem != 0 {
+			(gcd, rem) = (rem, gcd % rem);
+		}
+		let fps = if gcd == tick_step {
+			(rate / gcd).to_string()
+		} else {
+			format!("{}/{}", rate / gcd, tick_step / gcd)
+		};
+		Ok(Samples {
+			count,
+			files: files.join(" · "),
+			fps,
+			tick_step,
+		})
 	}
-}
-
-#[derive(Clone, Default)]
-struct Preview {
-	params: Parameters,
-	skin: Option<String>,
 }
 
 pub(super) enum Request {
@@ -58,79 +78,27 @@ pub(super) enum Request {
 	Sequence(SequenceExportRequest),
 }
 
-fn runtime(ui: &mut Ui, inspector: &Inspector) {
-	let tr = |key| inspector.tr(key);
+fn runtime(ui: &mut Ui, inspector: &Inspector, whole_scene: bool) {
 	let clip = inspector.clip;
-	let id = inspector.id.with("runtime");
-	let mut preview = ui.data(|data| data.get_temp::<Preview>(id)).unwrap_or_default();
-	let params = inspector.parameters();
-	preview.params.retain(|name, value| clip.rig.parameters.get(name).is_some_and(|p| p.accepts(*value)));
-	preview.skin = preview.skin.filter(|skin| clip.rig.skins.contains_key(skin));
+	let preview = super::scene::controls(ui, inspector, false);
 	controls::group(ui, tokens::SURFACE_HEADER, |ui| {
-		ui.horizontal_wrapped(|ui| {
-			heading(ui, WorkbenchIcon::Play, tr("export.preview"));
-			if controls::compact_button(ui, tr("export.reset"), false).clicked() {
-				preview = Preview::default();
-			}
-		});
-		for (name, parameter) in &clip.rig.parameters {
-			ui.push_id(name, |ui| {
-				let mut value = preview.params.get(name).copied().unwrap_or(params[name]);
-				let changed = match (&mut value, parameter) {
-					(ParameterValue::Scalar(v), Parameter::Scalar { range, .. }) => {
-						ui.horizontal_wrapped(|ui| {
-							ui.add_sized([ui.available_width().min(64.), tokens::ROW_HEIGHT], egui::Label::new(name).truncate()).on_hover_text(name);
-							if let Some([start, end]) = range {
-								ui.spacing_mut().slider_width = (ui.available_width() - 80.).clamp(48., 140.);
-								let response = ui.add(egui::Slider::new(v, *start..=*end).show_value(false).max_decimals(3)).accessible_name(name);
-								let number = ui.add(DragValue::new(v).range(*start..=*end).speed(0.01)).accessible_name(name);
-								response.changed() || number.changed()
-							} else {
-								ui.add(DragValue::new(v).speed(0.05)).accessible_name(name).changed()
-							}
-						})
-						.inner
-					}
-					(ParameterValue::Bool(v), _) => ui.checkbox(v, name).changed(),
-					_ => false,
-				};
-				if changed {
-					preview.params.insert(name.clone(), value);
-				}
-			});
-		}
-		if !clip.rig.skins.is_empty() {
-			ui.horizontal_wrapped(|ui| {
-				ui.label(tr("export.skin"));
-				if controls::compact_button(ui, tr("export.base"), preview.skin.is_none()).clicked() {
-					preview.skin = None;
-				}
-				for skin in clip.rig.skins.keys() {
-					if controls::compact_button(ui, skin, preview.skin.as_ref() == Some(skin)).clicked() {
-						preview.skin = Some(skin.clone());
-					}
-				}
-			});
-		}
-		let mut live = params;
+		let mut live = inspector.parameters();
 		live.extend(preview.params.clone());
 		let mut pose = Pose::sample(clip, &live, inspector.view.tick, preview.skin.as_deref());
-		pose.solve(clip, &live, None);
-		pose.paint(ui, clip, "", true, false);
+		if !super::scene::paint(ui, inspector, preview, whole_scene, None) {
+			pose.solve(clip, &live, None);
+			pose.paint(ui, clip, "", true, false);
+			for (slot, attachment) in &pose.slots {
+				ui.label(format!("{} → {}", slot.slot, attachment.unwrap_or(inspector.tr("timeline.hidden"))));
+			}
+		}
 		for (name, value) in pose.outputs {
 			ui.horizontal_wrapped(|ui| {
 				ui.label(name);
 				controls::readout(ui, &format!("{value:.3}"), "-0.000", tokens::FONT_MD, tokens::ACCENT_PRIMARY);
 			});
 		}
-		for (slot, attachment) in pose.slots {
-			ui.label(format!("{} → {}", slot.slot, attachment.unwrap_or(tr("timeline.hidden"))));
-		}
-		if !clip.rig.parameters.is_empty() || !clip.rig.skins.is_empty() {
-			ui.colored_label(tokens::TEXT_MUTED, tr("export.preview_hint"));
-		}
 	});
-	ui.data_mut(|data| data.insert_temp(id, preview));
 }
 
 pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Message>) -> Option<Request> {
@@ -181,7 +149,7 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 			ui.horizontal_wrapped(|ui| {
 				for (label, value) in [("export.start", &mut settings.start), ("export.end", &mut settings.end), ("export.step", &mut settings.step)] {
 					ui.label(tr(label));
-					let range = if label == "export.step" { 1..=last.max(1) } else { 0..=last };
+					let range = if label == "export.step" { 1..=u32::MAX } else { 0..=last };
 					ui.add(DragValue::new(value).range(range)).accessible_name(tr(label));
 				}
 			});
@@ -195,7 +163,7 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 		}
 	});
 
-	runtime(ui, inspector);
+	runtime(ui, inspector, settings.scene || settings.format.is_none());
 	controls::group(ui, tokens::SURFACE_PANEL, |ui| {
 		heading(ui, WorkbenchIcon::Override, tr("export.diagnostics"));
 		// Match the root and clip names emitted by the project exporter. With no scene
@@ -215,7 +183,7 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 				Ok(Request::Asset)
 			}
 			Some(_) if !roots.is_empty() && !settings.scene && root.is_none() => Err("export.root"),
-			Some(format) => settings.samples(timebase, duration).map(|(start_frame, end_frame, fps)| {
+			Some(format) => settings.samples(timebase, duration).map(|samples| {
 				let clip_name = if settings.scene {
 					"scene".to_owned()
 				} else if let Some(instance) = root {
@@ -223,19 +191,20 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 				} else {
 					clip.clip_id.0.to_string()
 				};
-				if settings.step > 1 {
-					ui.monospace(format!("{}  {start_frame:06} – {end_frame:06}", tr("export.files")));
-				}
-				ui.monospace(format!("{} {} · {fps} fps · {}×{}", end_frame - start_frame + 1, tr("export.frames"), settings.width, settings.height));
+				ui.monospace(format!("{}  {}", tr("export.files"), samples.files));
+				ui.monospace(format!("{} {} · {} fps · Δ {} tick", samples.count, tr("export.frames"), samples.fps, samples.tick_step));
+				ui.monospace(format!("{}×{} px", settings.width, settings.height));
 				Request::Sequence(SequenceExportRequest {
 					document_id,
 					clip_name,
 					format,
-					start_frame,
-					end_frame,
+					start_frame: settings.start,
+					end_frame: settings.end,
+					step: settings.step,
 					scale: 1.,
 					transparent_background: settings.transparent,
-					fps,
+					fps: timebase.fps().p,
+					fps_denominator: timebase.fps().q,
 					width: settings.width,
 					height: settings.height,
 				})
@@ -260,15 +229,29 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn exact_samples_reject_fractional_rates_and_out_of_range_frames() {
+	fn exact_samples_follow_the_source_grid_even_when_the_end_is_not_sampled() {
 		let mut settings = Settings::new(23);
-		assert_eq!(settings.samples(Timebase::new(24_000, 24_000, 1001).unwrap(), 24_024), Err("export.bad_rate"));
-		let rate = Timebase::new(24_000, 24, 1).unwrap();
+		let ntsc = Timebase::new(24_000, 24_000, 1001).unwrap();
+		let samples = settings.samples(ntsc, 24_024).unwrap();
+		assert_eq!((samples.count, samples.fps.as_str(), samples.tick_step), (24, "24000/1001", 1001));
 		settings.step = 5;
-		assert_eq!(settings.samples(rate, 24_000), Err("export.bad_rate"));
+		settings.start = 4;
+		let rate = Timebase::default();
+		assert_eq!(
+			settings.samples(rate, 24_000).unwrap(),
+			Samples {
+				count: 4,
+				files: "000004 · 000009 · 000014 · 000019".into(),
+				fps: "24/5".into(),
+				tick_step: 5000
+			}
+		);
+		assert_eq!(settings.samples(ntsc, 24_024).unwrap().fps, "4800/1001");
+		settings.step = u32::MAX;
+		assert_eq!(settings.samples(ntsc, 24_024).unwrap().files, "000004");
 		settings.step = 3;
 		settings.start = 6;
-		assert_eq!(settings.samples(rate, 24_000), Ok((2, 7, 8)));
+		assert_eq!(settings.samples(rate, 24_000).unwrap().fps, "8");
 		settings.end = 24;
 		assert_eq!(settings.samples(rate, 24_000), Err("timeline.seq_range_exceeds"));
 		settings.end = 0;

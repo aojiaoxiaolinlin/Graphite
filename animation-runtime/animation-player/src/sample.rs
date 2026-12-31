@@ -8,8 +8,24 @@ pub struct Instance<'a> {
 	player: &'a Player,
 	parameters: Vec<Value>,
 	clocks: Vec<Option<f64>>,
-	rigs: BTreeMap<usize, RigInputs>,
+	rigs: BTreeMap<usize, Controls>,
 	display_scale: f64,
+}
+
+/// Sparse, placement-local authoring overrides. Parameters take precedence over
+/// parent channels, joint rotations follow motion layers, then IK runs as usual.
+/// Empty maps restore the authored pose. These inputs never modify the asset.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PoseOverrides {
+	pub parameters: BTreeMap<String, Value>,
+	pub rotations: BTreeMap<String, f64>,
+	pub ik_clockwise: BTreeMap<String, bool>,
+}
+
+#[derive(Default)]
+struct Controls {
+	rig: RigInputs,
+	pose: PoseOverrides,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,9 +212,7 @@ impl<'a> Instance<'a> {
 		Ok(())
 	}
 
-	/// Replace the live controls for one placement. An empty path selects the root.
-	/// Resolve and validate everything before replacing the previous controls.
-	pub fn set_rig(&mut self, path: &[&str], inputs: &RigInputs) -> Result<()> {
+	fn placement(&self, path: &[&str]) -> Result<usize> {
 		let mut index = 0;
 		for &id in path {
 			let node = &self.player.nodes[index];
@@ -208,6 +222,39 @@ impl<'a> Instance<'a> {
 			};
 			index = node.first_child + child;
 		}
+		Ok(index)
+	}
+
+	/// Replace the pose overrides for one placement after validating all inputs.
+	pub fn set_pose_overrides(&mut self, path: &[&str], pose: PoseOverrides) -> Result<()> {
+		let index = self.placement(path)?;
+		let definition = self.player.nodes[index].definition;
+		let plan = &self.player.plans[definition];
+		let def = &self.player.asset.definitions[definition];
+		for (name, &value) in &pose.parameters {
+			let id = lookup(&plan.parameters, "parameter", name)?;
+			if !def.parameters[id].accepts(value) {
+				return Err(Error::Parameter(name.clone()));
+			}
+		}
+		for (name, angle) in &pose.rotations {
+			if !angle.is_finite() || !matches!(plan.targets.get(name), Some(Target::Transform(i)) if *i < def.joints.len()) {
+				return Err(Error::Invalid(format!("{name}: invalid joint or rotation")));
+			}
+		}
+		for tip in pose.ik_clockwise.keys() {
+			if !def.rig.two_bone_ik.iter().any(|ik| ik.tip == *tip) {
+				return Err(Error::Unknown { kind: "IK tip", id: tip.clone() });
+			}
+		}
+		self.rigs.entry(index).or_default().pose = pose;
+		Ok(())
+	}
+
+	/// Replace the live controls for one placement. An empty path selects the root.
+	/// Resolve and validate everything before replacing the previous controls.
+	pub fn set_rig(&mut self, path: &[&str], inputs: &RigInputs) -> Result<()> {
+		let index = self.placement(path)?;
 		let definition = self.player.nodes[index].definition;
 		let plan = &self.player.plans[definition];
 		let def = &self.player.asset.definitions[definition];
@@ -232,7 +279,7 @@ impl<'a> Instance<'a> {
 				}
 			}
 		}
-		self.rigs.insert(index, inputs.clone());
+		self.rigs.entry(index).or_default().rig.clone_from(inputs);
 		Ok(())
 	}
 
@@ -354,6 +401,12 @@ impl<'a> Instance<'a> {
 				children[track.instance] = Some(child_pose);
 			}
 
+			let inputs = self.rigs.get(&i);
+			if let Some(controls) = inputs {
+				for (name, &value) in &controls.pose.parameters {
+					pose.parameters[plan.parameters[name]] = value;
+				}
+			}
 			if i == 0 {
 				for spec in &scratch.layers {
 					let bound = BoundLayer {
@@ -376,9 +429,8 @@ impl<'a> Instance<'a> {
 				pose.apply(&bound, definition, plan, &self.clocks, children, &mut scratch.samples)?;
 			}
 
-			let inputs = self.rigs.get(&i);
 			for (layer, binding) in definition.rig.layers.iter().zip(&plan.layers) {
-				let input = inputs.and_then(|controls| controls.layers.get(&layer.id));
+				let input = inputs.and_then(|controls| controls.rig.layers.get(&layer.id));
 				let tick = input.and_then(|value| value.tick).unwrap_or(pose.tick);
 				let bound = BoundLayer {
 					clip: binding.clip,
@@ -388,6 +440,12 @@ impl<'a> Instance<'a> {
 					input,
 				};
 				pose.apply(&bound, definition, plan, &self.clocks, children, &mut scratch.samples)?;
+			}
+			if let Some(controls) = inputs {
+				for (name, &value) in &controls.pose.rotations {
+					let Target::Transform(joint) = plan.targets[name] else { unreachable!("validated joint") };
+					pose.transforms[joint].local.rotation = value;
+				}
 			}
 			pose.solve(
 				plan,
@@ -602,9 +660,9 @@ impl<'a> Pose<'a> {
 		binding.parent.map_or(self.world, |index| self.transforms[index].world)
 	}
 
-	fn solve_ik(&mut self, plan: &Plan, definition: &Definition, inputs: Option<&RigInputs>) -> Result<()> {
+	fn solve_ik(&mut self, plan: &Plan, definition: &Definition, inputs: Option<&Controls>) -> Result<()> {
 		for (ik, binding) in definition.rig.two_bone_ik.iter().zip(&plan.ik) {
-			let weight = inputs.and_then(|controls| controls.ik_weights.get(&ik.tip)).copied().unwrap_or(ik.weight);
+			let weight = inputs.and_then(|controls| controls.rig.ik_weights.get(&ik.tip)).copied().unwrap_or(ik.weight);
 			let target = DVec2::new(Self::scalar(self.parameters[binding.x]), Self::scalar(self.parameters[binding.y]));
 			// Compose only the ancestor chain. Earlier constraints are already in the locals.
 			let mut parent = DAffine2::IDENTITY;
@@ -622,7 +680,8 @@ impl<'a> Pose<'a> {
 				}
 			};
 			let tip = self.transforms[binding.tip].local.translation.into();
-			let [root, mid] = solve_two_bone(parent, bone(binding.root), bone(binding.mid), tip, target, ik.clockwise, weight);
+			let clockwise = inputs.and_then(|controls| controls.pose.ik_clockwise.get(&ik.tip)).copied().unwrap_or(ik.clockwise);
+			let [root, mid] = solve_two_bone(parent, bone(binding.root), bone(binding.mid), tip, target, clockwise, weight);
 			if !root.is_finite() || !mid.is_finite() {
 				return Err(Error::Invalid(format!("{}: non-finite IK solution", ik.tip)));
 			}
@@ -640,7 +699,7 @@ impl<'a> Pose<'a> {
 		tick: f64,
 		children: &mut [Option<Self>],
 		display_scale: f64,
-		inputs: Option<&RigInputs>,
+		inputs: Option<&Controls>,
 		palette: &mut Vec<DAffine2>,
 		mesh_vertices_pool: &mut Vec<Vec<DVec2>>,
 	) -> Result<()> {
@@ -650,7 +709,7 @@ impl<'a> Pose<'a> {
 			}
 		}
 		self.solve_ik(plan, definition, inputs)?;
-		let skin = inputs.and_then(|controls| controls.skin.as_ref()).map(|name| &plan.skins[name]);
+		let skin = inputs.and_then(|controls| controls.rig.skin.as_ref()).map(|name| &plan.skins[name]);
 		for &i in &plan.order {
 			let parent = self.parent_world(&plan.transforms[i]);
 			self.transforms[i].world = parent * affine(self.transforms[i].local);

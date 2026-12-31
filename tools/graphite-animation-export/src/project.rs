@@ -32,6 +32,13 @@ fn layer_order(doc: &OpenedDocument, layers: &BTreeSet<u64>, animation: &Animati
 	order
 }
 
+/// Use the same decoded precision for the live inspector and offline sequences.
+pub async fn compiled_asset(animation: &Animation, doc: OpenedDocument) -> Result<asset::Asset> {
+	use asset::{AssetCodec, Binary};
+	let player = animation_player::Player::compile(build(animation, doc).await?)?;
+	Ok(Binary::decode(&Binary::encode(player.asset())?)?)
+}
+
 pub async fn build(animation: &Animation, doc: OpenedDocument) -> Result<asset::Asset> {
 	let (asset, _) = build_with_report(animation, doc).await?;
 	Ok(asset)

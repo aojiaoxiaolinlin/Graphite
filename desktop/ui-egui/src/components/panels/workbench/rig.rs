@@ -109,21 +109,24 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 		}
 	});
 
+	let mut live = super::scene::controls(ui, inspector, true);
 	let mut params = inspector.parameters();
-	let mut pose = Pose::sample(clip, &params, tick, None);
+	params.extend(live.params.clone());
+	let mut pose = Pose::sample(clip, &params, tick, live.skin.as_deref());
 	let can_write = !inspector.path.is_empty() && !inspector.panel.playing && tick <= u64::from(clip.duration) && !inspector.panel.document_revision.is_empty();
 	if !can_write && !rig.joints.is_empty() {
 		ui.colored_label(tokens::WARNING, tr("rig.readonly"));
 	}
 	let joint = &selection.joint;
-	let joint_id = id.with(("rotation", joint));
+	let base_rotation = pose.local.get(joint).map_or(0., |t| t.rotation.to_degrees());
+	let joint_id = id.with(("rotation", joint, base_rotation.to_bits()));
 	let mut draft = ui
 		.data(|data| data.get_temp::<Draft<f64>>(joint_id))
 		.filter(|d| d.tick == tick && d.revision == inspector.panel.document_revision)
 		.unwrap_or_else(|| Draft {
 			revision: inspector.panel.document_revision.clone(),
 			tick,
-			value: pose.local.get(joint).map_or(0., |t| t.rotation.to_degrees()),
+			value: base_rotation,
 		});
 	if let Some(transform) = pose.local.get_mut(joint)
 		&& !rig.sockets.contains(joint)
@@ -132,7 +135,10 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 			ui.horizontal_wrapped(|ui| {
 				ui.strong(joint);
 				ui.add(DragValue::new(&mut draft.value).speed(0.5).suffix("°").fixed_decimals(2)).accessible_name(tr("rig.rotation"));
-				transform.rotation = draft.value.to_radians();
+				if draft.value != base_rotation {
+					transform.rotation = draft.value.to_radians();
+					live.pose.rotations.insert(joint.clone(), transform.rotation);
+				}
 				if ui.add_enabled_ui(can_write, |ui| controls::compact_button(ui, tr("rig.key"), false)).inner.clicked() {
 					commit(
 						inspector,
@@ -185,7 +191,11 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 						drag = drag.range(*lo..=*hi);
 					}
 					ui.add(drag).accessible_name(name).on_hover_text(name);
-					params.insert(name.clone(), ParameterValue::Scalar(draft.value.target[i]));
+					if draft.value.target[i] != scalar(&params, name) {
+						let value = ParameterValue::Scalar(draft.value.target[i]);
+						params.insert(name.clone(), value);
+						live.params.insert(name.clone(), value);
+					}
 				}
 				ui.label(tr("rig.weight"));
 				ui.add(DragValue::new(&mut draft.value.weight).range(0.0..=1.).speed(0.01).fixed_decimals(2))
@@ -218,6 +228,12 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 					},
 				);
 			}
+			if draft.value.clockwise != ik.clockwise {
+				live.pose.ik_clockwise.insert(ik.tip.clone(), draft.value.clockwise);
+			}
+			if draft.value.weight != ik.weight {
+				live.weights.insert(ik.tip.clone(), draft.value.weight);
+			}
 			override_ik = Some((ik.tip.as_str(), draft.value.clockwise, draft.value.weight));
 			ui.data_mut(|data| data.insert_temp(key, draft));
 		});
@@ -248,7 +264,10 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 			ui.checkbox(&mut selection.mesh, tr("rig.mesh"));
 			ui.checkbox(&mut selection.weights, tr("rig.weights"));
 		});
-		pose.paint(ui, clip, joint, selection.mesh, selection.weights);
+		let rendered = super::scene::paint(ui, inspector, live, true, Some(&mut pose));
+		if !rendered || selection.mesh || selection.weights {
+			pose.paint(ui, clip, joint, selection.mesh, selection.weights);
+		}
 		if let Some(world) = pose.world.get(joint) {
 			ui.horizontal_wrapped(|ui| {
 				ui.label(joint);
