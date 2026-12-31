@@ -96,6 +96,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 		}
 		return;
 	};
+	let exporting = portfolio.exporting();
 	let player = portfolio.scene_preview.player(doc, &panel.document_revision);
 	let workspace = portfolio.panel_layout.desktop_workspace();
 	let id = Id::unique(("animation-inspector", workspace, doc, clip.clip_id));
@@ -141,7 +142,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 		};
 		if workspace == DesktopWorkspace::Rigging {
 			rig::show(ui, &inspector, cx.commands);
-		} else if let Some(request) = export::show(ui, &inspector, cx.commands) {
+		} else if let Some(request) = export::show(ui, &inspector, cx.commands, exporting) {
 			match request {
 				export::Request::Asset => portfolio.export_g2da = Some(doc),
 				export::Request::Sequence(request) => portfolio.export_sequence = Some(request),

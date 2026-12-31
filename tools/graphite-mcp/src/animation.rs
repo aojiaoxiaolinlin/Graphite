@@ -1,5 +1,7 @@
 //! Shared dispatch against the owning editor. The host forwards edit messages to its own runtime.
 mod preview;
+mod sequence;
+pub use sequence::{SequenceAction, SequenceExportJob, SequenceSession, is_sequence_tool};
 
 use crate::backend::to_value;
 use crate::engine::{EngineError, EngineResult, write_output};
@@ -10,12 +12,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use graphene_cli::OpenedDocument;
 use graphite_animation_export::project;
-pub use graphite_animation_export::sequence::{SequenceExportOptions, SequenceExportReport, SequenceFormat};
+pub use graphite_animation_export::sequence::{SequenceControl, SequenceExportOptions, SequenceExportReport, SequenceFormat, SequencePlan};
 use graphite_editor::application::Editor;
 use graphite_editor::messages::prelude::FrontendMessage;
 use graphite_editor::selection::{SelectionError, WriteOutcome, timeline};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub fn is_tool(method: &str) -> bool {
 	matches!(
@@ -144,44 +146,5 @@ impl ExportJob {
 		let bytes = Self::encode(self.snapshot.document).await.map_err(|error| EngineError::from_code("ExportFailed", error.to_string()))?;
 		write_output(Path::new(&self.path), &bytes).map_err(|error| EngineError::from_code("IoError", error.to_string()))?;
 		Ok(json!({"documentId":self.snapshot.document_id, "revision":self.snapshot.revision, "path":self.path, "byteLength":bytes.len()}))
-	}
-}
-
-/// Capture the live graph and animation in the same turn for offline PNG/SVG sequence export.
-pub struct SequenceExportJob {
-	snapshot: SceneSnapshot,
-	output_dir: PathBuf,
-	options: SequenceExportOptions,
-}
-
-impl SequenceExportJob {
-	pub fn snapshot(editor: &Editor, output_dir: PathBuf, options: SequenceExportOptions) -> EngineResult<Self> {
-		options.validate_basic().map_err(|msg| EngineError::from_code("InvalidParams", msg))?;
-		graphite_animation_export::sequence::validate_output_dir(&output_dir).map_err(|msg| EngineError::from_code("InvalidParams", msg))?;
-		Ok(Self {
-			snapshot: SceneSnapshot::capture(editor)?,
-			output_dir,
-			options,
-		})
-	}
-
-	pub async fn run(mut self) -> EngineResult<Value> {
-		let animation = std::mem::take(&mut self.snapshot.document.animation);
-		let report = graphite_animation_export::sequence::export_project_sequence(&animation, self.snapshot.document, &self.output_dir, &self.options)
-			.await
-			.map_err(|error| EngineError::from_code("ExportFailed", error.to_string()))?;
-		Ok(json!({
-			"documentId": self.snapshot.document_id,
-			"revision": self.snapshot.revision,
-			"outputDir": report.output_dir,
-			"clip": report.clip,
-			"format": report.format,
-			"startFrame": report.start_frame,
-			"endFrame": report.end_frame,
-			"frameCount": report.frame_count,
-			"width": report.width,
-			"height": report.height,
-			"files": report.files,
-		}))
 	}
 }

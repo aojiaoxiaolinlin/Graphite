@@ -12,40 +12,12 @@ pub use graphite_editor::messages::portfolio::ingest::utility_types::{DataTransf
 pub use graphite_editor::messages::prelude::DocumentId;
 pub use graphite_editor::messages::prelude::InputPreprocessorMessage as InputMessage;
 pub use graphite_editor::messages::prelude::PreferencesMessageHandler as Preferences;
-pub use graphite_mcp::animation::{PreviewReply, SceneSnapshot, SequenceExportJob, SequenceExportOptions, SequenceFormat};
+pub use graphite_mcp::animation::{PreviewReply, SceneSnapshot, SequenceControl, SequenceExportJob, SequenceExportOptions, SequenceFormat, SequencePlan};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SequenceExportConfig {
-	pub clip_name: String,
-	pub format: SequenceFormat,
-	pub start_frame: u32,
-	pub end_frame: u32,
-	pub scale: f32,
-	pub transparent_background: bool,
-	pub fps: u32,
-	pub fps_denominator: u32,
-	pub step: u32,
-	pub width: u32,
-	pub height: u32,
-}
-
-impl SequenceExportConfig {
-	pub fn to_options(&self) -> SequenceExportOptions {
-		SequenceExportOptions {
-			clip: self.clip_name.clone(),
-			format: self.format,
-			start_frame: self.start_frame,
-			end_frame: self.end_frame,
-			scale: self.scale,
-			transparent_background: self.transparent_background,
-			width: self.width,
-			height: self.height,
-			fps: self.fps,
-			fps_denominator: self.fps_denominator,
-			step: self.step,
-			..SequenceExportOptions::new(self.clip_name.clone(), self.format, self.start_frame, self.end_frame)
-		}
-	}
+	pub plan: SequencePlan,
+	pub control: SequenceControl,
 }
 
 pub enum DesktopFrontendMessage {

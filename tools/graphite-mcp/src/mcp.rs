@@ -204,7 +204,7 @@ impl<B: EngineBackend> McpServer<B> {
 
 	async fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, (i64, String)> {
 		match name {
-			method if crate::animation::is_tool(method) => {
+			method if crate::animation::is_tool(method) || crate::animation::is_sequence_tool(method) => {
 				let mut value = match self.backend.animation(method, args).await {
 					Ok(value) => value,
 					Err(error) => return map_engine_result::<Value>(Err(error)),

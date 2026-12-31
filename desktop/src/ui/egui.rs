@@ -1,7 +1,7 @@
 use super::{UiBackend, UiCommand, UiError, UiEvent};
 use crate::data_transfer::TransferTarget;
 use crate::wrapper::WgpuContext;
-use crate::wrapper::messages::{DesktopWrapperMessage, SequenceExportConfig, SequenceFormat};
+use crate::wrapper::messages::{DesktopWrapperMessage, SequenceExportConfig};
 use graphite_desktop_ui_egui as egui;
 
 #[derive(Clone)]
@@ -43,24 +43,9 @@ impl UiBackend for Ui {
 			egui::UiEvent::LocaleChanged(locale) => UiEvent::LocaleChanged(locale.code().to_string()),
 			egui::UiEvent::PreviewScene { document_id, revision, reply } => UiEvent::Message(DesktopWrapperMessage::PreviewScene { document_id, revision, reply }),
 			egui::UiEvent::ExportG2da(document_id) => UiEvent::Message(DesktopWrapperMessage::ExportG2da { document_id }),
-			egui::UiEvent::ExportSequence(request) => UiEvent::Message(DesktopWrapperMessage::ExportSequence {
+			egui::UiEvent::ExportSequence(request, control) => UiEvent::Message(DesktopWrapperMessage::ExportSequence {
 				document_id: request.document_id,
-				config: SequenceExportConfig {
-					clip_name: request.clip_name,
-					format: match request.format {
-						egui::SequenceExportFormat::Png => SequenceFormat::Png,
-						egui::SequenceExportFormat::Svg => SequenceFormat::Svg,
-					},
-					start_frame: request.start_frame,
-					end_frame: request.end_frame,
-					scale: request.scale,
-					transparent_background: request.transparent_background,
-					fps: request.fps,
-					fps_denominator: request.fps_denominator,
-					step: request.step,
-					width: request.width,
-					height: request.height,
-				},
+				config: SequenceExportConfig { plan: request.plan(), control },
 			}),
 			egui::UiEvent::AiWorkbenchAction(action) => UiEvent::AiWorkbenchAction(action),
 			egui::UiEvent::Message(message) => UiEvent::Message(DesktopWrapperMessage::FromUi(message)),

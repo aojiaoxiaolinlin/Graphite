@@ -250,3 +250,37 @@ mod tests {
 		}
 	}
 }
+
+pub(super) fn sequence_tools() -> Vec<ToolDefinition> {
+	let positive = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+	let clip = object(&["clip"], json!({"clip":text(), "startFrame":tick(), "endFrame":tick(), "step":positive}));
+	let mut schema = object(
+		&["outputDir", "format"],
+		json!({
+			"outputDir":text(), "format":{"enum":["png","svg"]},
+			"clip":text(), "clips":{"type":"array","minItems":1,"items":clip},
+			"startFrame":tick(), "endFrame":tick(), "step":positive,
+			"width":positive, "height":positive, "scale":{"type":"number","minimum":0.1,"maximum":16},
+			"fps":positive, "fpsDenominator":positive, "transparentBackground":{"type":"boolean"}, "background":{"type":"boolean"}
+		}),
+	);
+	schema["oneOf"] = json!([{"required":["clip","startFrame","endFrame"],"not":{"required":["clips"]}},{"required":["clips"],"not":{"required":["clip"]}}]);
+	let ticket = object(&["jobId"], json!({"jobId":text()}));
+	vec![
+		ToolDefinition {
+			name: "export_sequence",
+			description: "Render a clip or a batch of clips to PNG/SVG. Supply inclusive startFrame/endFrame globally or per clip. Defaults to 512×512, 24 fps, step 1. Set background=true to receive a jobId.",
+			input_schema: schema,
+		},
+		ToolDefinition {
+			name: "sequence_status",
+			description: "Read progress and the completed report for the latest background sequence export.",
+			input_schema: ticket.clone(),
+		},
+		ToolDefinition {
+			name: "cancel_sequence",
+			description: "Cancel a background sequence export before publication. Wait for cancelled before retrying.",
+			input_schema: ticket,
+		},
+	]
+}

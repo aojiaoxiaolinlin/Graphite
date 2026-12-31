@@ -925,57 +925,12 @@ impl DesktopWrapper {
 					messages,
 				))
 			}
-			"desktop_export_sequence" => {
-				#[derive(Deserialize)]
-				#[serde(rename_all = "camelCase", deny_unknown_fields)]
-				struct Args {
-					output_dir: PathBuf,
-					clip: String,
-					format: SequenceFormat,
-					start_frame: u32,
-					end_frame: u32,
-					#[serde(default = "default_scale")]
-					scale: f32,
-					#[serde(default = "default_transparent")]
-					transparent_background: bool,
-					#[serde(default)]
-					width: u32,
-					#[serde(default)]
-					height: u32,
-					#[serde(default)]
-					fps: u32,
-					#[serde(default = "one")]
-					fps_denominator: u32,
-					#[serde(default = "one")]
-					step: u32,
-				}
-				fn one() -> u32 {
-					1
-				}
-				fn default_scale() -> f32 {
-					1.0
-				}
-				fn default_transparent() -> bool {
-					true
-				}
-				let args: Args =
-					serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for desktop_export_sequence: {e}"))))?;
-				let options = SequenceExportOptions {
-					clip: args.clip.clone(),
-					format: args.format,
-					start_frame: args.start_frame,
-					end_frame: args.end_frame,
-					scale: args.scale,
-					transparent_background: args.transparent_background,
-					width: args.width,
-					height: args.height,
-					fps: args.fps,
-					fps_denominator: args.fps_denominator,
-					step: args.step,
-					..SequenceExportOptions::new(args.clip, args.format, args.start_frame, args.end_frame)
+			method if method == "desktop_export_sequence" || animation::is_sequence_tool(method) => {
+				let outcome = match self.sequences.dispatch(&self.editor, method, params).map_err(|e| wrap_err(e.into()))? {
+					animation::SequenceAction::Reply(value) => IpcDispatchOutcome::Immediate(value),
+					animation::SequenceAction::Run(job) => IpcDispatchOutcome::ExportSequence(job),
 				};
-				let job = SequenceExportJob::snapshot(&self.editor, args.output_dir, options).map_err(|error| wrap_err(error.into()))?;
-				Ok((IpcDispatchOutcome::ExportSequence(Box::new(job)), Vec::new()))
+				Ok((outcome, Vec::new()))
 			}
 			"desktop_history_status" => {
 				let (doc_id, doc) = self.editor.active_document().ok_or_else(|| wrap_err(IpcError::from_selection(SelectionError::NoDocument)))?;

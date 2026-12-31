@@ -273,6 +273,7 @@ pub fn open_document_message(path: &Path) -> EngineResult<PortfolioMessage> {
 }
 
 pub struct HeadlessEngine {
+	sequences: crate::animation::SequenceSession,
 	editor: Editor,
 	runtime: NodeRuntime,
 	wake: Arc<Notify>,
@@ -318,7 +319,12 @@ impl HeadlessEngine {
 			scale: 1.,
 			inset: (0., 0.),
 		});
-		Ok(Self { editor, runtime, wake })
+		Ok(Self {
+			editor,
+			runtime,
+			wake,
+			sequences: Default::default(),
+		})
 	}
 
 	fn ensure_active_document(&self) -> EngineResult<()> {
@@ -326,6 +332,14 @@ impl HeadlessEngine {
 			Err(EngineError::from_selection(SelectionError::NoDocument))
 		} else {
 			Ok(())
+		}
+	}
+
+	pub(crate) async fn dispatch_sequence(&mut self, method: &str, args: serde_json::Value) -> EngineResult<serde_json::Value> {
+		use crate::animation::SequenceAction;
+		match self.sequences.dispatch(&self.editor, method, args)? {
+			SequenceAction::Reply(value) => Ok(value),
+			SequenceAction::Run(job) => job.run().await,
 		}
 	}
 

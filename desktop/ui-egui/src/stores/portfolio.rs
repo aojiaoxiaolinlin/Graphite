@@ -68,6 +68,7 @@ pub(crate) struct PortfolioStore {
 	pub export_g2da: Option<DocumentId>,
 	pub scene_preview: ScenePreview,
 	pub export_sequence: Option<crate::SequenceExportRequest>,
+	pub sequence_control: Option<crate::SequenceControl>,
 	pub loading_documents: HashSet<DocumentId>,
 	pub joining_documents: HashMap<DocumentId, JoinStage>,
 	pub active_document_index: usize,
@@ -329,5 +330,21 @@ mod tests {
 		};
 		assert_eq!(update(vec![DocumentId(1)], vec![building]), (true, Some(JoinStage::Building)));
 		assert_eq!(update(Vec::new(), Vec::new()), (false, None));
+	}
+}
+
+impl PortfolioStore {
+	pub fn exporting(&self) -> bool {
+		self.sequence_control.as_ref().is_some_and(|c| !c.snapshot().state.finished())
+	}
+
+	pub fn take_sequence(&mut self) -> Option<crate::UiEvent> {
+		let request = self.export_sequence.take()?;
+		if self.exporting() {
+			return None;
+		}
+		let control = crate::SequenceControl::default();
+		self.sequence_control = Some(control.clone());
+		Some(crate::UiEvent::ExportSequence(request, control))
 	}
 }

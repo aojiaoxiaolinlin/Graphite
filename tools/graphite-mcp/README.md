@@ -113,6 +113,9 @@ Both backends use the active project. Symbol operations use decimal string IDs. 
 | `read_timeline` | None | Versioned animation including rigs, key samplers, exposures and nested clips |
 | `sample_timeline` | `instanceId`, `tick?`, `looping?`, `parameters?`, `clocks?`, `rigs?` | Visible poses in breadth-first order. Omit the tick to sample the live playhead. Set skin, IK weights and motion layers in `rigs` by placement ID. |
 | `export_g2da` | `path` | Validated G2DA v1 file from the live snapshot, byte length and source revision |
+| `export_sequence` | `outputDir`, `format`, `clip` or `clips`, frame ranges | PNG/SVG sequence, batch manifest or background ticket |
+| `sequence_status` | `jobId` | Latest frame, elapsed milliseconds, state and completed report |
+| `cancel_sequence` | `jobId` | Request cancellation and return the current state |
 | `edit_symbols` | `operation` | Create or edit a definition, place or edit an instance |
 | `edit_timeline` | `operations` | Commit a batch of `setRig`, `putClip`, `bindInstance`, `setOverrides` and `redrawFrame` operations in one undo step |
 | `propose_inbetween` | `clipId`, `slot`, `startTick`, `tick`, `endTick` | Comparison PNG, sampled slot poses and an `accept` object ready for `edit_timeline` |
@@ -213,15 +216,50 @@ Or in an MCP client config:
 - **Thread & render safety**: the desktop tokio listener pushes incoming requests onto an `mpsc` channel and wakes the `winit` event loop via `EventLoopProxy::send_event`. Every `Editor` mutation runs strictly on the desktop owning thread and triggers normal `egui` / `wgpu` canvas redraws with zero changes to `editor/`.
 - **Error preservation**: `SelectionError::Busy` (returned with `code: "Busy"` while an interactive drag/transaction is active) and `SelectionError::StaleDocument` (returned with `code: "StaleDocument"` after a conflicting commit) are preserved end-to-end so MCP clients can wait for the artist's drag to finish, re-read the new revision, and retry cleanly.
 
-### Desktop frame sequences
+### PNG and SVG frame sequences
 
-The desktop IPC method `desktop_export_sequence` takes inclusive, zero-based source frame numbers. Set `fps` to the source rate numerator and `fpsDenominator` to its denominator. Both `fpsDenominator` and `step` default to 1. The output rate is `fps / (fpsDenominator × step)`. PNG and SVG files retain the source frame number.
+The `export_sequence` tool works headlessly and with `--connect`. The existing direct IPC method `desktop_export_sequence` accepts the same requests. Each export takes one snapshot of the active revision, including unsaved edits. A single `clip` writes flat files such as `frame-000003.svg` and returns the original `files` list. It takes inclusive, zero-based source frame numbers. Set `fps` to the source rate numerator and `fpsDenominator` to its denominator. Both `fpsDenominator` and `step` default to 1. The output rate is `fps / (fpsDenominator × step)`. PNG and SVG files retain the source frame number.
 
 ```json
 {"outputDir":"frames","clip":"scene","format":"svg","width":512,"height":512,"startFrame":3,"endFrame":22,"step":5,"fps":24000,"fpsDenominator":1001}
 ```
 
 For a document with 24,000 ticks per second, this writes frames 3, 8, 13 and 18 at ticks 3003, 8008, 13013 and 18018. The next sample would exceed the requested end. The Rigging and Export inspectors use the compiled project at the current playhead. Temporary controls in the inspector affect only its preview. Exports use the project's saved and unsaved edits.
+
+#### Batch export
+
+Choose PNG or SVG in the Export workspace, enable **Batch export** and check the clips to include. Clips without a root placement, including nested and motion-layer clips, use the definition’s local coordinates. Use the numeric clip ID to select these directly in a batch. The numbers beside clip names distinguish instances of the same animation. The shared range is limited by the shortest selected clip. **Set ranges per clip** gives each selected entry its own start and end. A modeless window shows progress across all clips, the current source frame, elapsed time and a summary of the output.
+
+For MCP, supply `clips` instead of `clip`. Each entry inherits the top-level `startFrame`, `endFrame` and `step` unless it overrides them. Both bounds must resolve for every clip. The defaults are 512×512, 24 fps, scale 1 and a transparent background. This example renders frames 3, 8, 13 and 18 of the scene and frames 11 and 13 of one placement in the swing fixture.
+
+```json
+{
+  "outputDir": "frames",
+  "format": "svg",
+  "background": true,
+  "fps": 24000, "fpsDenominator": 1001,
+  "startFrame": 3, "endFrame": 22, "step": 5,
+  "clips": [{"clip": "scene"}, {"clip": "11/101", "startFrame": 11, "endFrame": 14, "step": 2}]
+}
+```
+
+A batch writes `manifest.json` and one child directory per requested clip. Simple names such as `swing` and `run` stay intact. Other UTF-8 bytes outside ASCII letters, digits, hyphens and underscores use percent encoding, so `11/101` becomes `11%2F101`. Device names are prefixed with an underscore. Case-insensitive collisions are rejected. Use explicit `instanceId/clipId` when a name matches several placements. The legacy fallback renders the scene and records a warning in the summary. The manifest lists requested and resolved clips, directories, source ranges, rates, sizes, counts, warnings, per-clip render times and project bake diagnostics. The total covers preparation and rendering through staging.
+
+By default MCP returns the result directly. With `background: true`, it returns `jobId`, `documentId` and `revision`. Pass just `{"jobId":"1"}` with the returned ID to `sequence_status` or `cancel_sequence`. Each editor retains its latest background job. Check `state`, `completed`, `total`, `clip`, `sourceFrame` and `elapsedMs`. A successful job ends in `complete` with a `report`. A failure ends in `failed` with an `error`.
+
+A stop request during `pending` or `rendering` enters `cancelling`. The worker checks between frames and before writing the encoded frame. Wait for `cancelled` before retrying. It appears after staged files have been removed. Once `publishing` starts, cancellation is disabled while the worker replaces matching files and publishes the manifest last. Unrelated files, including frames outside the new range, are retained. Use an empty destination if a consumer imports every file in a directory.
+
+#### Command line
+
+Save the same JSON without `outputDir` and `background` in `sequence.json`. From the repository root, run
+
+```sh
+cargo run --locked -p graphite-animation-export -- \
+  editor/src/messages/portfolio/document/storage_tests/fixtures/swing.graphite \
+  frames --sequence sequence.json
+```
+
+The exporter writes frame progress to stderr and the JSON report to stdout. Press Ctrl+C to cancel during rendering. Omitting `--sequence` keeps G2DA export unchanged.
 
 ### Desktop IPC acceptance tests
 

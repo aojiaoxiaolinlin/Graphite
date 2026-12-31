@@ -50,6 +50,9 @@ pub type HeadlessBackend = HeadlessEngine;
 impl EngineBackend for HeadlessEngine {
 	fn animation<'a>(&'a mut self, method: &'a str, args: Value) -> BoxFuture<'a, EngineResult<Value>> {
 		Box::pin(async move {
+			if crate::animation::is_sequence_tool(method) {
+				return self.dispatch_sequence(method, args).await;
+			}
 			let request = crate::schema::AnimationRequest::parse(method, args).map_err(EngineError::invalid_params)?;
 			self.dispatch_animation(request).await
 		})

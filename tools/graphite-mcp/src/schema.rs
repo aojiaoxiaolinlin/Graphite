@@ -578,6 +578,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 		},
 	];
 	tools.extend(animation_tools());
+	tools.extend(animation::sequence_tools());
 	tools
 }
 

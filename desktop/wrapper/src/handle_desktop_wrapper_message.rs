@@ -24,8 +24,7 @@ fn prepare_sequence(editor: &mut Editor, document_id: DocumentId, output_dir: Pa
 	if editor.active_document().is_none_or(|(id, _)| id != document_id) {
 		return Err("The active document changed. Select the original tab and export again.".into());
 	}
-	let options = config.to_options();
-	let job = animation::SequenceExportJob::snapshot(editor, output_dir, options).map_err(|error| error.message)?;
+	let job = animation::SequenceExportJob::prepare(editor, output_dir, config.plan, config.control).map_err(|error| error.message)?;
 	Ok(Box::new(job))
 }
 
@@ -79,13 +78,13 @@ pub(super) fn handle_desktop_wrapper_message(dispatcher: &mut DesktopWrapperMess
 			});
 		}
 		DesktopWrapperMessage::ExportSequence { document_id, config } => {
-			if dispatcher.editor.active_document().is_none_or(|(id, _)| id != document_id) {
-				dispatcher.queue_desktop_wrapper_message(DesktopWrapperMessage::ExportSequenceFailed {
-					description: "The active document changed. Select the original tab and export again.".into(),
-				});
-				return;
-			}
-			if let Err(description) = config.to_options().validate_basic() {
+			let validation = if dispatcher.editor.active_document().is_none_or(|(id, _)| id != document_id) {
+				Err("The active document changed. Select the original tab and export again.".into())
+			} else {
+				config.plan.validate()
+			};
+			if let Err(description) = validation {
+				config.control.stop(Some(description.clone()));
 				dispatcher.queue_desktop_wrapper_message(DesktopWrapperMessage::ExportSequenceFailed { description });
 				return;
 			}
@@ -121,11 +120,17 @@ pub(super) fn handle_desktop_wrapper_message(dispatcher: &mut DesktopWrapperMess
 			(None, SaveFileDialogContext::File { .. } | SaveFileDialogContext::G2da { .. }) => {}
 		},
 		DesktopWrapperMessage::PickFolderDialogResult { path, context } => match (path, context) {
-			(Some(output_dir), PickFolderDialogContext::Sequence { document_id, config }) => match prepare_sequence(dispatcher.editor, document_id, output_dir, config) {
-				Ok(job) => dispatcher.respond(DesktopFrontendMessage::ExportSequence(job)),
-				Err(description) => dispatcher.queue_desktop_wrapper_message(DesktopWrapperMessage::ExportSequenceFailed { description }),
-			},
-			(None, PickFolderDialogContext::Sequence { .. }) => {}
+			(Some(output_dir), PickFolderDialogContext::Sequence { document_id, config }) => {
+				let control = config.control.clone();
+				match prepare_sequence(dispatcher.editor, document_id, output_dir, config) {
+					Ok(job) => dispatcher.respond(DesktopFrontendMessage::ExportSequence(job)),
+					Err(description) => {
+						control.stop(Some(description.clone()));
+						dispatcher.queue_desktop_wrapper_message(DesktopWrapperMessage::ExportSequenceFailed { description });
+					}
+				}
+			}
+			(None, PickFolderDialogContext::Sequence { config, .. }) => config.control.stop(None),
 		},
 		DesktopWrapperMessage::DocumentWriteResult { document_id, result } => {
 			let message = match result {
@@ -216,17 +221,8 @@ mod tests {
 
 	fn sample_config(start_frame: u32, end_frame: u32) -> SequenceExportConfig {
 		SequenceExportConfig {
-			clip_name: "swing".into(),
-			format: SequenceFormat::Png,
-			start_frame,
-			end_frame,
-			scale: 1.0,
-			transparent_background: true,
-			fps: 24,
-			fps_denominator: 1,
-			step: 1,
-			width: 512,
-			height: 512,
+			plan: graphite_mcp::animation::SequencePlan::Single(graphite_mcp::animation::SequenceExportOptions::new("swing", SequenceFormat::Png, start_frame, end_frame)),
+			control: Default::default(),
 		}
 	}
 

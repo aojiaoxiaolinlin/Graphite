@@ -222,3 +222,147 @@ fn integer_requests_default_to_consecutive_frames_and_reject_zero_divisors() {
 		assert!(invalid.validate_basic().is_err());
 	}
 }
+
+fn two_clips() -> animation_asset::Asset {
+	serde_json::from_value(serde_json::json!({
+		"version":1, "ticksPerSecond":24000, "root":"actor",
+		"definitions":[{"id":"actor", "clips":[{"name":"swing","duration":24000},{"name":"run","duration":12000}]}]
+	}))
+	.unwrap()
+}
+
+#[test]
+fn batch_progress_keeps_absolute_indices_across_clips_and_cancels_before_publish() {
+	use graphite_animation_export::sequence::{BatchReport, SequenceControl, SequencePlan, SequenceState, export_asset_plan};
+	use std::sync::mpsc;
+	for format in [SequenceFormat::Png, SequenceFormat::Svg] {
+		let tmp = tempfile::tempdir().unwrap();
+		let output = tmp.path();
+		let mut swing = SequenceExportOptions::new("swing", format, 3, 22);
+		swing.fps = 24000;
+		swing.fps_denominator = 1001;
+		swing.step = 5;
+		swing.width = 32;
+		swing.height = 24;
+		let run = SequenceExportOptions {
+			clip: "run".into(),
+			start_frame: 1,
+			end_frame: 11,
+			scale: 2.,
+			..swing.clone()
+		};
+		let plan = SequencePlan::Batch(vec![swing.clone(), run]);
+		let ext = format.extension();
+		let first = output.join(format!("swing/frame-000003.{ext}"));
+		fs::create_dir(output.join("swing")).unwrap();
+		fs::write(&first, b"original").unwrap();
+		fs::write(output.join("manifest.json"), b"original").unwrap();
+		let expected = [3, 8, 13, 18, 1, 6, 11];
+		for stop in [1, 4, 5, 7, 8] {
+			let (send, receive) = mpsc::channel();
+			let token = SequenceControl::default();
+			let control = token.clone().observe(move |sample| {
+				send.send(sample.clone()).unwrap();
+				if sample.completed == stop {
+					token.cancel();
+				}
+			});
+			let result = export_asset_plan(two_clips(), output, &plan, &control);
+			let samples: Vec<_> = receive.try_iter().collect();
+			assert_eq!(samples.len() as u64, stop.min(7));
+			for (i, sample) in samples.iter().enumerate() {
+				assert_eq!((sample.completed, sample.total, sample.source_frame), (i as u64 + 1, 7, expected[i]));
+				assert_eq!(sample.clip, if i < 4 { "swing" } else { "run" });
+			}
+			assert!(samples.windows(2).all(|p| p[0].elapsed_ms <= p[1].elapsed_ms));
+			if stop <= 7 {
+				assert!(result.is_err());
+				assert_eq!(control.snapshot().state, SequenceState::Cancelled);
+				assert_eq!(fs::read(&first).unwrap(), b"original");
+				assert_eq!(fs::read(output.join("manifest.json")).unwrap(), b"original");
+				assert_eq!(fs::read_dir(output).unwrap().count(), 2);
+				assert_eq!(fs::read_dir(output.join("swing")).unwrap().count(), 1);
+			} else {
+				let report = result.unwrap();
+				assert_eq!(control.snapshot().state, SequenceState::Complete);
+				assert_eq!(report.frame_count, 7);
+				assert_eq!((report.clips[1].width, report.clips[1].height, report.clips[1].frame_count), (64, 48, 3));
+				let manifest: BatchReport = serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
+				assert_eq!(manifest, report);
+				for (i, index) in expected.iter().enumerate() {
+					let clip = if i < 4 { "swing" } else { "run" };
+					assert!(output.join(format!("{clip}/frame-{index:06}.{ext}")).is_file());
+				}
+				assert_eq!(fs::read_dir(output).unwrap().count(), 3);
+			}
+		}
+		let flat = output.join("flat");
+		let control = SequenceControl::default();
+		let cancel = control.clone();
+		let observer = control.observe(move |_| cancel.cancel());
+		assert!(export_asset_plan(two_clips(), &flat, &SequencePlan::Single(swing.clone()), &observer).is_err());
+		assert_eq!(fs::read_dir(&flat).unwrap().count(), 0);
+		let legacy = export_asset_sequence(two_clips(), &flat, &swing).unwrap();
+		assert_eq!(fs::read(&first).unwrap(), fs::read(&legacy.files[0]).unwrap());
+		assert_eq!(fs::read_dir(flat).unwrap().count(), 4);
+	}
+}
+
+#[test]
+fn invalid_batch_and_late_commit_failure_preserve_existing_files() {
+	use graphite_animation_export::sequence::{SequenceControl, SequencePlan, SequenceState, export_asset_plan};
+	let output = tempfile::tempdir().unwrap();
+	let swing = SequenceExportOptions::new("swing", SequenceFormat::Svg, 1, 3);
+	let run = SequenceExportOptions::new("run", SequenceFormat::Svg, 0, 4);
+	let execute = |clips| {
+		let control = SequenceControl::default();
+		assert!(export_asset_plan(two_clips(), output.path(), &SequencePlan::Batch(clips), &control).is_err());
+		assert_eq!(control.snapshot().state, SequenceState::Failed);
+	};
+	execute(vec![]);
+	execute(vec![swing.clone(), swing.clone()]);
+	execute(vec![swing.clone(), SequenceExportOptions { end_frame: 99, ..run.clone() }]);
+	assert_eq!(output.path().read_dir().unwrap().count(), 0);
+	// The manifest destination obstructs the last rename after all frames are staged.
+	fs::create_dir(output.path().join("manifest.json")).unwrap();
+	fs::create_dir(output.path().join("swing")).unwrap();
+	let original = output.path().join("swing/frame-000001.svg");
+	fs::write(&original, b"previous").unwrap();
+	execute(vec![swing, run]);
+	assert_eq!(fs::read(original).unwrap(), b"previous");
+	assert_eq!(output.path().read_dir().unwrap().count(), 2);
+	assert_eq!(output.path().join("swing").read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn cli_batch_writes_a_manifest_and_keeps_per_clip_overrides_and_warnings() {
+	let tmp = tempfile::tempdir().unwrap();
+	let settings = tmp.path().join("settings.json");
+	let output = tmp.path().join("output");
+	fs::write(
+		&settings,
+		r#"{
+		"format":"svg", "fps":24000, "fpsDenominator":1001, "startFrame":3, "endFrame":22, "step":5,
+		"clips":[{"clip":"swing"},{"clip":"11/101","startFrame":11,"endFrame":14,"step":2}]
+	}"#,
+	)
+	.unwrap();
+	let run = Command::new(env!("CARGO_BIN_EXE_graphite-animation-export"))
+		.arg("../../editor/src/messages/portfolio/document/storage_tests/fixtures/swing.graphite")
+		.arg(&output)
+		.arg("--sequence")
+		.arg(&settings)
+		.output()
+		.unwrap();
+	let progress = String::from_utf8(run.stderr).unwrap();
+	assert!(run.status.success(), "{progress}");
+	assert!(progress.contains("1 / 6 · swing · frame 3"), "{progress}");
+	assert!(progress.contains("6 / 6 · 11/101 · frame 13"), "{progress}");
+	let manifest: serde_json::Value = serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
+	assert_eq!(manifest, serde_json::from_slice::<serde_json::Value>(&run.stdout).unwrap());
+	assert_eq!(manifest["frameCount"], 6);
+	assert_eq!(manifest["clips"][0]["resolvedClip"], "scene");
+	assert!(!manifest["clips"][0]["warnings"].as_array().unwrap().is_empty());
+	assert!(output.join("swing/frame-000008.svg").is_file());
+	assert!(output.join("11%2F101/frame-000013.svg").is_file());
+}
