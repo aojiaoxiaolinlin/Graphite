@@ -10,7 +10,7 @@ pub mod plugin;
 pub mod tessellation;
 
 pub use animation_asset::{AssetCodec, Binary, FillRule, Json, Precision, Value};
-pub use animation_player::{DAffine2, DVec2, LayerInput, MeshFallback, MeshPose, Player, RigInputs};
+pub use animation_player::{DAffine2, DVec2, LayerInput, MeshFallback, MeshPose, Player, RigInputs, SampleScratch};
 pub use asset::{CompiledAnimation, CompiledAnimationLoader};
 pub use components::{
 	AnimationMarkerEvent, AnimationMeshSlots, AnimationPlayer2d, AnimationPoseState, AnimationSlotSurface, AnimationSocketTracker, RetessellationReason,

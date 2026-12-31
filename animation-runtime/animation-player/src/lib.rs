@@ -32,7 +32,7 @@ pub type LayerInput = animation_rig::LayerInput<animation_asset::Value>;
 pub use geometry::{MeshFallback, MeshPose, SurfacePose};
 pub use glam::{DAffine2, DVec2};
 pub use markers::MarkerHit;
-pub use sample::{Frame, Instance, Layer, Pose, SlotPose, TransformPose};
+pub use sample::{Frame, Instance, Layer, Pose, SampleScratch, SlotPose, TransformPose};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum Error {

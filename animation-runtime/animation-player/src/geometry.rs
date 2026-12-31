@@ -238,7 +238,15 @@ fn surface(art: &Attachment, socket: &SurfaceSocket, points: &[DVec2]) -> DVec2 
 }
 
 impl<'a> SlotPose<'a> {
-	pub(super) fn draw(&mut self, art: &'a Attachment, plan: &DrawingPlan, joints: &[TransformPose], display_scale: f64) -> Result<()> {
+	pub(super) fn draw(
+		&mut self,
+		art: &'a Attachment,
+		plan: &DrawingPlan,
+		joints: &[TransformPose],
+		display_scale: f64,
+		palette: &mut Vec<DAffine2>,
+		mesh_vertices_pool: &mut Vec<Vec<DVec2>>,
+	) -> Result<()> {
 		self.attachment = Some(&art.id);
 		self.paths = &art.paths;
 		self.points.extend(art.points.iter().copied().map(DVec2::from));
@@ -249,13 +257,13 @@ impl<'a> SlotPose<'a> {
 				self.points[offset.point] += self.weights[weight] * DVec2::from(offset.delta);
 			}
 		}
-		let mut palette = Vec::new();
+		palette.clear();
 		let mut rows = &[][..];
 		if let Some(skin) = &art.skin {
 			palette.extend(joints.iter().zip(&skin.inverse_bind).map(|(j, bind)| j.world * DAffine2::from_cols_array(bind)));
 			rows = &skin.weights;
 		}
-		deform(&mut self.points, self.world, &palette, rows);
+		deform(&mut self.points, self.world, palette, rows);
 		if self.points.iter().any(|p| !p.is_finite()) {
 			return Err(Error::Invalid(format!("{}: non-finite world point", art.id)));
 		}
@@ -267,7 +275,7 @@ impl<'a> SlotPose<'a> {
 			self.mesh = if morphed {
 				MeshPose::Retessellate(MeshFallback::Morph)
 			} else {
-				cache.sample(mesh, self.world, &palette, joints, display_scale)
+				cache.sample(mesh, self.world, palette, joints, display_scale, mesh_vertices_pool)
 			};
 		}
 		Ok(())
@@ -275,7 +283,15 @@ impl<'a> SlotPose<'a> {
 }
 
 impl CachePlan {
-	fn sample<'a>(&self, mesh: &'a MeshCache, rigid: DAffine2, palette: &[DAffine2], joints: &[TransformPose], display_scale: f64) -> MeshPose<'a> {
+	fn sample<'a>(
+		&self,
+		mesh: &'a MeshCache,
+		rigid: DAffine2,
+		palette: &[DAffine2],
+		joints: &[TransformPose],
+		display_scale: f64,
+		mesh_vertices_pool: &mut Vec<Vec<DVec2>>,
+	) -> MeshPose<'a> {
 		for limit in &self.limits {
 			let local = joints[limit.joint].local;
 			let [low, high] = limit.rotation;
@@ -300,13 +316,17 @@ impl CachePlan {
 		if !valid_scale {
 			return MeshPose::Retessellate(MeshFallback::Scale);
 		}
-		let mut vertices: Vec<_> = mesh.vertices.iter().copied().map(DVec2::from).collect();
+		let mut vertices = mesh_vertices_pool.pop().unwrap_or_default();
+		vertices.clear();
+		vertices.extend(mesh.vertices.iter().copied().map(DVec2::from));
 		deform(&mut vertices, rigid, palette, &mesh.weights);
 		if vertices.iter().any(|p| !p.is_finite()) {
+			mesh_vertices_pool.push(vertices);
 			return MeshPose::Retessellate(MeshFallback::FlippedOrDegenerate);
 		}
 		for (tri, &positive) in mesh.triangles.iter().flatten().zip(&self.positive_areas) {
 			if orientation(tri.map(|i| vertices[i as usize])) != Some(positive) {
+				mesh_vertices_pool.push(vertices);
 				return MeshPose::Retessellate(MeshFallback::FlippedOrDegenerate);
 			}
 		}
