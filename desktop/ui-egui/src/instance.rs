@@ -160,7 +160,13 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 				}
 				UiCommand::Refresh => ui_repaint = true,
 				UiCommand::Message(messages) => {
+					#[cfg(feature = "interaction-bench")]
+					crate::benchmark::record("receive", messages.len() as u64);
 					for message in messages {
+						#[cfg(feature = "interaction-bench")]
+						if let crate::FrontendMessage::UpdateAnimationPlayhead { tick, .. } = &message {
+							crate::benchmark::record("playhead", *tick);
+						}
 						if let Some(message) = editor.stores.apply(message) {
 							crate::managers::handle_message(message, &ctx, &mut editor, &mut input.events);
 						}
@@ -206,7 +212,11 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 				..Default::default()
 			};
 			editor::frame(&ctx, |frame| frame.incoming_drag = input.incoming_drag);
+			#[cfg(feature = "interaction-bench")]
+			let layout_start = Instant::now();
 			let output = ctx.run_ui(raw_input, |ui| editor.ui(ui));
+			#[cfg(feature = "interaction-bench")]
+			crate::benchmark::elapsed("layout", layout_start);
 			focus_report = editor::frame(&ctx, |frame| press_hold.drawn(frame, &mut editor.commands));
 
 			let tooltip_was_visible = editor.stores.tooltip.visible_at.is_some();
@@ -259,7 +269,13 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 			editor::frame(&ctx, |frame| input_manager.update_direct_input(frame, &mut editor.commands));
 			crate::managers::clipboard::answer_selection_read(&mut editor, &output.platform_output.commands);
 
+			#[cfg(feature = "interaction-bench")]
+			let paint_start = Instant::now();
 			let texture = renderer.render(&ctx, output, size);
+			#[cfg(feature = "interaction-bench")]
+			if frame_begun {
+				crate::benchmark::elapsed("ui_frame", paint_start);
+			}
 			if frame_begun && events.send(UiEvent::Frame(texture)).is_err() {
 				return;
 			}

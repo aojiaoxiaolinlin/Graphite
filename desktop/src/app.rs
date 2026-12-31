@@ -41,6 +41,10 @@ use tokio::sync::oneshot;
 
 mod frame_pacer;
 use frame_pacer::FramePacer;
+#[cfg(feature = "interaction-bench")]
+mod interaction_bench;
+#[cfg(feature = "interaction-bench")]
+use graphite_desktop_ui_egui::benchmark;
 
 /// How far the pointer moves before a press on the title bar drags the window, in logical pixels.
 const WINDOW_DRAG_THRESHOLD: f64 = 4.;
@@ -195,10 +199,18 @@ impl App {
 						}
 					}
 
+					#[cfg(feature = "interaction-bench")]
+					let start = Instant::now();
 					if updated || timed_out {
+						#[cfg(feature = "interaction-bench")]
+						benchmark::record("update", 0);
 						node_runtime.update();
 					}
 					let texture = async_runtime.block_on(node_runtime.run());
+					#[cfg(feature = "interaction-bench")]
+					if texture.is_some() {
+						benchmark::elapsed(if updated || timed_out { "viewport" } else { "reuse" }, start);
+					}
 					rendering_app_event_scheduler.schedule(AppEvent::ViewportTexture { texture, updated });
 				}
 			});
@@ -383,6 +395,11 @@ impl App {
 			self.frame_clock.follow(window.current_monitor());
 		}
 		self.frame_pacer.begin_frame(tick);
+		#[cfg(feature = "interaction-bench")]
+		{
+			benchmark::record("clock", tick.interval.as_nanos() as u64);
+			benchmark::elapsed("clock_delay", tick.time);
+		}
 
 		let touchpad_events = self.window.as_ref().map(Window::touchpad_events).unwrap_or_default();
 		for event in touchpad_events.into_iter().chain(self.input_state.momentum_event()) {
@@ -637,7 +654,11 @@ impl App {
 	}
 
 	fn dispatch_desktop_wrapper_message(&mut self, message: DesktopWrapperMessage) {
+		#[cfg(feature = "interaction-bench")]
+		let start = Instant::now();
 		let responses = self.desktop_wrapper.dispatch(message);
+		#[cfg(feature = "interaction-bench")]
+		benchmark::elapsed("editor", start);
 		self.handle_desktop_frontend_messages(responses);
 		self.poll_active_mcp_ipc();
 	}
@@ -707,6 +728,14 @@ impl App {
 	}
 
 	fn start_mcp_ipc_request(&mut self, req: McpIpcRequest) {
+		#[cfg(feature = "interaction-bench")]
+		if *benchmark::ENABLED {
+			benchmark::record("dispatch", 0);
+			if req.method.starts_with("bench_") {
+				let _ = req.reply.send(self.benchmark_command(&req.method, req.params));
+				return;
+			}
+		}
 		// Handle desktop-presentation / pixel-readback helper directly on the desktop host.
 		if req.method == "desktop_wait_presented" {
 			#[derive(serde::Deserialize)]
@@ -759,7 +788,11 @@ impl App {
 			return;
 		}
 
+		#[cfg(feature = "interaction-bench")]
+		let start = Instant::now();
 		let dispatched = self.desktop_wrapper.dispatch_ipc(&req.method, req.params, self.viewport_logical_offset);
+		#[cfg(feature = "interaction-bench")]
+		benchmark::elapsed("ipc_editor", start);
 		self.handle_desktop_frontend_messages(dispatched.frontend_messages);
 		match dispatched.outcome {
 			Ok(IpcDispatchOutcome::ExportG2da(job)) => mcp_ipc::export_g2da(&self.async_runtime_handle, job, req.reply),
@@ -1036,6 +1069,8 @@ impl App {
 					&& let Some(render_state) = self.render_state.as_mut()
 				{
 					render_state.bind_viewport_texture(texture);
+					#[cfg(feature = "interaction-bench")]
+					benchmark::record("bind_viewport", 0);
 					self.viewport_frames_bound = self.viewport_frames_bound.wrapping_add(1);
 					if let Some(window) = &self.window {
 						window.request_redraw();
@@ -1057,6 +1092,8 @@ impl App {
 			AppEvent::UiUpdate(texture) => {
 				if let Some(render_state) = self.render_state.as_mut() {
 					render_state.bind_ui_texture(texture);
+					#[cfg(feature = "interaction-bench")]
+					benchmark::record("bind_ui", 0);
 				}
 				if !self.ui_frame_received {
 					self.ui_frame_received = true;

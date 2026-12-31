@@ -67,7 +67,11 @@ impl Renderer {
 				.forget_lifetime();
 			self.renderer.render(&mut pass, &primitives, &screen);
 		}
+		#[cfg(feature = "interaction-bench")]
+		let submit_start = std::time::Instant::now();
 		self.queue.submit([encoder.finish()]);
+		#[cfg(feature = "interaction-bench")]
+		crate::benchmark::elapsed("ui_submit", submit_start);
 
 		for id in &output.textures_delta.free {
 			self.renderer.free_texture(id);

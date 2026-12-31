@@ -73,6 +73,8 @@ impl TrackLayout {
 }
 
 pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
+	#[cfg(feature = "interaction-bench")]
+	let start = std::time::Instant::now();
 	let body = ui.max_rect();
 	let Some(document_id) = cx.stores.portfolio.documents.get(cx.stores.portfolio.active_document_index).map(|doc| doc.id) else {
 		draw_empty_message(ui, body, "Open a document to inspect its timeline.");
@@ -110,6 +112,15 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	}
 
 	let layout = TrackLayout::new(content_rect, clip.duration, ticks_per_frame);
+	#[cfg(feature = "interaction-bench")]
+	{
+		crate::benchmark::record("tick", current_tick);
+		if panel.playing
+			&& let Some(marker) = clip.markers.first()
+		{
+			crate::benchmark::record("playing_marker", u64::from(marker.time));
+		}
+	}
 
 	// 2. Frame/tick ruler with direct click & drag scrubbing
 	let ruler_rect = Rect::from_min_size(content_rect.min, vec2(content_rect.width(), RULER_HEIGHT));
@@ -171,6 +182,8 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	}
 
 	keep_state(ui, id, state);
+	#[cfg(feature = "interaction-bench")]
+	crate::benchmark::elapsed("timeline", start);
 }
 
 fn select_slot(state: &mut TimelineUiState, clip_id: ClipId, slot: &SlotTrackDetail, current_frame: u32) {
@@ -287,6 +300,10 @@ fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout
 	);
 
 	let lane_rect = Rect::from_min_max(pos2(layout.lane_min_x, rect.min.y), rect.max);
+	#[cfg(feature = "interaction-bench")]
+	if *crate::benchmark::ENABLED {
+		*crate::benchmark::RULER.lock().unwrap() = Some(lane_rect);
+	}
 	let response = ui.interact(lane_rect, id, Sense::click_and_drag());
 	if response.drag_started() {
 		cx.commands.push(AnimationMessage::SetScrubbing { scrubbing: true }.into());
@@ -297,6 +314,8 @@ fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout
 		let snap = !ui.input(|i| i.modifiers.shift);
 		let next_tick = layout.tick_for_x(pointer.x, snap);
 		if next_tick != current_tick {
+			#[cfg(feature = "interaction-bench")]
+			crate::benchmark::record("scrub", next_tick);
 			cx.commands.push(AnimationMessage::SetTick { tick: next_tick }.into());
 		}
 	}
@@ -446,6 +465,8 @@ fn draw_child_subtree(
 ) -> f32 {
 	let path_key: Vec<u64> = child.path.iter().map(|i| i.0).collect();
 	let expanded = state.expanded_children.contains(&path_key);
+	#[cfg(feature = "interaction-bench")]
+	let expanded = expanded || *crate::benchmark::ENABLED;
 	let local = child.evaluate_local_time(parent_tick, timebase);
 
 	let row_rect = Rect::from_min_size(pos2(origin_x, y), vec2(width, ROW_HEIGHT));
@@ -504,6 +525,8 @@ fn draw_child_subtree(
 	y += ROW_HEIGHT;
 
 	if expanded {
+		#[cfg(feature = "interaction-bench")]
+		crate::benchmark::record("expanded", child.clip_id.0);
 		let child_tick = local.map_or(0., |lt| lt.tick);
 		let child_layout = TrackLayout::new(Rect::from_min_size(pos2(origin_x, y), vec2(width, CHILD_RULER_HEIGHT)), child.clip_duration, parent_layout.ticks_per_frame);
 

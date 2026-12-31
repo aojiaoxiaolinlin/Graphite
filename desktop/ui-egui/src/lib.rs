@@ -4,6 +4,8 @@ use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "interaction-bench")]
+pub mod benchmark;
 mod components;
 mod cursor;
 mod icons;
@@ -121,6 +123,10 @@ impl UiInstance {
 	}
 
 	pub fn send(&self, command: UiCommand) {
+		#[cfg(feature = "interaction-bench")]
+		if let UiCommand::Message(messages) = &command {
+			benchmark::record("send", messages.len() as u64);
+		}
 		let _ = self.commands.send(instance::Command::Ui(command));
 	}
 

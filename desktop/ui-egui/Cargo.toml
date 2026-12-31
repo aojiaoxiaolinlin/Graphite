@@ -14,6 +14,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+interaction-bench = []
+
 [dependencies]
 graphite-desktop-ui-types = { path = "../ui-types" }
 graphite-editor = { workspace = true }
