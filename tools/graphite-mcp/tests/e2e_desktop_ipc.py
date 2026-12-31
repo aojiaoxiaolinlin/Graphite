@@ -262,12 +262,18 @@ class McpStdioClient:
         return json.loads(content[0]["text"])
 
 
-def wait_for_discovery(discovery_path: Path, desktop_proc: subprocess.Popen, timeout_s: float = 45.0) -> dict:
+def wait_for_discovery(
+    discovery_path: Path,
+    desktop_proc: subprocess.Popen,
+    timeout_s: float = 45.0,
+    stdout_log: Path | None = None,
+    stderr_log: Path | None = None,
+) -> dict:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if desktop_proc.poll() is not None:
-            stderr = desktop_proc.stderr.read() if desktop_proc.stderr else ""
-            stdout = desktop_proc.stdout.read() if desktop_proc.stdout else ""
+            stderr = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log and stderr_log.exists() else (desktop_proc.stderr.read() if desktop_proc.stderr else "")
+            stdout = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log and stdout_log.exists() else (desktop_proc.stdout.read() if desktop_proc.stdout else "")
             raise RuntimeError(
                 f"graphite desktop exited prematurely with code {desktop_proc.returncode}.\n"
                 f"stdout:\n{stdout}\nstderr:\n{stderr}"
@@ -902,36 +908,495 @@ def check_vector_topology_desktop(mcp: McpStdioClient, desktop: RawDesktopIpcCli
           f"shared-boundary drag gap={topo_dragged['maxSharedBoundaryGap']:.2e}, 4-step undo/redo, save->reopen editable with gap={topo_post_reopen_edit['maxSharedBoundaryGap']:.2e}")
 
 
+def resolve_animation_render_bin() -> Path | None:
+    env_bin = os.environ.get("ANIMATION_RENDER_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        if p.exists():
+            return p
+    for candidate in [
+        Path("/home/linlin/.cache/graphite-anim-target/debug/animation-render"),
+        Path("/home/linlin/.cache/graphite-anim-target/release/animation-render"),
+        Path(__file__).resolve().parents[3] / "animation-runtime" / "target" / "debug" / "animation-render",
+    ]:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, output: Path):
+    """Wave 3 Chinese Workbench E2E: zh-CN locale, presets, scope breadcrumb, Chinese naming, 2-bone IK gizmo, curve editor, PNG/SVG sequence parity."""
+    # --- 8a. Switch desktop UI to Simplified Chinese (zh-CN) ---
+    loc_before = desktop.call_ok("desktop_locale", {})
+    assert loc_before["locale"] == "en-US", loc_before
+    loc_zh = desktop.call_ok("desktop_locale", {"locale": "zh-CN"})
+    assert loc_zh["locale"] == "zh-CN", loc_zh
+
+    # --- 8b. Open dual-character swing.graphite, verify breadcrumb scope, shared instances, overrides, and workspace presets ---
+    mcp.call_tool("open_document", {"path": str(SWING)})
+    wait_geometry_settled(mcp)
+    desktop.call_ok("desktop_zoom_to_fit")
+    doc_open = wait_geometry_settled(mcp)
+
+    # Create a selectable focus marker layer so selection preservation is verified across workspace preset switches.
+    focus_created = mcp.call_tool(
+        "create_shapes",
+        {
+            **version(doc_open),
+            "shapes": [
+                {
+                    "name": "主角焦点标记 / Focus",
+                    "fill": "#3399ff",
+                    "geometry": {"type": "rectangle", "center": [-210, -120], "size": [36, 36]},
+                }
+            ],
+        },
+    )
+    focus_id = find_layer(focus_created, "主角焦点标记 / Focus")["id"]
+    mcp.call_tool("select_layers", {"layerIds": [focus_id]})
+    wait_geometry_settled(mcp)
+    desktop.call_ok("desktop_set_timeline", {"frame": 12})
+
+    # Enter nested symbol edit scope: instance 10 -> 20 -> 30 -> 40 (glow definition 4).
+    entered = desktop.call_ok("desktop_symbol_scope", {"enter": {"definitionId": 4, "instancePath": [10, 20, 30, 40]}})
+    assert entered["editing"] == {"definitionId": 4, "instancePath": [10, 20, 30, 40]}, entered["editing"]
+    panel_state = entered["panelState"]
+    defs_by_id = {d["definitionId"]: d for d in panel_state["definitions"]}
+    assert defs_by_id[1]["instanceCount"] == 2 and defs_by_id[3]["instanceCount"] == 1 and defs_by_id[4]["instanceCount"] == 1, defs_by_id
+    insts_by_id = {inst["instanceId"]: inst for inst in panel_state["instances"]}
+    root_actors = [inst for inst in panel_state["instances"] if inst["parentDefinitionId"] is None]
+    assert {a["instanceId"] for a in root_actors} == {10, 11}, root_actors
+    # Actor 11 carries an explicit parameter override (`wind=2.0`) while Actor 10 inherits defaults.
+    assert insts_by_id[11]["parameterOverrides"] == {"wind": 2.0} and insts_by_id[10]["parameterOverrides"] == {}, insts_by_id
+
+    # Switch Drawing <-> Animation workspace presets and verify PTZ, current frame, selection, and editing path stay identical.
+    ws_before = desktop.call_ok("desktop_workspace_state")
+    sw_anim = desktop.call_ok("desktop_switch_workspace", {"preset": "Animation"})
+    assert sw_anim["preset"] == "Animation" and sw_anim["timelineVisible"] is True and sw_anim["symbolsVisible"] is True, sw_anim
+    ws_anim = desktop.call_ok("desktop_workspace_state")
+    assert ws_anim["ptz"] == ws_before["ptz"], (ws_before["ptz"], ws_anim["ptz"])
+    assert ws_anim["frame"] == 12 and ws_anim["tick"] == 12000, ws_anim
+    assert ws_anim["selectedLayerIds"] == [focus_id], ws_anim["selectedLayerIds"]
+    assert ws_anim["editing"] == {"definitionId": 4, "instancePath": [10, 20, 30, 40]}, ws_anim["editing"]
+
+    sw_draw = desktop.call_ok("desktop_switch_workspace", {"preset": "Drawing"})
+    assert sw_draw["preset"] == "Drawing" and sw_draw["inspectorVisible"] is True and sw_draw["layersVisible"] is True, sw_draw
+    ws_draw = desktop.call_ok("desktop_workspace_state")
+    assert ws_draw["ptz"] == ws_before["ptz"] and ws_draw["frame"] == 12 and ws_draw["selectedLayerIds"] == [focus_id]
+    assert ws_draw["editing"] == {"definitionId": 4, "instancePath": [10, 20, 30, 40]}
+    desktop.call_ok("desktop_switch_workspace", {"preset": "Animation"})
+    exited = desktop.call_ok("desktop_symbol_scope", {"exit": True})
+    assert exited["editing"] is None, exited["editing"]
+    print("[Step 8a-b] zh-CN locale active, dual-character breadcrumb/shared-instance/override state & Drawing<->Animation preset preservation verified")
+
+    # --- 8c. Chinese naming for layer, symbol definition, and timeline marker + save/reopen + MCP parity ---
+    doc_now = wait_geometry_settled(mcp)
+    zh_layer_name = "主角剑刃 / Blade"
+    zh_sym_name = "火焰长剑 / FlameSword"
+    zh_marker_name = "挥剑经过·第12帧"
+    mcp.call_tool(
+        "edit_layers",
+        {
+            **version(doc_now),
+            "edits": [{"layerId": focus_id, "name": zh_layer_name}],
+        },
+    )
+    doc_named = wait_geometry_settled(mcp)
+    sym_layer_batch = mcp.call_tool(
+        "apply_document_batch",
+        {
+            **version(doc_named),
+            "operations": [
+                {
+                    "op": "createShapes",
+                    "shapes": [
+                        {
+                            "name": "剑身 / FlameBlade",
+                            "clientId": "flame_blade",
+                            "fill": "#ff6633",
+                            "geometry": {"type": "rectangle", "center": [200, -140], "size": [32, 32]},
+                        }
+                    ],
+                },
+                {
+                    "op": "groupLayers",
+                    "clientId": "flame_group",
+                    "name": zh_sym_name,
+                    "layerIds": ["$flame_blade"],
+                },
+            ],
+        },
+    )
+    zh_sym_layer_id = sym_layer_batch["refs"]["flame_group"]
+    sym_def_out = mcp.call_tool(
+        "edit_symbols",
+        {
+            **version(sym_layer_batch),
+            "operation": {"op": "createDefinition", "layerId": zh_sym_layer_id},
+        },
+    )
+    zh_def_id = int(sym_def_out["refs"]["definitionId"])
+    tl_zh = mcp.call_tool("read_timeline")
+    clip101_zh = json.loads(json.dumps(tl_zh["animation"]["clips"]["101"]))
+    clip101_zh.setdefault("markers", []).append({"time": 12000, "name": zh_marker_name})
+    mcp.call_tool(
+        "edit_timeline",
+        {
+            **version(tl_zh),
+            "operations": [{"op": "putClip", "clipId": 101, "clip": clip101_zh}],
+        },
+    )
+    zh_path = output / "workbench_zh_roundtrip.graphite"
+    mcp.call_tool("save_document", {"path": str(zh_path)})
+    desktop.call_ok("desktop_reopen_file", {"path": str(zh_path)})
+    doc_reopened_zh = wait_geometry_settled(mcp)
+    assert find_layer(doc_reopened_zh, zh_layer_name)["id"] == focus_id
+    syms_reopened = mcp.call_tool("read_symbols")
+    zh_def_entry = next(d for d in syms_reopened["definitions"] if int(d["id"]) == zh_def_id)
+    assert zh_def_entry["name"] == zh_sym_name, zh_def_entry
+    tl_reopened_zh = mcp.call_tool("read_timeline")
+    markers_reopened = tl_reopened_zh["animation"]["clips"]["101"]["markers"]
+    assert any(m["name"] == zh_marker_name and m["time"] == 12000 for m in markers_reopened), markers_reopened
+    print(f"[Step 8c] Chinese UTF-8 layer ('{zh_layer_name}'), symbol ('{zh_sym_name}'), and marker ('{zh_marker_name}') preserved across GDD save/reopen and MCP reads")
+
+    # --- 8d. Viewport 2-bone IK gizmo drag + Curve Editor CubicBezier easing + single-step undo/redo + GDD round-trip ---
+    # Add a 2-bone IK chain (`arm` -> `elbow` -> `wrist`, target params `aimX`/`aimY`) to definition 1.
+    tl_ik = mcp.call_tool("read_timeline")
+    rig_ik = json.loads(json.dumps(tl_ik["animation"]["definitions"]["1"]["rig"]))
+    rig_ik["joints"].extend([
+        {"id": "elbow", "parent": "arm", "rest": {"translation": [30.0, 0.0]}},
+        {"id": "wrist", "parent": "elbow", "rest": {"translation": [30.0, 0.0]}},
+    ])
+    rig_ik["parameters"].update({
+        "aimX": {"type": "scalar", "default": 42.0},
+        "aimY": {"type": "scalar", "default": 18.0},
+    })
+    rig_ik["twoBoneIk"] = [{
+        "root": "arm",
+        "mid": "elbow",
+        "tip": "wrist",
+        "clockwise": True,
+        "target": {"x": "aimX", "y": "aimY"},
+        "weight": 1.0,
+    }]
+    mcp.call_tool(
+        "edit_timeline",
+        {
+            **version(tl_ik),
+            "operations": [{"op": "setRig", "definitionId": 1, "rig": rig_ik}],
+        },
+    )
+    desktop.call_ok("desktop_zoom_to_fit")
+    wait_geometry_settled(mcp)
+    tl_view_ik = desktop.call_ok("desktop_set_timeline", {"frame": 12})
+    ik_target_before = next(t for t in tl_view_ik["ikTargets"] if t["instancePath"] == [10] and t["tipJointId"] == "wrist")
+    ik_pos_before = ik_target_before["position"]
+    ik_drag_to = [ik_pos_before[0] - 18.0, ik_pos_before[1] + 22.0]
+
+    hist_before_ik = desktop.call_ok("desktop_history_status")
+    doc_before_ik = wait_geometry_settled(mcp)
+    desktop.call_ok("desktop_activate_tool", {"tool": "select"})
+    desktop.call_ok("desktop_pointer_step", {"action": "move", "position": ik_pos_before, "leftPressed": False})
+    desktop.call_ok("desktop_pointer_step", {"action": "down", "position": ik_pos_before, "leftPressed": True})
+    desktop.call_ok("desktop_pointer_step", {"action": "move", "position": ik_drag_to, "leftPressed": True})
+    # While dragging the IK gizmo, concurrent MCP animation writes must be rejected with Busy.
+    mcp.call_tool(
+        "edit_timeline",
+        {**version(doc_before_ik), "operations": [REDRAW], "requestId": "ik-drag-busy"},
+        expect_error="Busy",
+    )
+    # Release commits the IK target keyframes in a single undo step.
+    desktop.call_ok("desktop_pointer_step", {"action": "up", "position": ik_drag_to, "leftPressed": False})
+    doc_after_ik = wait_geometry_settled(mcp)
+    assert doc_after_ik["revision"] != doc_before_ik["revision"], "IK gizmo drag did not advance revision"
+    tl_view_ik_after = desktop.call_ok("desktop_set_timeline", {"frame": 12})
+    ik_pos_after = next(t for t in tl_view_ik_after["ikTargets"] if t["instancePath"] == [10] and t["tipJointId"] == "wrist")["position"]
+    assert math.hypot(ik_pos_after[0] - ik_pos_before[0], ik_pos_after[1] - ik_pos_before[1]) > 10.0, (ik_pos_before, ik_pos_after)
+
+    # Single undo restores original IK target AND exact pre-drag revision (proving 1 undo step); redo restores dragged IK pose.
+    desktop.call_ok("undo")
+    doc_undone_ik = wait_geometry_settled(mcp)
+    assert doc_undone_ik["revision"] == doc_before_ik["revision"], (doc_before_ik["revision"], doc_undone_ik["revision"])
+    tl_view_ik_undone = desktop.call_ok("desktop_set_timeline", {"frame": 12})
+    ik_pos_undone = next(t for t in tl_view_ik_undone["ikTargets"] if t["instancePath"] == [10] and t["tipJointId"] == "wrist")["position"]
+    assert math.hypot(ik_pos_undone[0] - ik_pos_before[0], ik_pos_undone[1] - ik_pos_before[1]) < 1e-6, (ik_pos_before, ik_pos_undone)
+    desktop.call_ok("redo")
+    doc_redone_ik = wait_geometry_settled(mcp)
+    assert doc_redone_ik["revision"] == doc_after_ik["revision"]
+
+    # Curve editor: preview + single-undo commit of CubicBezier easing on `arm.rotation` segment 0 (0..12000).
+    # Sample with IK disabled (`ikWeights: {"wrist": 0}`) so we observe the raw `arm.rotation` curve directly!
+    ik_off = {"10": {"ikWeights": {"wrist": 0.0}}}
+    rot_linear_mid = mcp.call_tool("sample_timeline", {"instanceId": 10, "tick": 6000, "rigs": ik_off})[0]["joints"]["arm"]["local"]["rotation"]
+    doc_before_curve = wait_geometry_settled(mcp)
+    hist_before_curve = desktop.call_ok("desktop_history_status")
+    curve_target = {"kind": "joint", "joint": "arm", "property": "rotation"}
+    curve_handles = {"outTangent": [0.15, 0.85], "inTangent": [0.25, 1.0]}
+
+    # Live preview must add 0 undo steps.
+    preview_res = desktop.call_ok(
+        "desktop_curve_edit",
+        {
+            "message": {
+                "op": "preview",
+                "documentId": int(doc_before_curve["documentId"]),
+                "clipId": 101,
+                "target": curve_target,
+                "operation": {"op": "set_interpolation", "interpolation": "cubic_bezier"},
+            }
+        },
+    )
+    assert preview_res["historyLen"] == hist_before_curve["historyLen"], (hist_before_curve, preview_res)
+
+    # Commit SetInterpolation(cubic_bezier) + SetSegmentHandles in a single undo step.
+    commit_res = desktop.call_ok(
+        "desktop_curve_edit",
+        {
+            "message": {
+                "op": "commit",
+                "documentId": doc_before_curve["documentId"],
+                "revision": doc_before_curve["revision"],
+                "requestId": "wave3-curve-bezier-1",
+                "clipId": 101,
+                "target": curve_target,
+                "operations": [
+                    {"op": "set_interpolation", "interpolation": "cubic_bezier"},
+                    {"op": "set_segment_handles", "segmentIndex": 0, "handles": curve_handles},
+                ],
+            }
+        },
+    )
+    assert commit_res["revision"] != doc_before_curve["revision"], (doc_before_curve, commit_res)
+    rot_bezier_mid = mcp.call_tool("sample_timeline", {"instanceId": 10, "tick": 6000, "rigs": ik_off})[0]["joints"]["arm"]["local"]["rotation"]
+    assert abs(rot_bezier_mid - rot_linear_mid) > 0.05, (rot_linear_mid, rot_bezier_mid)
+
+    # Single undo restores linear midpoint AND exact pre-curve revision; redo restores Bezier midpoint; save/reopen preserves exact eased sample!
+    desktop.call_ok("undo")
+    doc_undone_curve = wait_geometry_settled(mcp)
+    assert doc_undone_curve["revision"] == doc_before_curve["revision"], (doc_before_curve["revision"], doc_undone_curve["revision"])
+    rot_undone_mid = mcp.call_tool("sample_timeline", {"instanceId": 10, "tick": 6000, "rigs": ik_off})[0]["joints"]["arm"]["local"]["rotation"]
+    assert abs(rot_undone_mid - rot_linear_mid) < 1e-9, (rot_linear_mid, rot_undone_mid)
+    desktop.call_ok("redo")
+    wait_geometry_settled(mcp)
+    rot_redone_mid = mcp.call_tool("sample_timeline", {"instanceId": 10, "tick": 6000, "rigs": ik_off})[0]["joints"]["arm"]["local"]["rotation"]
+    assert abs(rot_redone_mid - rot_bezier_mid) < 1e-9, (rot_bezier_mid, rot_redone_mid)
+
+    curve_path = output / "workbench_ik_curve.graphite"
+    mcp.call_tool("save_document", {"path": str(curve_path)})
+    desktop.call_ok("desktop_reopen_file", {"path": str(curve_path)})
+    wait_geometry_settled(mcp)
+    rot_reopened_mid = mcp.call_tool("sample_timeline", {"instanceId": 10, "tick": 6000, "rigs": ik_off})[0]["joints"]["arm"]["local"]["rotation"]
+    assert abs(rot_reopened_mid - rot_bezier_mid) < 1e-9, (rot_bezier_mid, rot_reopened_mid)
+    print(f"[Step 8d] Viewport 2-bone IK drag (Busy + 1-undo) & Curve Editor CubicBezier (mid={rot_linear_mid:.4f} -> {rot_bezier_mid:.4f} rad, 1-undo & GDD round-trip) verified")
+
+    # --- 8e. Offline PNG/SVG sequence export from desktop & frame-by-frame parity with animation-render ---
+    mcp.call_tool("open_document", {"path": str(SWING)})
+    doc_seq = wait_geometry_settled(mcp)
+    # Bind concrete vector artwork to definition 1 slots so sequence PNG/SVG renders real visible paths.
+    seq_art = mcp.call_tool(
+        "apply_document_batch",
+        {
+            **version(doc_seq),
+            "operations": [
+                {
+                    "op": "createShapes",
+                    "shapes": [
+                        {
+                            "name": "seq_sleeve",
+                            "clientId": "seq_sleeve",
+                            "fill": "#4488cc",
+                            "geometry": {"type": "rectangle", "center": [120, 120], "size": [32, 20]},
+                        },
+                        {
+                            "name": "seq_smear",
+                            "clientId": "seq_smear",
+                            "fill": "#ee6644",
+                            "geometry": {"type": "rectangle", "center": [115, 106], "size": [68, 46]},
+                        },
+                    ],
+                },
+                {
+                    "op": "groupLayers",
+                    "clientId": "seq_src",
+                    "name": "seq_src",
+                    "layerIds": ["$seq_sleeve", "$seq_smear"],
+                },
+            ],
+        },
+    )
+    desktop.call_ok("desktop_bind_definition_source", {"definitionId": 1, "layerId": int(seq_art["refs"]["seq_src"])})
+    tl_seq = mcp.call_tool("read_timeline")
+    rig_seq = json.loads(json.dumps(tl_seq["animation"]["definitions"]["1"]["rig"]))
+    rig_seq["slots"][0]["attachments"]["sleeve"] = int(seq_art["refs"]["seq_sleeve"])
+    rig_seq["slots"][0]["attachments"]["smear"] = int(seq_art["refs"]["seq_smear"])
+    seq_ready = mcp.call_tool(
+        "edit_timeline",
+        {
+            **version(tl_seq),
+            "operations": [{"op": "setRig", "definitionId": 1, "rig": rig_seq}],
+        },
+    )
+
+    seq_g2da = output / "workbench_seq.g2da"
+    export_asset(mcp, seq_ready, seq_g2da)
+    png_dir = output / "seq_png"
+    svg_dir = output / "seq_svg"
+    png_report = desktop.call_ok(
+        "desktop_export_sequence",
+        {
+            "outputDir": str(png_dir),
+            "clip": "swing",
+            "format": "png",
+            "startFrame": 11,
+            "endFrame": 14,
+            "scale": 1.0,
+            "transparentBackground": True,
+            "width": 512,
+            "height": 512,
+            "fps": 24,
+        },
+    )
+    svg_report = desktop.call_ok(
+        "desktop_export_sequence",
+        {
+            "outputDir": str(svg_dir),
+            "clip": "swing",
+            "format": "svg",
+            "startFrame": 11,
+            "endFrame": 14,
+            "scale": 1.0,
+            "transparentBackground": True,
+            "width": 512,
+            "height": 512,
+            "fps": 24,
+        },
+    )
+    assert png_report["frameCount"] == 4 and svg_report["frameCount"] == 4, (png_report, svg_report)
+    prev_png = None
+    for fidx in range(11, 15):
+        p_bytes = (png_dir / f"frame-{fidx:06d}.png").read_bytes()
+        w, h, rgba = decode_png_rgba(p_bytes)
+        assert (w, h) == (512, 512), (w, h)
+        assert rgba[3] == 0 and rgba[-1] == 0, f"Transparent background corner alpha must be 0, got top-left={rgba[3]}, bottom-right={rgba[-1]}"
+        assert any(rgba[i] > 0 for i in range(3, len(rgba), 4)), f"Frame {fidx} PNG must contain visible artwork"
+        if prev_png is not None:
+            assert p_bytes != prev_png, f"Frame {fidx} PNG should differ from previous frame"
+        prev_png = p_bytes
+
+    ar_bin = resolve_animation_render_bin()
+    if ar_bin is not None:
+        ar_dir = output / "seq_animation_render"
+        ar_run = subprocess.run(
+            [
+                str(ar_bin),
+                str(seq_g2da),
+                "scene",
+                str(ar_dir),
+                "--start",
+                "11000",
+                "--end",
+                "15000",
+                "--fps",
+                "24",
+                "--width",
+                "512",
+                "--height",
+                "512",
+                "--format",
+                "both",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ar_run.returncode == 0, f"animation-render failed: {ar_run.stderr}"
+        for offset, fidx in enumerate(range(11, 15)):
+            seq_svg_text = (svg_dir / f"frame-{fidx:06d}.svg").read_text(encoding="utf-8")
+            ar_svg_text = (ar_dir / f"frame-{offset:06d}.svg").read_text(encoding="utf-8")
+            assert seq_svg_text == ar_svg_text, f"SVG mismatch at frame {fidx}"
+            seq_w, seq_h, seq_rgba = decode_png_rgba((png_dir / f"frame-{fidx:06d}.png").read_bytes())
+            ar_w, ar_h, ar_rgba = decode_png_rgba((ar_dir / f"frame-{offset:06d}.png").read_bytes())
+            assert (seq_w, seq_h) == (ar_w, ar_h) and seq_rgba == ar_rgba, f"PNG RGBA mismatch at frame {fidx}"
+        print(f"[Step 8e] Offline PNG/SVG sequence (frames 11..=14) matched animation-render ({ar_bin.name}) byte-for-byte SVG & bit-exact PNG RGBA")
+    else:
+        print("[Step 8e] Offline PNG/SVG sequence (frames 11..=14) exported & validated (animation-render binary not found for parity)")
+
+
+def verify_locale_persists_after_restart(desktop_bin: Path, fixture: Path, data_dir: Path, config_dir: Path, tmp_dir: Path):
+    """Launch a fresh desktop instance sharing XDG_DATA_HOME/XDG_CONFIG_HOME and assert zh-CN persisted."""
+    sock2 = tmp_dir / "graphite-desktop-restart.sock"
+    disc2 = tmp_dir / "graphite-desktop-restart.json"
+    out2 = tmp_dir / "desktop-restart.stdout.log"
+    err2 = tmp_dir / "desktop-restart.stderr.log"
+    with out2.open("w", encoding="utf-8") as stdout_f, err2.open("w", encoding="utf-8") as stderr_f:
+        proc2 = subprocess.Popen(
+            [
+                str(desktop_bin),
+                "--no-single-instance",
+                "--mcp-ipc",
+                str(sock2),
+                "--mcp-ipc-discovery",
+                str(disc2),
+                str(fixture),
+            ],
+            env={**os.environ, "XDG_DATA_HOME": str(data_dir), "XDG_CONFIG_HOME": str(config_dir)},
+            stdout=stdout_f,
+            stderr=stderr_f,
+            text=True,
+            encoding="utf-8",
+        )
+    ipc2: RawDesktopIpcClient | None = None
+    try:
+        d2 = wait_for_discovery(disc2, proc2, stdout_log=out2, stderr_log=err2)
+        ipc2 = RawDesktopIpcClient(Path(d2["socketPath"]), d2["token"])
+        persisted = ipc2.call_ok("desktop_locale", {})
+        assert persisted["locale"] == "zh-CN", f"Expected zh-CN persisted after desktop restart, got {persisted}"
+        print("[Step 8f] Fresh desktop restart with shared XDG_DATA_HOME/XDG_CONFIG_HOME preserved locale='zh-CN'")
+    finally:
+        if ipc2 is not None:
+            ipc2.close()
+        proc2.terminate()
+        try:
+            proc2.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc2.kill()
+            proc2.wait(timeout=5)
+
+
 def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path, output: Path | None):
     t0 = time.perf_counter()
     with TemporaryDirectory(prefix="graphite-desktop-ipc-") as tmp:
         tmp_dir = Path(tmp)
         sock_path = tmp_dir / "graphite-desktop.sock"
         discovery_path = tmp_dir / "graphite-desktop.json"
+        stdout_log = tmp_dir / "desktop.stdout.log"
+        stderr_log = tmp_dir / "desktop.stderr.log"
 
-        desktop_proc = subprocess.Popen(
-            [
-                str(desktop_bin),
-                "--no-single-instance",
-                "--mcp-ipc",
-                str(sock_path),
-                "--mcp-ipc-discovery",
-                str(discovery_path),
-                str(fixture),
-            ],
-            # Isolate autosave and window preferences so every run starts with the source fixture.
-            env={**os.environ, "XDG_DATA_HOME": str(tmp_dir / "data"), "XDG_CONFIG_HOME": str(tmp_dir / "config")},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-        )
+        with stdout_log.open("w", encoding="utf-8") as stdout_f, stderr_log.open("w", encoding="utf-8") as stderr_f:
+            desktop_proc = subprocess.Popen(
+                [
+                    str(desktop_bin),
+                    "--no-single-instance",
+                    "--mcp-ipc",
+                    str(sock_path),
+                    "--mcp-ipc-discovery",
+                    str(discovery_path),
+                    str(fixture),
+                ],
+                # Isolate autosave and window preferences so every run starts with the source fixture.
+                env={**os.environ, "XDG_DATA_HOME": str(tmp_dir / "data"), "XDG_CONFIG_HOME": str(tmp_dir / "config")},
+                stdout=stdout_f,
+                stderr=stderr_f,
+                text=True,
+                encoding="utf-8",
+            )
 
         mcp: McpStdioClient | None = None
         desktop_ipc: RawDesktopIpcClient | None = None
+        locale_verified_restart = False
         try:
             # --- Discovery, socket permissions & bearer-token auth check ---
-            discovery = wait_for_discovery(discovery_path, desktop_proc)
+            discovery = wait_for_discovery(discovery_path, desktop_proc, stdout_log=stdout_log, stderr_log=stderr_log)
             assert discovery["pid"] == desktop_proc.pid, discovery
             assert Path(discovery["socketPath"]) == sock_path, discovery
             token = discovery.get("token")
@@ -1164,7 +1629,8 @@ def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path, output: Path
             check_swing(mcp, desktop_ipc, artifacts)
             check_vector(mcp, artifacts)
             check_vector_topology_desktop(mcp, desktop_ipc, artifacts)
-            print(f"PASS: Desktop egui IPC acceptance succeeded in {time.perf_counter() - t0:.2f}s")
+            check_workbench_wave3(mcp, desktop_ipc, artifacts)
+            locale_verified_restart = True
         finally:
             if mcp is not None:
                 try:
@@ -1179,6 +1645,9 @@ def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path, output: Path
             except subprocess.TimeoutExpired:
                 desktop_proc.kill()
                 desktop_proc.wait(timeout=5)
+        if locale_verified_restart:
+            verify_locale_persists_after_restart(desktop_bin, fixture, tmp_dir / "data", tmp_dir / "config", tmp_dir)
+            print(f"PASS: Desktop egui IPC + Wave 3 Chinese Workbench acceptance succeeded in {time.perf_counter() - t0:.2f}s")
 
 
 def default_target_dir() -> Path:

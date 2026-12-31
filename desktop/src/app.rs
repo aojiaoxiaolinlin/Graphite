@@ -89,7 +89,10 @@ pub(crate) struct App {
 	pending_mcp_requests: VecDeque<McpIpcRequest>,
 	active_mcp_ipc: Option<PendingMcpIpc>,
 	viewport_frames_bound: u64,
+	viewport_frame_presented: u64,
 	window_frames_presented: u64,
+	runtime_updates_sent: u64,
+	runtime_updates_completed: u64,
 	animation_views_sent: u64,
 	animation_panels_sent: u64,
 	playhead_updates_sent: u64,
@@ -133,6 +136,7 @@ enum PendingMcpKind {
 		expected_revision: String,
 		min_viewport_frame: u64,
 		min_presented_frame: u64,
+		runtime_sync_seq: Option<u64>,
 		sample_document_point: Option<DVec2>,
 	},
 }
@@ -206,9 +210,13 @@ impl App {
 					let first = start_render_receiver.recv_timeout(Duration::from_millis(100)).ok();
 					let timed_out = first.is_none();
 					let mut updated = false;
+					let mut max_update_seq: Option<u64> = None;
 					for command in first.into_iter().chain(start_render_receiver.try_iter()) {
 						match command {
-							RuntimeCommand::Update => updated = true,
+							RuntimeCommand::Update(seq) => {
+								updated = true;
+								max_update_seq = Some(max_update_seq.map_or(seq, |prev| prev.max(seq)));
+							}
 							RuntimeCommand::Run => {}
 							RuntimeCommand::Exit => return,
 						}
@@ -226,7 +234,11 @@ impl App {
 					if texture.is_some() {
 						benchmark::elapsed(if updated || timed_out { "viewport" } else { "reuse" }, start);
 					}
-					rendering_app_event_scheduler.schedule(AppEvent::ViewportTexture { texture, updated });
+					rendering_app_event_scheduler.schedule(AppEvent::ViewportTexture {
+						texture,
+						updated,
+						update_seq: max_update_seq,
+					});
 				}
 			});
 
@@ -273,7 +285,10 @@ impl App {
 			pending_mcp_requests: VecDeque::new(),
 			active_mcp_ipc: None,
 			viewport_frames_bound: 0,
+			viewport_frame_presented: 0,
 			window_frames_presented: 0,
+			runtime_updates_sent: 0,
+			runtime_updates_completed: 0,
 			animation_views_sent: 0,
 			animation_panels_sent: 0,
 			playhead_updates_sent: 0,
@@ -469,7 +484,8 @@ impl App {
 			.as_ref()
 			.is_some_and(|pending| matches!(pending.kind, PendingMcpKind::WaitSnapshot | PendingMcpKind::WaitOutcome { .. } | PendingMcpKind::WaitPresented { .. }));
 		if self.frame_pacer.runtime_update_due(can_present && !needs_geometry) {
-			let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
+			self.runtime_updates_sent = self.runtime_updates_sent.wrapping_add(1);
+			let _ = self.runtime_command_sender.send(RuntimeCommand::Update(self.runtime_updates_sent));
 		}
 	}
 
@@ -861,6 +877,7 @@ impl App {
 					expected_revision,
 					min_viewport_frame,
 					min_presented_frame,
+					runtime_sync_seq: None,
 					sample_document_point: args.sample_document_point.map(DVec2::from),
 				},
 				track: None,
@@ -868,6 +885,29 @@ impl App {
 			});
 			self.frame_pacer.request_runtime_update();
 			self.poll_active_mcp_ipc();
+			return;
+		}
+		if req.method == "desktop_locale" {
+			#[derive(Default, serde::Deserialize)]
+			#[serde(rename_all = "camelCase", deny_unknown_fields)]
+			struct Args {
+				locale: Option<String>,
+			}
+			let args: Args = match serde_json::from_value(req.params) {
+				Ok(a) => a,
+				Err(e) => {
+					let _ = req.reply.send(Err(IpcError::invalid_params(format!("Invalid arguments for desktop_locale: {e}"))));
+					return;
+				}
+			};
+			if let Some(locale) = args.locale {
+				preferences::write_locale(&locale);
+				self.locale = preferences::read_locale();
+				if self.ui_initialized {
+					self.ui.send(UiCommand::SetLocale(self.locale.clone()));
+				}
+			}
+			let _ = req.reply.send(Ok(serde_json::json!({ "locale": self.locale })));
 			return;
 		}
 		if req.method == "desktop_ai_workbench_state" {
@@ -952,6 +992,7 @@ impl App {
 		self.handle_desktop_frontend_messages(dispatched.frontend_messages);
 		match dispatched.outcome {
 			Ok(IpcDispatchOutcome::ExportG2da(job)) => mcp_ipc::export_g2da(&self.async_runtime_handle, job, req.reply),
+			Ok(IpcDispatchOutcome::ExportSequence(job)) => mcp_ipc::export_sequence(&self.async_runtime_handle, job, req.reply),
 			Ok(IpcDispatchOutcome::Immediate(value)) => {
 				if let Some(track) = track {
 					let history_after = self.desktop_wrapper.active_document_state().map_or(track.history_len_before, |s| s.history_len);
@@ -1252,10 +1293,16 @@ impl App {
 				expected_revision,
 				min_viewport_frame,
 				min_presented_frame,
+				runtime_sync_seq,
 				sample_document_point,
 			} => {
 				let rev_ready = state.as_ref().is_some_and(|s| !s.geometry_pending && s.revision == *expected_revision);
-				let frame_ready = self.viewport_frames_bound >= *min_viewport_frame && self.window_frames_presented >= *min_presented_frame;
+				if rev_ready && self.viewport_frames_bound < *min_viewport_frame && runtime_sync_seq.is_none() {
+					*runtime_sync_seq = Some(self.runtime_updates_sent.wrapping_add(1));
+				}
+				let viewport_synced = self.viewport_frames_bound >= *min_viewport_frame
+					|| (self.viewport_frames_bound >= 1 && runtime_sync_seq.is_some_and(|seq| self.runtime_updates_completed >= seq));
+				let frame_ready = viewport_synced && self.viewport_frame_presented >= self.viewport_frames_bound && self.window_frames_presented >= *min_presented_frame;
 				let viewport_texture = self.render_state.as_ref().and_then(RenderState::viewport_texture).cloned();
 
 				if rev_ready && frame_ready && let Some(texture) = viewport_texture {
@@ -1289,10 +1336,9 @@ impl App {
 					}
 					self.drain_mcp_ipc_queue();
 				} else {
-					if !rev_ready || self.viewport_frames_bound < *min_viewport_frame {
+					if !rev_ready || !viewport_synced {
 						self.frame_pacer.request_runtime_update();
-					}
-					if let Some(window) = &self.window {
+					} else if let Some(window) = &self.window {
 						window.request_redraw();
 					}
 					self.active_mcp_ipc = Some(pending);
@@ -1404,7 +1450,10 @@ impl App {
 				self.sync_ai_workbench_document();
 			}
 			AppEvent::McpIpcRequest(request) => self.enqueue_mcp_ipc_request(request),
-			AppEvent::ViewportTexture { texture, updated } => {
+			AppEvent::ViewportTexture { texture, updated, update_seq } => {
+				if let Some(seq) = update_seq {
+					self.runtime_updates_completed = self.runtime_updates_completed.max(seq);
+				}
 				self.frame_pacer.runtime_answered(updated, texture.is_some());
 				if let Some(texture) = texture
 					&& let Some(render_state) = self.render_state.as_mut()
@@ -1674,6 +1723,7 @@ impl ApplicationHandler for App {
 
 					match render_state.render(window) {
 						Ok(_) => {
+							self.viewport_frame_presented = self.viewport_frames_bound;
 							self.window_frames_presented = self.window_frames_presented.wrapping_add(1);
 						}
 						Err(RenderError::OutdatedUITextureError) => {
@@ -1777,7 +1827,7 @@ fn set_accepts_drag(event_loop: &dyn ActiveEventLoop, id: DataTransferId, accept
 }
 
 enum RuntimeCommand {
-	Update,
+	Update(u64),
 	Run,
 	Exit,
 }
