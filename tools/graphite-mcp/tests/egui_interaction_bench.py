@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive the live Linux egui window. See AOJIAO-28 in PROGRESS.md for the locked build and fixture."""
+"""Drive a live egui window. See PROGRESS.md (AOJIAO-28 Linux, AOJIAO-40 Windows) for the builds."""
 
 import argparse
 from bisect import bisect_left
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 
@@ -22,6 +23,40 @@ from e2e_desktop_ipc import (
 
 DURATION = 12 * 24000
 RATES = {"pen": 120, "scrub": 60, "mcp": 20}
+
+
+if os.name == "nt":
+    import ctypes
+    import socket
+    import psutil
+
+    # Python < 3.13 uses the coarse system clock. Match Rust SystemTime's precise FILETIME.
+    def wall_time_ns():
+        timestamp = ctypes.c_uint64()
+        ctypes.windll.kernel32.GetSystemTimePreciseAsFileTime(ctypes.byref(timestamp))
+        return (timestamp.value - 116444736000000000) * 100
+
+    class WindowsBenchClient(RawDesktopIpcClient):
+        """The isolated Windows benchmark build publishes a loopback port in the socket file."""
+
+        def __init__(self, socket_path, token):
+            self.token = token
+            self.sock = socket.create_connection(("127.0.0.1", int(socket_path.read_text())), timeout=30)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.rfile = self.sock.makefile("r", encoding="utf-8")
+            self.wfile = self.sock.makefile("w", encoding="utf-8", newline="\n")
+            self._next_id = 1
+
+    def configure_window(directory):
+        # The fixture maps XDG_DATA_HOME into the temporary directory, including on Windows.
+        profile = directory / "data" / "Graphite"
+        profile.mkdir(parents=True)
+        ctypes.windll.user32.SetProcessDPIAware()
+        scale = 96 / ctypes.windll.user32.GetDpiForSystem()
+        (profile / "preferences.ron").write_text(f"(ui_scale: {scale})")
+        (profile / "window.ron").write_text("(position: Some((60, 60)), size: Some((1200, 800)))")
+else:
+    wall_time_ns = time.time_ns
 
 
 def prepare(desktop, mcp):
@@ -76,12 +111,18 @@ def drag(desktop, action, tick):
 
 
 def sample_rss(pid):
+    if os.name == "nt":
+        memory = psutil.Process(pid).memory_info()
+        return memory.rss, memory.peak_wset
     fields = Path(f"/proc/{pid}/status").read_text().splitlines()
     memory = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in fields if line.startswith(("VmRSS:", "VmHWM:"))}
     return memory["VmRSS"], memory["VmHWM"]
 
 
 def cpu_time_ms(pid):
+    if os.name == "nt":
+        cpu = psutil.Process(pid).cpu_times()
+        return {"process": (cpu.user + cpu.system) * 1000}
     # Task comm is truncated to 15 bytes on Linux. schedstat excludes blocked
     # time, including time waiting inside a synchronous graphics submission.
     process = Path(f"/proc/{pid}")
@@ -121,12 +162,12 @@ def drive(case, pid, desktop, mcp):
         if case == "pen":
             sample = pen_sample(i)
             tag = "hover" if i % 24 == 0 else sample["action"]
-            sent = time.time_ns()
+            sent = wall_time_ns()
             desktop.call_ok("desktop_pointer_step", sample)
         elif case == "scrub":
             # Distinct target ticks on both legs let us identify coalesced pointer moves.
             tag = 2000 + i * 1000 if i < 284 else 285500 - (i - 284) * 1000
-            sent = time.time_ns()
+            sent = wall_time_ns()
             drag(desktop, "move", tag)
         else:
             tag = 2000 + 2000 * i
@@ -135,14 +176,14 @@ def drive(case, pid, desktop, mcp):
             clip["samplers"][1]["values"][1] = 0.1 + (i % 8) * 0.04
             override = {"op": "setOverrides", "instanceId": actor, "parameters": {"wind": i % 3}}
             payload = {**version(state), "operations": [override, put]}
-            sent = time.time_ns()
+            sent = wall_time_ns()
             state = mcp.call_tool("edit_timeline", payload)
         if i >= rate:
             inputs.append((sent, tag))
             memory.append(sample_rss(pid))
 
     time.sleep(max(0, start + 7 - time.monotonic()))
-    end = time.time_ns()
+    end = wall_time_ns()
     cpu = {name: ms - cpu_start[name] for name, ms in cpu_time_ms(pid).items()}
     time.sleep(0.4)  # Drain the last frames before copying the trace out of the process.
     if case == "scrub":
@@ -158,21 +199,35 @@ def drive(case, pid, desktop, mcp):
 
 
 def capture(case, project, binaries):
-    with TemporaryDirectory(prefix="graphite-bench-") as tmp, ExitStack() as stack:
-        directory = Path(tmp)
-        discovery = directory / "discovery.json"
-        sock = directory / "desktop.sock"
-        env = dict(os.environ, GRAPHITE_INTERACTION_BENCH="1", XDG_DATA_HOME=str(directory / "data"), XDG_CONFIG_HOME=str(directory / "config"))
-        process = stack.enter_context(subprocess.Popen([
-            binaries / "graphite", "--no-single-instance", "--mcp-ipc", sock, "--mcp-ipc-discovery", discovery, project,
-        ], env=env, stdout=subprocess.DEVNULL))
-        stack.callback(process.terminate)
-        server = wait_for_discovery(discovery, process)
-        desktop = stack.enter_context(closing(RawDesktopIpcClient(sock, server["token"])))
-        mcp = stack.enter_context(closing(McpStdioClient(binaries / "graphite-mcp", discovery)))
-        mcp.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "egui-bench", "version": "1"}})
-        mcp.notify("notifications/initialized")
-        return drive(case, process.pid, desktop, mcp)
+    # Windows can stall before publishing the endpoint. Retry only that cold start,
+    # with a fresh process and profile. Never retry a measured input or an assertion.
+    attempts = 2 if os.name == "nt" else 1
+    for attempt in range(attempts):
+        with ExitStack() as stack:
+            directory = Path(stack.enter_context(TemporaryDirectory(prefix="graphite-bench-")))
+            discovery = directory / "discovery.json"
+            sock = directory / "desktop.sock"
+            client = RawDesktopIpcClient
+            if os.name == "nt":
+                configure_window(directory)
+                client = WindowsBenchClient
+            env = dict(os.environ, GRAPHITE_INTERACTION_BENCH="1", XDG_DATA_HOME=str(directory / "data"), XDG_CONFIG_HOME=str(directory / "config"))
+            process = stack.enter_context(subprocess.Popen([
+                binaries / "graphite", "--no-single-instance", "--mcp-ipc", sock, "--mcp-ipc-discovery", discovery, project,
+            ], env=env, stdout=subprocess.DEVNULL))
+            stack.callback(process.terminate)
+            try:
+                server = wait_for_discovery(discovery, process)
+            except TimeoutError:
+                if attempt + 1 == attempts:
+                    raise
+                print(f"{case}: desktop discovery timed out, retrying startup", file=sys.stderr)
+                continue
+            desktop = stack.enter_context(closing(client(sock, server["token"])))
+            mcp = stack.enter_context(closing(McpStdioClient(binaries / "graphite-mcp", discovery)))
+            mcp.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "egui-bench", "version": "1"}})
+            mcp.notify("notifications/initialized")
+            return drive(case, process.pid, desktop, mcp)
 
 
 def presentations(trace):
