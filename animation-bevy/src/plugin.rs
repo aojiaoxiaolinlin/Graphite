@@ -188,6 +188,10 @@ fn sample_player<'a>(player: &'a Player, player_2d: &AnimationPlayer2d) -> Resul
 	for (name, &tick) in &player_2d.clocks {
 		instance.set_time(name, Some(tick))?;
 	}
+	for (path, inputs) in &player_2d.rigs {
+		let names: Vec<_> = path.iter().map(String::as_str).collect();
+		instance.set_rig(&names, inputs)?;
+	}
 	let layer = Layer {
 		clip: &player_2d.clip,
 		tick: player_2d.tick,

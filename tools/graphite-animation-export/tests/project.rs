@@ -1,5 +1,7 @@
 #[path = "project/acceptance.rs"]
 mod acceptance;
+#[path = "project/advanced.rs"]
+mod advanced;
 #[path = "project/fixture.rs"]
 mod fixture;
 #[path = "project/geometry.rs"]
@@ -46,7 +48,7 @@ fn missing_targets_and_cycles_identify_the_bad_reference() {
 		("/clips/103/children/0/clip", json!(999), "child clip: 999"),
 		("/definitions/3/layerId", json!(999), "DefinitionId(3): missing source group layer 999"),
 		("/definitions/3/rig/slots/0/attachments/steel", json!(999), "slot 'bladeArt' attachment 'steel': attachment layer 999"),
-		("/definitions/3/rig/skins", json!({"night":{"bladeArt":"steel"}}), "DefinitionId(3): G2DA v1 requires baking"),
+		("/definitions/3/rig/skins", json!({"night":{"bladeArt":"missing"}}), "attachment: missing"),
 	] {
 		let mut project: serde_json::Value = serde_json::from_str(LEGACY).unwrap();
 		let (parent, key) = pointer.rsplit_once('/').unwrap();

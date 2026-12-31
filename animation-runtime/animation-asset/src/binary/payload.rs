@@ -1,6 +1,6 @@
 //! Blocks share definition, clip, slot and attachment order. Counts occur once in
 //! the owning block. Stream records into their final positions without ID joins.
-use super::{ART, BLOCKS, BinaryError, Blocks, EVENTS, INDEX, MESH, Precision, RIG, Result, TRACKS};
+use super::{ADVANCED, ART, BLOCKS, BinaryError, Blocks, EVENTS, INDEX, MESH, Precision, RIG, Result, TRACKS};
 use crate::{Asset, Attachment, Clip, Definition, Key, Sampler, Slot, VERSION};
 use borsh::{BorshDeserialize, BorshSerialize};
 use std::io;
@@ -11,12 +11,16 @@ fn count(len: usize) -> io::Result<u32> {
 
 pub(super) fn encode(asset: &Asset, precision: Precision) -> Result<[Vec<u8>; BLOCKS]> {
 	let mut blocks = std::array::from_fn(|_| Vec::new());
+	let has_advanced = asset.definitions.iter().any(|def| !def.rig.is_empty());
 	let has_mesh = asset.definitions.iter().flat_map(|d| &d.slots).flat_map(|s| &s.attachments).any(|a| a.mesh.is_some());
 	(&asset.root, count(asset.definitions.len())?).serialize(&mut blocks[INDEX])?;
 	precision.serialize(&mut blocks[TRACKS])?;
 	for def in &asset.definitions {
 		(&def.id, &def.parameters, &def.sockets, &def.instances, count(def.clips.len())?).serialize(&mut blocks[INDEX])?;
 		def.joints.serialize(&mut blocks[RIG])?;
+		if has_advanced {
+			def.rig.serialize(&mut blocks[ADVANCED])?;
+		}
 		count(def.slots.len())?.serialize(&mut blocks[ART])?;
 		for slot in &def.slots {
 			(&slot.id, &slot.joint, slot.local, &slot.default_attachment, count(slot.attachments.len())?).serialize(&mut blocks[ART])?;
@@ -147,6 +151,7 @@ pub(super) fn decode(blocks: Blocks, ticks_per_second: u32) -> Result<Asset> {
 	let mut tracks = Reader::new(blocks, TRACKS);
 	let mut events = Reader::new(blocks, EVENTS);
 	let mut mesh = Reader::new(blocks, MESH);
+	let mut advanced = Reader::new(blocks, ADVANCED);
 	let root = index.read()?;
 	let precision = tracks.read()?;
 	let mut definitions = Vec::new();
@@ -194,6 +199,7 @@ pub(super) fn decode(blocks: Blocks, ticks_per_second: u32) -> Result<Asset> {
 			});
 		}
 		definitions.push(Definition {
+			rig: if blocks[ADVANCED].is_some() { advanced.read()? } else { Default::default() },
 			id,
 			parameters,
 			joints,
@@ -203,7 +209,7 @@ pub(super) fn decode(blocks: Blocks, ticks_per_second: u32) -> Result<Asset> {
 			clips,
 		});
 	}
-	for reader in [index, art, rig, tracks, events, mesh] {
+	for reader in [index, art, rig, tracks, events, mesh, advanced] {
 		reader.finish()?;
 	}
 	Ok(Asset {

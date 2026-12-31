@@ -59,6 +59,24 @@ fn parameters() -> Value {
 	json!({"type":"object", "additionalProperties":{"type":["number","boolean"]}})
 }
 
+fn rig_inputs() -> Value {
+	let weight = json!({"type":"number", "minimum":0, "maximum":1});
+	let layer = object(
+		&[],
+		json!({
+			"tick":{"type":"number"}, "looping":{"type":"boolean"}, "weight":weight, "parameters":parameters()
+		}),
+	);
+	let inputs = object(
+		&[],
+		json!({
+			"skin":text(), "layers":{"type":"object", "additionalProperties":layer},
+			"ikWeights":{"type":"object", "additionalProperties":weight}
+		}),
+	);
+	json!({"type":"object", "propertyNames":{"pattern":"^[0-9]+$"}, "additionalProperties":inputs})
+}
+
 fn timeline_operation() -> Value {
 	let mut overrides = object(
 		&["op", "instanceId"],
@@ -114,7 +132,7 @@ pub fn animation_tools() -> Vec<ToolDefinition> {
 				&["instanceId"],
 				json!({
 					"instanceId":id(), "tick":tick(), "looping":{"type":"boolean"}, "parameters":parameters(),
-					"clocks":{"type":"object", "additionalProperties":{"type":"number"}}
+					"clocks":{"type":"object", "additionalProperties":{"type":"number"}}, "rigs":rig_inputs()
 				}),
 			),
 		},
@@ -156,7 +174,11 @@ mod tests {
 		let cases = [
 			("read_symbols", json!({}), false),
 			("read_timeline", json!({}), false),
-			("sample_timeline", json!({"instanceId":10,"tick":12000,"parameters":{"wind":0.4},"clocks":{"glow":400}}), false),
+			(
+				"sample_timeline",
+				json!({"instanceId":10,"tick":12000,"parameters":{"wind":0.4},"clocks":{"glow":400},"rigs":{"10":{"skin":"day","layers":{"upper":{"tick":250}},"ikWeights":{"wrist":0.8}}}}),
+				false,
+			),
 			("export_g2da", json!({"path":"swing.g2da"}), false),
 			("edit_symbols", json!({"operation":{"op":"editInstance","instanceId":"10","opacity":0.5}}), true),
 			(
@@ -210,6 +232,7 @@ mod tests {
 			("read_timeline", json!({"operations":[]})),
 			("sample_timeline", json!({"instanceId":10,"tick":4294967296_u64})),
 			("sample_timeline", json!({"instanceId":10,"parameters":{"wind":"high"}})),
+			("sample_timeline", json!({"instanceId":10,"rigs":{"10":{"layers":{"upper":{"tick":"fast"}}}}})),
 			("export_g2da", json!({"path":" "})),
 			(
 				"edit_symbols",

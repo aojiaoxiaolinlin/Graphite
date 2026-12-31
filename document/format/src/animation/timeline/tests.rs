@@ -64,7 +64,7 @@ fn advanced() -> Value {
 		{"id":"arm"}, {"id":"elbow","parent":"arm","rest":{"translation":[10,0]}},
 		{"id":"tip","parent":"elbow","rest":{"translation":[8,0]}}, {"id":"leg"}
 	]);
-	rig["twoBoneIk"] = json!([{"root":"arm","mid":"elbow","tip":"tip","clockwise":true,"target":{"x":"aimX","y":"aimY"}}]);
+	rig["twoBoneIk"] = json!([{"root":"arm","mid":"elbow","tip":"tip","clockwise":true,"weight":0.75,"target":{"x":"aimX","y":"aimY"}}]);
 	rig["skins"] = json!({"day":{"art":"a"},"night":{"art":"b"}});
 	rig["layers"] = json!([{"id":"lower","clipId":1,"mask":["leg"],"weight":1.0},{"id":"upper","clipId":3,"mask":["arm","elbow"],"weight":0.5}]);
 	input["clips"]["3"] = json!({"definitionId":1,"name":"swing","duration":1000});
@@ -102,6 +102,7 @@ fn optional_bindings_round_trip_through_v1_json_and_gdd_and_affect_revision() {
 #[test]
 fn reject_invalid_ik_links_targets_skins_and_motion_layers() {
 	for (path, invalid) in [
+		("/twoBoneIk/0/weight", json!(1.1)),
 		("/twoBoneIk/0/root", json!("leg")),
 		("/joints/2/rest/translation", json!([0, 0])),
 		("/twoBoneIk/0/target/y", json!("aimX")),

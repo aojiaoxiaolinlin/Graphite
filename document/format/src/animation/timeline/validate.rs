@@ -107,6 +107,9 @@ impl Rig {
 		let mut tips = BTreeSet::new();
 		for ik in &self.two_bone_ik {
 			unique(&mut tips, "IK tip", &ik.tip)?;
+			if !(0.0..=1.).contains(&ik.weight) {
+				return Err(Error::IkWeight(ik.tip.clone()));
+			}
 			for (parent, child) in [(&ik.root, &ik.mid), (&ik.mid, &ik.tip)] {
 				if !self.joints.iter().any(|j| j.id == *child && j.parent.as_ref() == Some(parent) && j.rest.translation != [0.; 2]) {
 					return Err(Error::reference("IK bone", child));

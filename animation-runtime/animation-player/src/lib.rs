@@ -26,6 +26,9 @@ use animation_asset::{Asset, Tick, Transform};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+pub type RigInputs = animation_rig::RigInputs<animation_asset::Value>;
+pub type LayerInput = animation_rig::LayerInput<animation_asset::Value>;
+
 pub use geometry::{MeshFallback, MeshPose, SurfacePose};
 pub use glam::{DAffine2, DVec2};
 pub use markers::MarkerHit;
@@ -100,6 +103,24 @@ struct Plan {
 	slots: Vec<SlotPlan>,
 	children: Vec<ChildPlan>,
 	clips: Vec<ClipPlan>,
+	layers: Vec<LayerPlan>,
+	ik: Vec<IkPlan>,
+	skins: Names<BTreeMap<usize, usize>>,
+}
+
+#[derive(Debug)]
+struct LayerPlan {
+	clip: usize,
+	mask: Vec<Target>,
+}
+
+#[derive(Debug)]
+struct IkPlan {
+	root: usize,
+	mid: usize,
+	tip: usize,
+	x: usize,
+	y: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

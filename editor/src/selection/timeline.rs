@@ -3,7 +3,7 @@
 
 mod sample;
 mod skin;
-pub use sample::{JointPose, Pose, SampleTimeline, SlotPose};
+pub use sample::{JointPose, LayerInput, Pose, RigInputs, SampleTimeline, SlotPose};
 pub use skin::ContourPose;
 
 use super::{IdempotencyCache, SelectionError, WriteOutcome};

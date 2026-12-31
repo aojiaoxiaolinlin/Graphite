@@ -59,6 +59,65 @@ fn assert_valid_bevy_mesh(mesh: &Mesh) -> (usize, usize) {
 }
 
 #[test]
+fn live_aim_skin_and_motion_layers_belong_to_each_entity() {
+	let mut source: serde_json::Value = serde_json::from_slice(SWING_JSON).unwrap();
+	let hero = &mut source["definitions"][0];
+	hero["joints"][0] = json!({"id":"hand","parent":"elbow","rest":{"translation":[5,0]}});
+	hero["joints"]
+		.as_array_mut()
+		.unwrap()
+		.extend([json!({"id":"elbow","parent":"arm","rest":{"translation":[5,0]}}), json!({"id":"leg"})]);
+	for axis in ["x", "y"] {
+		hero["parameters"].as_array_mut().unwrap().push(json!({"name":axis,"type":"scalar","default":6}));
+	}
+	hero["rig"] = json!({
+		"twoBoneIk":[{"root":"arm","mid":"elbow","tip":"hand","clockwise":false,"target":{"x":"x","y":"y"}}],
+		"skins":{"blue":{"armArt":"sleeve"},"red":{"armArt":"smear"}},
+		"layers":[{"id":"lower","clip":"run","mask":["leg"],"weight":1}, {"id":"upper","clip":"strike","mask":["hand"],"weight":1}]
+	});
+	for (clip, joint) in [("run", "leg"), ("strike", "hand")] {
+		hero["clips"].as_array_mut().unwrap().push(json!({"name":clip,"duration":100,
+			"samplers":[{"input":"time","keys":[0,100],"values":[0,1],"interpolation":"linear"}],
+			"channels":[{"target":joint,"property":"rotation","sampler":0,"scaleBy":"wind"}]
+		}));
+	}
+	let mut app = headless_app();
+	let asset = CompiledAnimation::from_json_bytes(&serde_json::to_vec(&source).unwrap()).unwrap();
+	let shared = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(asset);
+	let mut spawn = |x, skin: &str, run, swing| {
+		let mut player = AnimationPlayer2d::new(shared.clone(), "swing").with_paused(true).with_parameter("x", Value::Scalar(x));
+		let rig = player.rig_mut(&[]);
+		rig.skin = Some(skin.into());
+		rig.layers.entry("lower".into()).or_default().tick = Some(run);
+		let upper = rig.layers.entry("upper".into()).or_default();
+		upper.tick = Some(swing);
+		upper.parameters.insert("wind".into(), Value::Scalar(2.));
+		app.world_mut().spawn((player, AnimationPoseState::default())).id()
+	};
+	let a = spawn(7., "blue", 10., 60.);
+	let b = spawn(5., "red", 80., 30.);
+	app.update();
+	for (id, x, drawing, leg, hand) in [(a, 7., "sleeve", 0.1, 1.2), (b, 5., "smear", 0.8, 0.6)] {
+		let state = app.world().get::<AnimationPoseState>(id).unwrap();
+		assert!(state.last_error.is_none());
+		let pose = state.root().unwrap();
+		assert_eq!(state.slot(&[], "armArt").unwrap().attachment.as_deref(), Some(drawing));
+		assert_eq!(pose.transforms["leg"].local.rotation, leg);
+		assert_eq!(pose.transforms["hand"].local.rotation, hand);
+		assert!(pose.transforms["hand"].world.translation.distance(animation_player::DVec2::new(x, 6.)) < 1e-10);
+	}
+	let before = app.world().get::<AnimationPoseState>(b).unwrap().poses.clone();
+	let mut player = app.world_mut().get_mut::<AnimationPlayer2d>(a).unwrap();
+	player.set_parameter("y", Value::Scalar(0.));
+	player.rig_mut(&[]).skin = Some("red".into());
+	app.update();
+	let updated = app.world().get::<AnimationPoseState>(a).unwrap();
+	assert!(updated.root().unwrap().transforms["hand"].world.translation.y.abs() < 1e-10);
+	assert_eq!(updated.slot(&[], "armArt").unwrap().attachment.as_deref(), Some("smear"));
+	assert_eq!(app.world().get::<AnimationPoseState>(b).unwrap().poses, before);
+}
+
+#[test]
 fn dual_entities_share_compiled_swing_asset_and_sync_tip_socket_across_rfc_frames() {
 	for use_binary in [false, true] {
 		let mut app = headless_app();

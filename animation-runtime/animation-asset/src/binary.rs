@@ -18,8 +18,17 @@ const RIG: usize = 2;
 const TRACKS: usize = 3;
 const EVENTS: usize = 4;
 const MESH: usize = 5;
-const BLOCKS: usize = 6;
-const DEPENDENCIES: [u64; BLOCKS] = [0, 1 << INDEX, 1 << INDEX | 1 << ART, 1 << INDEX | 1 << RIG, 1 << INDEX | 1 << ART, 1 << ART | 1 << RIG];
+const ADVANCED: usize = 6;
+const BLOCKS: usize = 7;
+const DEPENDENCIES: [u64; BLOCKS] = [
+	0,
+	1 << INDEX,
+	1 << INDEX | 1 << ART,
+	1 << INDEX | 1 << RIG,
+	1 << INDEX | 1 << ART,
+	1 << ART | 1 << RIG,
+	1 << INDEX | 1 << ART | 1 << RIG | 1 << TRACKS,
+];
 
 #[derive(BorshSerialize, BorshDeserialize)]
 struct Header {
@@ -121,7 +130,7 @@ impl Binary {
 		let mut bytes = vec![0; HEADER_SIZE];
 		let mut entries = Vec::new();
 		for (kind, data) in blocks.into_iter().enumerate() {
-			if kind == MESH && data.is_empty() {
+			if matches!(kind, MESH | ADVANCED) && data.is_empty() {
 				continue;
 			}
 			entries.push(Entry {
