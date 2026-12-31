@@ -498,6 +498,17 @@ impl AnimationMessageHandler {
 		}
 	}
 
+	fn redraw_at_new_time(portfolio: &PortfolioMessageHandler, responses: &mut VecDeque<Message>) {
+		let reusable = portfolio
+			.active_document_id
+			.zip(portfolio.active_document())
+			.is_some_and(|(id, document)| portfolio.executor.can_reuse_artwork_at_new_time(id, document));
+		if !reusable {
+			responses.add(PortfolioMessage::SubmitActiveGraphRender);
+		}
+		responses.add(OverlaysMessage::Draw);
+	}
+
 	fn push_playhead(&mut self, portfolio: &PortfolioMessageHandler, responses: &mut VecDeque<Message>) {
 		let Some(view) = &mut self.last_view else { return };
 		let id = view.document_id;
@@ -739,8 +750,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 					playback.seek(PlaybackPosition::exact(tick), timestamp);
 				}
 
-				responses.add(PortfolioMessage::SubmitActiveGraphRender);
-				responses.add(OverlaysMessage::Draw);
+				Self::redraw_at_new_time(portfolio, responses);
 				// Update the restart and pause/play buttons
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}
@@ -761,8 +771,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 						if let Some(playback) = self.active_playback_mut(portfolio) {
 							playback.seek(PlaybackPosition::exact(u64::from(tick)), timestamp);
 						}
-						responses.add(PortfolioMessage::SubmitActiveGraphRender);
-						responses.add(OverlaysMessage::Draw);
+						Self::redraw_at_new_time(portfolio, responses);
 						responses.add(PortfolioMessage::UpdateDocumentWidgets);
 					}
 					Err(error) => {
@@ -787,8 +796,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 					playback.seek(position, timestamp);
 				}
 
-				responses.add(PortfolioMessage::SubmitActiveGraphRender);
-				responses.add(OverlaysMessage::Draw);
+				Self::redraw_at_new_time(portfolio, responses);
 				// Update the restart and pause/play buttons
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}
@@ -818,8 +826,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				if let Some(playback) = active_playback
 					&& playback.is_playing()
 				{
-					responses.add(PortfolioMessage::SubmitActiveGraphRender);
-					responses.add(OverlaysMessage::Draw);
+					Self::redraw_at_new_time(portfolio, responses);
 					if playback.live_preview_recently_zero {
 						// Update the restart and pause/play buttons
 						responses.add(PortfolioMessage::UpdateDocumentWidgets);
@@ -840,8 +847,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 					playback.live_preview_recently_zero = true;
 				}
 
-				responses.add(PortfolioMessage::SubmitActiveGraphRender);
-				responses.add(OverlaysMessage::Draw);
+				Self::redraw_at_new_time(portfolio, responses);
 				// Update the restart and pause/play buttons
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}

@@ -21,6 +21,7 @@ impl App {
 					"window": [self.window_size.width, self.window_size.height], "scale": self.window_scale,
 					"zoom": unit.distance(origin), "ruler": benchmark::RULER.lock().unwrap().is_some(),
 					"presentMode": format!("{:?}", surface.present_mode),
+					"monotonic": *benchmark::MONOTONIC,
 					"adapter": adapter.name, "driver": adapter.driver_info, "backend": format!("{:?}", adapter.backend),
 				}));
 			}

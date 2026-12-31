@@ -147,6 +147,18 @@ impl DesktopWrapper {
 		self.editor.document_snapshot().map_err(IpcError::from_selection)
 	}
 
+	/// Complete a write from the state just polled on this thread. Keep the snapshot's
+	/// selection-network check without building the layer tree just to read three fields.
+	pub fn ipc_write_result(&self, state: &ActiveDocumentState, mut outcome: Value) -> Result<Value, IpcError> {
+		let pending = self.editor.document_geometry_pending().map_err(IpcError::from_selection)?;
+		if let Some(obj) = outcome.as_object_mut() {
+			obj.insert("documentId".into(), Value::String(state.document_id.0.to_string()));
+			obj.insert("revision".into(), Value::String(state.revision.clone()));
+			obj.insert("geometryPending".into(), Value::Bool(pending));
+		}
+		Ok(outcome)
+	}
+
 	/// Map a point in document coordinates into viewport physical coordinates (relative to viewport origin).
 	pub fn document_point_to_viewport(&self, point: DVec2) -> Result<DVec2, IpcError> {
 		let (_, doc) = self.editor.active_document().ok_or_else(|| IpcError::from_selection(SelectionError::NoDocument))?;

@@ -829,3 +829,83 @@ c++ -std=c++17 -O2 animation-bevy/examples/acceptance/gpu.cpp -lEGL -lGL -o "$GR
 EGL_PLATFORM=surfaceless GALLIUM_DRIVER=d3d12 "$GRAPHITE_SWING_DIR/gpu" \
     "$GRAPHITE_SWING_DIR/mesh-1.bin" "$GRAPHITE_SWING_DIR/mesh-2.bin" "$GRAPHITE_SWING_DIR/run-swing.bin"
 ```
+
+## 第七阶段
+
+### 嵌套场景预览与序列导出（AOJIAO-47）
+
+[PR #46](https://github.com/aojiaoxiaolinlin/Graphite/pull/46) 已合入 `develop@23a498061`。绑定与导出检查器按播放头采样嵌套场景，可核对分层混合、换装、挂点世界坐标和插槽遮挡顺序。预览参数仅影响所选实例。序列保留源帧编号，取 `start + n × step ≤ end`，各帧从绝对帧号换算 tick。
+
+按 PR #46 的验收记录，`swing` 和 `run-swing` 各检查 24 帧，72 个剑尖和 22 个可见袖口相对导出的最大偏差均为 0.000000 px，另外两帧换画时袖口隐藏。F11–14 的 PNG RGBA 逐像素、SVG 逐字节一致。在 24000/1001 fps 下从 F3 每隔 5 帧输出，四份 SVG 分别与独立渲染器在 3003、8008、13013、18018 tick 的输出一致。主工作区 2,031 项、独立运行时 50 项通过，桌面 IPC 第 1–8 步用时 12.41 s。
+
+### 播放并发写入和 AI 四联图（AOJIAO-48）
+
+**同机对照方法**。基线 `49f4c79bc` 在 `develop@23a498061` 上只增加驱动和计时，修复版为 `25901b76b`。使用 WSL2、i7-1355U、12 个逻辑 CPU、15 GiB、Rust 1.98.1、Vulkan Mailbox、Mesa 25.2.8 llvmpipe、60 Hz。两版都使用 `fast-bench`。每个进程独立配置，打开同一份 16 层 `run-swing.graphite`，1200 × 800、缩放 500%、展开 101–104、前后各两帧共 42 条洋葱皮轮廓。按修复前→后、后→前、前→后配对，各跑三轮。预热 1 秒，计时 6 秒，末尾留 400 ms 匹配在途输入。两次试采检测到系统时钟倒退约 473 和 410 ms，停止采集，表中两版均改用 Linux `CLOCK_MONOTONIC` 重新测量。旧驱动和 Windows 继续使用原计时路径。
+
+**输入和呈现**。压感每秒 120 次，排除每笔的一次悬停，统计编辑器返回后开始更新并呈现的首张视口纹理。拖帧每秒 60 次，只统计对应 tick。播放中每秒 20 次通过 MCP 修改风力、采样值和标记，只统计对应标记。AI 两项用相同输入，展开 320 px 面板，先通过 `propose_inbetween` 生成袖口 F11 / F12 / F13 补间，检查每次呈现绑定的 UI 已绘制完整的起始、原画、候选和结束四联图。落笔改变文档版本后，候选保留可见并遵循过期保护。包含面板占用空间引起的视口变化，未计入首次生成和解码。
+
+下表按版本和负载合并三轮样本，分位数取向上取整的秩，Max 覆盖三轮全部样本。间隔只在每轮计时区间内按相邻窗口呈现计算。输入分母保留被合并或覆盖的位置。最后一列按该版本的采集顺序列出每轮超过 25 ms 的次数。
+
+| 负载 | 修复 | 输入 P50 / P95 / Max（ms） | 可见输入 | 帧间隔 P50 / P95 / Max（ms） | >25 ms / 总间隔 | 三轮 >25 ms |
+| --- | --- | --- | ---: | --- | ---: | --- |
+| 压感 | 前 | 48.422 / 104.223 / 143.262 | 2070/2070 | 17.861 / 35.076 / 51.240 | 159/894 | 62 / 37 / 60 |
+| 压感 | 后 | 38.028 / 86.827 / 129.896 | 2070/2070 | 17.443 / 31.711 / 45.433 | 112/941 | 30 / 35 / 47 |
+| 拖帧 | 前 | 58.687 / 84.216 / 94.943 | 829/1080 | 17.338 / 23.938 / 30.753 | 34/1006 | 1 / 30 / 3 |
+| 拖帧 | 后 | 52.011 / 60.160 / 74.338 | 878/1080 | 17.154 / 22.294 / 31.894 | 5/1041 | 2 / 3 / 0 |
+| 播放 + MCP | 前 | 36.897 / 50.877 / 62.866 | 360/360 | 17.566 / 24.088 / 33.877 | 25/996 | 1 / 7 / 17 |
+| 播放 + MCP | 后 | 36.015 / 50.314 / 69.171 | 360/360 | 17.116 / 22.267 / 28.513 | 5/1041 | 1 / 4 / 0 |
+| AI + 压感 | 前 | 46.889 / 99.947 / 132.095 | 2070/2070 | 17.697 / 33.880 / 53.334 | 159/912 | 46 / 61 / 52 |
+| AI + 压感 | 后 | 44.720 / 103.737 / 174.385 | 2070/2070 | 17.882 / 34.322 / 59.202 | 156/900 | 58 / 43 / 55 |
+| AI + 拖帧 | 前 | 58.147 / 81.295 / 114.865 | 798/1080 | 17.800 / 27.911 / 38.024 | 104/948 | 28 / 8 / 68 |
+| AI + 拖帧 | 后 | 51.367 / 65.437 / 85.604 | 823/1080 | 17.052 / 22.335 / 31.329 | 13/1040 | 5 / 5 / 3 |
+
+#### 播放写入为什么会等
+
+1. [播放头推进和跳帧](editor/src/messages/animation/animation_message_handler.rs)原来每次都会提交底图求值。该工程的两名角色由动画覆盖层采样，底图没有时间输入。多余的求值会置位 `geometry_pending`。[桌面端](desktop/src/app.rs)按顺序处理写入，`WaitOutcome` 等待几何时会合并后续播放时钟。写完还要重建图层树来取文档 ID、版本号和几何状态。
+2. [执行器](editor/src/node_graph_executor.rs)在首次需要时复用导出已有的依赖检查，将结果缓存在当前图上。只在同文档、上次成功、图和资源哈希未变、无待处理几何且未展开节点图时复用静态底图。时间、动画曲线或指针输入仍触发求值。播放头和覆盖层继续更新。[写入回填](desktop/wrapper/src/mcp_ipc.rs)沿用本次轮询的文档和版本，再检查选区网络与几何状态。只在需要等待时主动请求运行时更新。
+3. [AI 面板](desktop/ui-egui/src/components/panels/ai_workbench.rs)逐帧借用候选、PNG 和历史记录。中间版 `93c61328f` 已消除这组播放写入的几何等待，但 AI 压感输入 P95 从 96.587 增至 113.144 ms。加入完全相同的 UI 帧复用后，`3dee186d5` 在另一组三轮中将 AI 压感 P95 控制在 98.375 ms（同期基线 96.547 ms）。播放头持续移动，1,055 个播放 UI 帧没有一次完全相同，播放输入 P95 从 59.866 增至 70.895 ms，长间隔从 85/941 增至 93/928。其中 85 次窗口合成呈现耗时超过 10 ms，最长间隔中视口更新和呈现分别耗时 22.33 和 20.86 ms。
+4. [最终渲染路径](desktop/ui-egui/src/renderer.rs)继续执行布局与事件处理。窗口尺寸与 DPI 相同、没有纹理增量、仅有托管网格时，比较前后两帧几何与裁剪。相同则复用，否则取变化前后覆盖范围的并集。小于半屏时，在透明临时纹理上按原顺序重绘相交区域并复制回去。大面积变化、图元数改变、外部纹理和回调走整帧。代价是保留上一帧网格和一张按需分配的 BGRA8 窗口纹理（1200 × 800 时约 3.66 MiB）。GPU 回读在 1、1.25、2 倍缩放下核对半透明播放头移动、裁剪、停留与整帧结果逐字节一致。
+
+#### 同机对照结果
+
+- **播放与写入**。基线 360 次写入中有 351 次等待过几何，共轮询 619 次。25 个长间隔里有 19 个伴随等待。最长的 33.877 ms 间隔里，编辑器执行 1.43 ms，随后多出一次运行时更新，视口更新 16.00 ms 与合成呈现 21.85 ms 重叠。修复后 360 次均无需等待，编辑器返回到结果回填结束的 P50 / P95 / Max 从 9.160 / 22.124 / 36.449 降至 0.218 / 0.477 / 2.989 ms，其中单独回填 P95 从 0.584 降至 0.003 ms。播放中的 1,068 个 UI 帧有 622 个局部重绘，平均覆盖 11.29% 窗口。UI 提交 P95 从 9.809 降至 7.661 ms，合成呈现 P95 从 13.265 降至 10.083 ms。
+- **仍有长间隔**。三轮播放超过 25 ms 的次数减少 80%，占比从 2.51% 降至 0.48%。剩下 5 次中，4 次合成呈现超过 10 ms，3 次视口更新超过 10 ms。最长间隔 28.513 ms 内编辑器耗时 2.84 ms，合成呈现耗时 12.71 ms。各线程耗时有重叠。标记呈现延迟 Max 仍从 62.866 升至 69.171 ms，最慢的标记写入在发起后 4.1 ms 已完成回填，之后等到对应 UI 纹理绑定和窗口呈现。此次两版 `ipc_editor` 最大值分别为 3.100 和 4.503 ms，未重现 PR #41 的 Windows 267.916 ms 编辑器停顿，不能将两端停顿归为同一原因。
+- **AI 四联图**。修复后展开面板与收起相比，拖帧 P95 为 65.437 / 60.160 ms，压感为 103.737 / 86.827 ms。与同样展开的基线相比，拖帧长间隔从 104 次降到 13 次，压感 P95 上升 3.790 ms。压感三轮 P95 分别由 94.697 / 103.112 / 101.503 变为 119.351 / 86.531 / 103.064 ms。第一轮最大输入延迟 174.385 ms，前一次视口更新在输入后 4.27 ms 启动，早于编辑器返回的 5.08 ms，耗时 84.476 ms。按同一因果条件，下一次有效更新在 114.63 ms 启动，147.47 ms 完成，174.38 ms 呈现。该样本计入上表。
+
+**AI 压感专项复核**。停止编译，使用同一工程、二进制和时钟，仅传 `--cases ai_pen`，按后前、前后、后前再各测三轮。输入 P50 / P95 / Max 从 44.477 / 99.792 / 140.255 变为 38.719 / 89.194 / 130.416 ms，间隔从 17.753 / 34.448 / 54.927 变为 17.598 / 31.753 / 47.608 ms，长间隔从 163/901 降到 136/938。合并正式组与复核组后，两版各有 4,140 个有效输入，P95 从 99.917 降至 96.539 ms，长间隔从 322/1,813 降至 292/1,838，最大输入延迟从 140.255 升至 174.385 ms。不同轮次波动明显，未观察到稳定的 P95 退化，极端慢帧仍需跟踪。
+
+AOJIAO-48 附件 `AOJIAO-48-traces.zip` 含正式组 30 份、中间版两组各 30 份和专项复核 6 份原始轨迹、逐轮汇总与同源工程。解压后在修复版仓库根目录执行 `python3 -B <解压目录>/replay.py`，逐一验证汇总并从原始事件计算合并分位数。
+
+#### 回归与复现
+
+默认 egui 下，`graphite-desktop` 37、`graphite-desktop-ui-egui --lib` 645、`graphite-desktop-wrapper` 4、`graphite-mcp` 6、`graphite-editor` 1,320、`graphite-animation-export` 22，合计 **2,034 项通过，0 失败，0 编译警告**。编辑器按原定义忽略 2 项测试、5 个文档示例。桌面 IPC 第 1–8 步用时 12.00 s，覆盖 `Busy`、`StaleDocument`、幂等重放、单步撤销、四工作区与独立渲染器序列对照。独立 `animation-runtime` 依赖树含 0 个 Bevy 包。
+
+在已按 CI 准备桌面资源的 WSLg 图形会话中，使用同一个缓存目录。先在 `49f4c79bc` 构建并保留两份可执行文件，再在 `25901b76b` 重复构建，所有采样都使用修复版脚本。指定本机的 Vulkan ICD 路径，保持窗口可见，采样期间停止其他构建。脚本不传 `--cases` 时仍只跑原三项。
+
+```sh
+export CARGO_TARGET_DIR="$HOME/.cache/graphite-target-p7-w2-perf"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=0
+export WGPU_BACKEND=vulkan VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
+export GRAPHITE_SWING_DIR="$CARGO_TARGET_DIR/scene"
+mkdir -p "$GRAPHITE_SWING_DIR" "$CARGO_TARGET_DIR/base/fast-bench"
+
+# 在两个版本各执行一次，基线额外保存二进制
+cargo build --locked --profile fast-bench -p graphite-desktop -p graphite-mcp \
+  --features graphite-desktop/interaction-bench
+if [ "$(git rev-parse --short=9 HEAD)" = 49f4c79bc ]; then
+  cp "$CARGO_TARGET_DIR/fast-bench/graphite" "$CARGO_TARGET_DIR/fast-bench/graphite-mcp" \
+    "$CARGO_TARGET_DIR/base/fast-bench/"
+fi
+
+# 在修复版生成一次工程，交替运行
+cargo test --locked -p graphite-animation-export --test project run_and_swing_on_shared_rig
+for trial in base-1 fixed-1 fixed-2 base-2 base-3 fixed-3; do
+  binaries="$CARGO_TARGET_DIR"
+  case "$trial" in base-*) binaries="$CARGO_TARGET_DIR/base" ;; esac
+  out="$CARGO_TARGET_DIR/$trial"
+  mkdir -p "$out"
+  CARGO_TARGET_DIR="$binaries" python3 -B tools/graphite-mcp/tests/egui_interaction_bench.py \
+    "$GRAPHITE_SWING_DIR/run-swing.graphite" --cases pen scrub mcp ai_pen ai_scrub \
+    --output "$out" > "$out/summary.jsonl" || exit 1
+done
+```

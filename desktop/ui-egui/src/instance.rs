@@ -74,6 +74,10 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 
 	let ctx = context();
 	let mut editor = Editor::default();
+	#[cfg(feature = "interaction-bench")]
+	if std::env::var("GRAPHITE_INTERACTION_BENCH").as_deref() == Ok("ai") {
+		editor.stores.ai_workbench.open = true;
+	}
 	let mut input = InputTranslator::default();
 	let mut input_manager = InputManager::default();
 	let mut press_hold = PressHold::default();

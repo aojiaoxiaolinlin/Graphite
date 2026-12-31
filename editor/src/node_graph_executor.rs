@@ -185,6 +185,9 @@ struct SentGraph {
 	graph_hash: u64,
 	network_hash: u64,
 	feed_epoch: u64,
+	/// Only inspect the graph for clock inputs when playback or a seek first needs it.
+	changes_over_time: std::sync::OnceLock<bool>,
+	complete: bool,
 }
 
 #[derive(Debug)]
@@ -282,6 +285,18 @@ impl NodeGraphExecutor {
 	/// Bounds and parent transforms can still describe a previous frame until these results arrive.
 	pub(crate) fn geometry_pending(&self, document_id: DocumentId) -> bool {
 		self.is_work_in_progress(document_id) || self.futures.iter().any(|(_, context)| context.document_id == document_id)
+	}
+
+	/// A timeline-only change still redraws overlays. Reuse the underlying artwork only
+	/// for a settled, unchanged graph that doesn't consume time, curves or the pointer.
+	pub(crate) fn can_reuse_artwork_at_new_time(&self, document_id: DocumentId, document: &DocumentMessageHandler) -> bool {
+		let Some(sent) = &self.sent else { return false };
+		sent.document == document_id
+			&& sent.complete
+			&& !document.graph_view_overlay_open
+			&& !self.geometry_pending(document_id)
+			&& sent.graph_hash == document.network_interface.network_hash().wrapping_add(document.resources.resolved_hash())
+			&& !*sent.changes_over_time.get_or_init(|| changes_over_time(document.network_interface.document_network()))
 	}
 
 	/// Cancels the work in progress of the node at this full path from the root network.
@@ -425,6 +440,8 @@ impl NodeGraphExecutor {
 				graph_hash,
 				network_hash,
 				feed_epoch,
+				changes_over_time: Default::default(),
+				complete: false,
 			});
 
 			let resources = document.resources.registry.clone();
@@ -694,6 +711,9 @@ impl NodeGraphExecutor {
 					}
 					if !matches!(result, ExecutionResult::Pending) {
 						self.last_rendered_document = Some(document_id);
+					}
+					if let Some(sent) = self.sent.as_mut().filter(|sent| sent.document == document_id) {
+						sent.complete = matches!(result, ExecutionResult::Value(_));
 					}
 
 					#[cfg(all(target_family = "wasm", feature = "wasm"))]
