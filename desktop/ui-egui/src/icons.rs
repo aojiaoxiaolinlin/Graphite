@@ -35,6 +35,60 @@ pub(crate) static ICON_EXPAND_COLLAPSE_ARROW: &[u8] = svg!("0 0 8 8", r##"<polyg
 pub(crate) static ICON_EXPAND_COLLAPSE_ARROW_HOVER: &[u8] = svg!("0 0 8 8", r##"<polygon fill="#fff" points="3,0 1,0 5,4 1,8 3,8 7,4" />"##);
 pub(crate) static ICON_EXPAND_COLLAPSE_ARROW_DISABLED: &[u8] = svg!("0 0 8 8", r##"<polygon fill="#888" points="3,0 1,0 5,4 1,8 3,8 7,4" />"##);
 
+/// Optical 16 pt grid. Only the mask is cached, so state changes never rasterize a second copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkbenchIcon {
+	Start,
+	Previous,
+	Play,
+	Pause,
+	Next,
+	Keyframe,
+	Onion,
+	Symbol,
+	Rig,
+	Override,
+}
+
+impl WorkbenchIcon {
+	fn svg(self) -> &'static [u8] {
+		match self {
+			Self::Start => svg!("0 0 16 16", r#"<path d="M2 2h2v12H2zM13 2v12L5 8z"/>"#),
+			Self::Previous => svg!("0 0 16 16", r#"<path d="M10 2l1.5 1.5L7 8l4.5 4.5L10 14 4 8z"/>"#),
+			Self::Play => svg!("0 0 16 16", r#"<path d="M3 2.5Q3 1 4.5 1.8L14 7.3Q15 8 14 8.7L4.5 14.2Q3 15 3 13.5Z"/>"#),
+			Self::Pause => svg!("0 0 16 16", r#"<path d="M3 2h3v12H3zM10 2h3v12h-3z"/>"#),
+			Self::Next => svg!("0 0 16 16", r#"<path d="M6 2L4.5 3.5 9 8l-4.5 4.5L6 14l6-6z"/>"#),
+			Self::Keyframe => svg!("0 0 16 16", r#"<path fill-rule="evenodd" d="M8 1l6 7-6 7-6-7zM8 4L4.5 8 8 12l3.5-4z"/>"#),
+			Self::Onion => svg!(
+				"0 0 16 16",
+				r#"<g stroke="white" stroke-width="1.5" fill="none"><circle cx="10" cy="8" r="5"/><path d="M7 3a5.1 5.1 0 1 0 0 10"/></g>"#
+			),
+			Self::Symbol => svg!(
+				"0 0 16 16",
+				r#"<path d="M8 0l3.5 3.5L8 7 4.5 3.5zM3.5 4.5L7 8l-3.5 3.5L0 8zM12.5 4.5L16 8l-3.5 3.5L9 8zM8 9l3.5 3.5L8 16l-3.5-3.5z"/>"#
+			),
+			Self::Rig => svg!(
+				"0 0 16 16",
+				r#"<path fill-rule="evenodd" d="M6 14a3 3 0 1 1-4-4l9-8a2 2 0 1 1 3 3zM4 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 1 0 0-3"/>"#
+			),
+			Self::Override => svg!("0 0 16 16", r#"<path d="M2 11l8-8 3 3-8 8-4 1zM11 2l1-1q1-1 2 0l1 1q1 1 0 2l-1 1zM8 13h7v2H8z"/>"#),
+		}
+	}
+
+	pub(crate) fn paint(self, ui: &egui::Ui, center: egui::Pos2, tint: Color32) {
+		let scale = ui.ctx().pixels_per_point();
+		let pixels = (crate::theme::tokens::ICON_SIZE * scale).round().max(1.) as u32;
+		let size = egui::Vec2::splat(pixels as f32 / scale);
+		let origin = ((center - size * 0.5).to_vec2() * scale).round() / scale;
+		let rect = egui::Rect::from_min_size(origin.to_pos2(), size);
+		let icons = ui.ctx().plugin_or_default::<UiIcons>();
+		let texture = icons.lock().texture(ui.ctx(), self.svg(), pixels, pixels, IconFill::Tintable);
+		if let Some(id) = texture {
+			ui.painter().image(id, rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)), tint);
+		}
+	}
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum IconFill {
 	Tintable,
@@ -178,6 +232,22 @@ impl UiIcons {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn workbench_masks_render_at_physical_resolution_with_clear_silhouettes() {
+		use WorkbenchIcon::*;
+		let mut trees = SvgTrees::default();
+		for icon in [Start, Previous, Play, Pause, Next, Keyframe, Onion, Symbol, Rig, Override] {
+			for side in [16, 20, 24, 32] {
+				let mask = trees.pixmap(icon.svg(), side, side, IconFill::Tintable).unwrap();
+				let pixels = mask.pixels();
+				assert!(pixels.iter().any(|p| p.alpha() == 255), "empty mask {icon:?} at {side}");
+				assert!(pixels.iter().any(|p| p.alpha() == 0));
+				assert!(pixels.iter().all(|p| p.red() == p.alpha() && p.green() == p.alpha() && p.blue() == p.alpha()));
+			}
+		}
+		assert_eq!(trees.0.len(), 10);
+	}
 
 	#[test]
 	fn the_textures_are_dropped_when_the_ui_scale_changes() {

@@ -17,6 +17,9 @@ use egui::{Context, Id, Ui};
 use epaint::{Color32, FontFamily, FontId};
 use graphite_editor::messages::portfolio::document::node_graph::utility_types::FrontendGraphDataType;
 
+#[cfg(any(test, debug_assertions))]
+mod prototype;
+
 pub(crate) const COLOR_0_BLACK: Color32 = Color32::from_gray(0x00);
 pub(crate) const COLOR_1_NEARBLACK: Color32 = Color32::from_gray(0x11);
 pub(crate) const COLOR_2_MILDBLACK: Color32 = Color32::from_gray(0x22);
@@ -46,7 +49,10 @@ pub(crate) mod tokens {
 	pub(crate) const SPACE_SM: f32 = 6.;
 	pub(crate) const SPACE_MD: f32 = 8.;
 	pub(crate) const SPACE_LG: f32 = 12.;
-	pub(crate) const INDENT_STEP: f32 = 14.;
+	pub(crate) const SPACE_XL: f32 = 16.;
+	pub(crate) const INDENT_STEP: f32 = 16.;
+	pub(crate) const ICON_SIZE: f32 = 16.;
+	pub(crate) const BUTTON_SIZE: f32 = 28.;
 
 	// Standard panel bar & row heights
 	pub(crate) const TOOLBAR_HEIGHT: f32 = 28.;
@@ -63,49 +69,67 @@ pub(crate) mod tokens {
 	pub(crate) const FONT_SM: f32 = 11.;
 	pub(crate) const FONT_MD: f32 = 12.;
 	pub(crate) const FONT_BASE: f32 = FONT_SIZE;
+	pub(crate) const FONT_EMPHASIS: f32 = 16.;
+
+	/// Frames, ticks, percentages and scalar values. Source Code Pro shares the system CJK fallback.
+	pub(crate) const fn numerals(size: f32) -> FontId {
+		FontId::monospace(size)
+	}
 
 	// Radii & borders
-	pub(crate) const RADIUS_SM: CornerRadius = CornerRadius::same(2);
-	pub(crate) const RADIUS_MD: CornerRadius = CornerRadius::same(3);
-	pub(crate) const RADIUS_LG: CornerRadius = CornerRadius::same(4);
+	pub(crate) const RADIUS_SM: CornerRadius = CornerRadius::same(3);
+	pub(crate) const RADIUS_MD: CornerRadius = CornerRadius::same(4);
+	pub(crate) const RADIUS_LG: CornerRadius = CornerRadius::same(6);
 	pub(crate) const BORDER_WIDTH: f32 = 1.;
 
-	// Surface hierarchy
-	pub(crate) const SURFACE_TOOLBAR: Color32 = COLOR_2_MILDBLACK;
-	pub(crate) const SURFACE_HEADER: Color32 = COLOR_2_MILDBLACK;
-	pub(crate) const SURFACE_ROW: Color32 = COLOR_3_DARKGRAY;
-	pub(crate) const SURFACE_ROW_ALT: Color32 = COLOR_2_MILDBLACK;
-	pub(crate) const SURFACE_ROW_HOVER: Color32 = COLOR_4_DIMGRAY;
-	pub(crate) const SURFACE_ROW_SELECTED: Color32 = Color32::from_rgb(0x28, 0x4b, 0x6b);
-	pub(crate) const SURFACE_ROW_SYNCED: Color32 = Color32::from_rgb(0x26, 0x3b, 0x4d);
-	pub(crate) const SURFACE_CANVAS: Color32 = Color32::from_rgb(0x1b, 0x1d, 0x20);
+	// Surface hierarchy, from window gutters to floating menus.
+	pub(crate) const SURFACE_WINDOW: Color32 = Color32::from_rgb(17, 19, 24);
+	pub(crate) const SURFACE_INPUT: Color32 = Color32::from_rgb(22, 25, 32);
+	pub(crate) const SURFACE_CANVAS: Color32 = Color32::from_rgb(26, 29, 36);
+	pub(crate) const SURFACE_PANEL: Color32 = Color32::from_rgb(31, 35, 43);
+	pub(crate) const SURFACE_TOOLBAR: Color32 = Color32::from_rgb(38, 43, 53);
+	pub(crate) const SURFACE_HEADER: Color32 = Color32::from_rgb(35, 40, 49);
+	pub(crate) const SURFACE_FLOATING: Color32 = Color32::from_rgb(46, 52, 64);
+	pub(crate) const SURFACE_ROW: Color32 = SURFACE_PANEL;
+	pub(crate) const SURFACE_ROW_ALT: Color32 = Color32::from_rgb(34, 38, 47);
+	pub(crate) const SURFACE_ROW_HOVER: Color32 = Color32::from_rgb(52, 60, 74);
+	pub(crate) const SURFACE_ROW_PRESSED: Color32 = Color32::from_rgb(23, 48, 74);
+	pub(crate) const SURFACE_ROW_SELECTED: Color32 = Color32::from_rgb(35, 66, 98);
+	pub(crate) const SURFACE_ROW_SYNCED: Color32 = Color32::from_rgb(51, 46, 73);
 
-	// Borders & grid lines
-	pub(crate) const BORDER_SUBTLE: Color32 = COLOR_2_MILDBLACK;
-	pub(crate) const BORDER_STRONG: Color32 = COLOR_1_NEARBLACK;
-	pub(crate) const GRID_LINE: Color32 = Color32::from_rgb(0x2b, 0x2e, 0x33);
-	pub(crate) const GRID_AXIS: Color32 = Color32::from_rgb(0x45, 0x4a, 0x52);
+	pub(crate) const BORDER_SUBTLE: Color32 = Color32::from_rgb(50, 56, 67);
+	pub(crate) const BORDER_STRONG: Color32 = SURFACE_WINDOW;
+	pub(crate) const GRID_LINE: Color32 = Color32::from_rgb(43, 48, 59);
+	pub(crate) const GRID_AXIS: Color32 = Color32::from_rgb(74, 83, 99);
 
-	// Text hierarchy
-	pub(crate) const TEXT_PRIMARY: Color32 = COLOR_F_WHITE;
-	pub(crate) const TEXT_SECONDARY: Color32 = COLOR_E_NEARWHITE;
-	pub(crate) const TEXT_MUTED: Color32 = COLOR_A_SOFTGRAY;
-	pub(crate) const TEXT_DISABLED: Color32 = COLOR_8_UPPERGRAY;
+	pub(crate) const TEXT_PRIMARY: Color32 = Color32::from_rgb(243, 246, 252);
+	pub(crate) const TEXT_SECONDARY: Color32 = Color32::from_rgb(209, 216, 229);
+	pub(crate) const TEXT_MUTED: Color32 = Color32::from_rgb(166, 177, 196);
+	pub(crate) const TEXT_DISABLED: Color32 = Color32::from_rgb(124, 135, 152);
 
-	// Semantic accents
-	pub(crate) const ACCENT_PRIMARY: Color32 = COLOR_OVERLAY_BLUE;
-	pub(crate) const PLAYHEAD: Color32 = Color32::from_rgb(0xe8, 0x62, 0x45);
+	// Pair hue with an outline, icon or explicit label.
+	pub(crate) const ACCENT_PRIMARY: Color32 = Color32::from_rgb(123, 195, 255);
+	pub(crate) const FOCUS: Color32 = ACCENT_PRIMARY;
+	pub(crate) const SHARED: Color32 = Color32::from_rgb(197, 173, 255);
+	pub(crate) const INSTANCE_OVERRIDE: Color32 = Color32::from_rgb(255, 190, 123);
+	pub(crate) const ERROR: Color32 = Color32::from_rgb(255, 132, 148);
+	pub(crate) const SUCCESS: Color32 = Color32::from_rgb(119, 225, 183);
+	pub(crate) const WARNING: Color32 = Color32::from_rgb(255, 211, 113);
+	pub(crate) const KEYFRAME: Color32 = Color32::from_rgb(255, 209, 102);
+	pub(crate) const ONION_BEFORE: Color32 = Color32::from_rgb(99, 207, 218);
+	pub(crate) const ONION_AFTER: Color32 = Color32::from_rgb(247, 145, 194);
+	pub(crate) const PLAYHEAD: Color32 = Color32::from_rgb(255, 128, 104);
 	pub(crate) const CHILD_PLAYHEAD: Color32 = Color32::from_rgb(0x70, 0xc9, 0x9b);
 	pub(crate) const EXPOSURE_FILL: Color32 = Color32::from_rgb(0x3a, 0x6b, 0x8c);
 	pub(crate) const EXPOSURE_ACTIVE: Color32 = Color32::from_rgb(0x4d, 0x8d, 0xb8);
 	pub(crate) const CHILD_BAR_FILL: Color32 = Color32::from_rgb(0x4c, 0x6c, 0x54);
-	pub(crate) const MARKER: Color32 = COLOR_WARNING_YELLOW;
+	pub(crate) const MARKER: Color32 = WARNING;
 	pub(crate) const BADGE_WARNING_BG: Color32 = Color32::from_rgb(0x6b, 0x52, 0x24);
 	pub(crate) const BADGE_CURVE_BG: Color32 = Color32::from_rgb(0x24, 0x43, 0x59);
 
 	// Curve editor palette
 	pub(crate) const CURVE_STROKE: Color32 = Color32::from_rgb(0x52, 0xc4, 0xff);
-	pub(crate) const CURVE_KEY: Color32 = Color32::from_rgb(0xff, 0xd1, 0x66);
+	pub(crate) const CURVE_KEY: Color32 = KEYFRAME;
 	pub(crate) const CURVE_KEY_SELECTED: Color32 = COLOR_F_WHITE;
 	pub(crate) const CURVE_HANDLE: Color32 = Color32::from_rgb(0x88, 0xe0, 0xa8);
 	pub(crate) const CURVE_HANDLE_ACTIVE: Color32 = Color32::from_rgb(0xff, 0x9f, 0x68);
@@ -113,93 +137,7 @@ pub(crate) mod tokens {
 }
 
 /// Reusable panel primitives styled with [`tokens`] to keep Timeline, Curve Editor, and Symbol Library cohesive.
-pub(crate) mod controls {
-	use super::tokens;
-	use egui::{Align2, Button, Color32, CornerRadius, FontId, Id, Rect, Response, RichText, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-
-	/// Paint a standard panel toolbar background and run `add_contents` in a padded horizontal row.
-	pub(crate) fn panel_toolbar(ui: &mut Ui, id: Id, rect: Rect, border_top: bool, add_contents: impl FnOnce(&mut Ui)) {
-		ui.painter().rect_filled(rect, CornerRadius::ZERO, tokens::SURFACE_TOOLBAR);
-		let divider_y = if border_top { rect.min.y } else { rect.max.y };
-		ui.painter().line_segment(
-			[pos2(rect.min.x, divider_y), pos2(rect.max.x, divider_y)],
-			Stroke::new(tokens::BORDER_WIDTH, tokens::BORDER_STRONG),
-		);
-		let mut bar = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect.shrink2(vec2(tokens::SPACE_SM, 3.))));
-		bar.horizontal_centered(|ui| {
-			ui.spacing_mut().item_spacing.x = tokens::SPACE_SM;
-			add_contents(ui);
-		});
-	}
-
-	/// Paint a unified section header bar with muted typography and a subtle bottom border.
-	pub(crate) fn section_header(ui: &mut Ui, rect: Rect, title: &str) {
-		ui.painter().rect_filled(rect, CornerRadius::ZERO, tokens::SURFACE_HEADER);
-		ui.painter().line_segment(
-			[pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.max.y)],
-			Stroke::new(tokens::BORDER_WIDTH, tokens::BORDER_STRONG),
-		);
-		ui.painter().text(
-			pos2(rect.min.x + tokens::SPACE_MD, rect.center().y),
-			Align2::LEFT_CENTER,
-			title,
-			FontId::proportional(tokens::FONT_SM),
-			tokens::TEXT_MUTED,
-		);
-	}
-
-	/// Paint a unified list row background (supporting selected, synced, hovered, and alternating states).
-	pub(crate) fn list_row_bg(ui: &mut Ui, rect: Rect, selected: bool, synced: bool, hovered: bool, alt: bool) {
-		let bg = if selected {
-			tokens::SURFACE_ROW_SELECTED
-		} else if synced {
-			tokens::SURFACE_ROW_SYNCED
-		} else if hovered {
-			tokens::SURFACE_ROW_HOVER
-		} else if alt {
-			tokens::SURFACE_ROW_ALT
-		} else {
-			tokens::SURFACE_ROW
-		};
-		ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
-		ui.painter().line_segment(
-			[pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.max.y)],
-			Stroke::new(tokens::BORDER_WIDTH, tokens::BORDER_SUBTLE),
-		);
-	}
-
-	/// Paint a compact rounded badge with border and centered XS label.
-	pub(crate) fn badge(ui: &mut Ui, rect: Rect, text: &str, fill: Color32, border: Color32, text_color: Color32) {
-		ui.painter().rect_filled(rect, tokens::RADIUS_MD, fill);
-		ui.painter()
-			.rect_stroke(rect, tokens::RADIUS_MD, Stroke::new(tokens::BORDER_WIDTH, border), StrokeKind::Inside);
-		ui.painter()
-			.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(tokens::FONT_XS), text_color);
-	}
-
-	/// Compact pill-style toggle/action button using design tokens.
-	pub(crate) fn compact_button(ui: &mut Ui, label: &str, active: bool) -> Response {
-		let fill = if active { tokens::SURFACE_ROW_SELECTED } else { tokens::SURFACE_ROW };
-		let stroke = if active {
-			Stroke::new(tokens::BORDER_WIDTH, tokens::ACCENT_PRIMARY)
-		} else {
-			Stroke::new(tokens::BORDER_WIDTH, tokens::BORDER_STRONG)
-		};
-		let text_color = if active { tokens::TEXT_PRIMARY } else { tokens::TEXT_SECONDARY };
-		ui.add(
-			Button::new(RichText::new(label).size(tokens::FONT_SM).color(text_color))
-				.fill(fill)
-				.stroke(stroke)
-				.corner_radius(tokens::RADIUS_MD),
-		)
-	}
-
-	/// Unified centered empty-state message for panels.
-	pub(crate) fn empty_state(ui: &mut Ui, rect: Rect, text: &str) {
-		ui.painter()
-			.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(tokens::FONT_BASE), tokens::TEXT_DISABLED);
-	}
-}
+pub(crate) mod controls;
 
 pub(crate) fn data_colors(data_type: FrontendGraphDataType) -> (Color32, Color32) {
 	match data_type {
@@ -223,7 +161,17 @@ impl<S> StyleProvider<S> for Css<S> {
 }
 
 pub(crate) fn register(ctx: &Context) {
-	ctx.replace_widget_theme(Css(text_button::style));
+	#[cfg(debug_assertions)]
+	if std::env::var_os("GRAPHITE_DESIGN_REVIEW").is_some() {
+		prototype::install(ctx);
+	}
+	ctx.replace_widget_theme(Css(|args| {
+		if args.has_class(controls::WORKBENCH) {
+			egui::theme::DefaultStyle.style(args)
+		} else {
+			text_button::style(args)
+		}
+	}));
 	ctx.add_widget_theme(Css(ruler_input::style));
 	ctx.add_widget_theme(Css(slider_input::style));
 	ctx.add_widget_theme(Css(transfer_curve_input::style));
@@ -512,7 +460,14 @@ mod tests {
 		let mut fonts = Fonts::new(TextOptions::default(), definitions);
 		let mut fonts = fonts.with_pixels_per_point(1.);
 		let sample = ['中', '文', '图', '层', '元', '件', '时', '间', '轴', '标', '记', '导', '出'];
-		let families = [FontFamily::Proportional, FontFamily::Monospace, family(true, false), family(false, true), family(true, true)];
+		let families = [
+			FontFamily::Proportional,
+			FontFamily::Monospace,
+			family(true, false),
+			family(false, true),
+			family(true, true),
+			FontFamily::Name(FAMILY_MATH.into()),
+		];
 		for font_family in families {
 			let font_id = egui::FontId::new(14., font_family.clone());
 			for ch in sample {
