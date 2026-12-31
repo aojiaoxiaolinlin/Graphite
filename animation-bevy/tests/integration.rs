@@ -1,18 +1,21 @@
 use animation_asset::{Asset, AssetCodec, Binary, Precision, Value};
 use animation_bevy::{
 	AnimationBevyConfig, AnimationBevyPlugin, AnimationMarkerEvent, AnimationMeshSlots, AnimationPlayer2d, AnimationPoseState, AnimationSlotSurface,
-	AnimationSocketTracker, CompiledAnimation, RetessellationReason, SlotMeshMode,
+	AnimationSocketFollower, AnimationSocketTracker, AnimationTrack, CompiledAnimation, RetessellationReason, SlotMeshMode,
 };
 use bevy::MinimalPlugins;
 use bevy::app::App;
 use bevy::asset::{AssetPlugin, Assets};
 use bevy::color::Color;
 use bevy::ecs::message::Messages;
+use bevy::math::Vec3;
 use bevy::mesh::{Indices, Mesh, VertexAttributeValues};
+use bevy::time::TimeUpdateStrategy;
 use bevy::transform::components::Transform;
 use serde_json::json;
 use std::f64::consts::FRAC_PI_2;
 use std::sync::Arc;
+use std::time::Duration;
 
 const SWING_JSON: &[u8] = include_bytes!("../../animation-runtime/samples/swing.json");
 
@@ -949,5 +952,368 @@ fn multi_instance_2_32_100_entities_share_g2da_with_independent_rhythm_skins_lay
 		);
 		assert_eq!(app.world().get::<AnimationPoseState>(entities[count - 1].0).unwrap().poses, snapshot_last);
 		assert!(max_tip_err < 0.5 && max_cuff_err < 0.5);
+	}
+}
+
+#[test]
+fn socket_follower_tracks_transform_and_surface_sockets_with_offset_and_toggle() {
+	let mut app = headless_app();
+	let compiled = CompiledAnimation::from_binary_bytes(&multi_instance_g2da_bytes()).unwrap();
+	let ref_player = compiled.player_arc();
+	let shared = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(compiled);
+
+	let hero_origin = Transform::from_xyz(30.0, -12.0, 1.0);
+	let mut player = AnimationPlayer2d::new(shared, "swing").with_tick(11000.0).with_paused(true);
+	player.rig_mut(&[]).skin = Some("day".into());
+	let hero = app
+		.world_mut()
+		.spawn((player, AnimationPoseState::default(), AnimationMeshSlots::default(), hero_origin))
+		.id();
+
+	let tip_offset = Vec3::new(1.5, -0.5, 2.0);
+	let tip_auto = app
+		.world_mut()
+		.spawn((AnimationSocketFollower::new(hero, "tip").with_offset(tip_offset), Transform::default()))
+		.id();
+	let tip_explicit = app
+		.world_mut()
+		.spawn((
+			AnimationSocketFollower::new(hero, "tip").with_instance_path(["sword"]).with_offset(tip_offset),
+			Transform::default(),
+		))
+		.id();
+	let cuff_auto = app
+		.world_mut()
+		.spawn((AnimationSocketFollower::new(hero, "cuff").with_z_offset(0.75), Transform::default()))
+		.id();
+	let cuff_explicit = app
+		.world_mut()
+		.spawn((
+			AnimationSocketFollower::new(hero, "cuff").with_instance_path(Vec::<String>::new()).with_slot("armArt").with_z_offset(0.75),
+			Transform::default(),
+		))
+		.id();
+
+	app.update();
+
+	let mut ref_inst = ref_player.instance();
+	let mut rig = animation_bevy::RigInputs::default();
+	rig.skin = Some("day".into());
+	ref_inst.set_rig(&[], &rig).unwrap();
+	let ref_frame = ref_inst.sample("swing", 11000.0).unwrap();
+	let ref_tip_tf = animation_bevy::affine_to_bevy_transform(ref_frame.pose(&["sword"]).unwrap().transform("tip").unwrap().world, 0.0, false);
+	let expected_tip = hero_origin * (ref_tip_tf * Transform::from_translation(tip_offset));
+	let ref_cuff = ref_frame.root().slot("armArt").unwrap().surface_sockets[0].position;
+	let expected_cuff = hero_origin * Transform::from_xyz(ref_cuff.x as f32, ref_cuff.y as f32, 0.75);
+
+	for follower_entity in [tip_auto, tip_explicit] {
+		let actual = *app.world().get::<Transform>(follower_entity).unwrap();
+		assert!(actual.translation.distance(expected_tip.translation) < 1e-3, "tip mismatch: {actual:?} vs {expected_tip:?}");
+	}
+	for follower_entity in [cuff_auto, cuff_explicit] {
+		let actual = *app.world().get::<Transform>(follower_entity).unwrap();
+		assert!(actual.translation.distance(expected_cuff.translation) < 1e-3, "cuff mismatch: {actual:?} vs {expected_cuff:?}");
+	}
+
+	// Disable following on tip_auto, advance hero tick and move hero: tip_auto must stay frozen while tip_explicit follows.
+	let frozen_tf = *app.world().get::<Transform>(tip_auto).unwrap();
+	app.world_mut().get_mut::<AnimationSocketFollower>(tip_auto).unwrap().set_enabled(false);
+	app.world_mut().get_mut::<AnimationPlayer2d>(hero).unwrap().seek_tick(20000.0);
+	app.world_mut().get_mut::<Transform>(hero).unwrap().translation = Vec3::new(100.0, 25.0, 1.0);
+	app.update();
+
+	assert_eq!(*app.world().get::<Transform>(tip_auto).unwrap(), frozen_tf);
+	let updated_explicit = *app.world().get::<Transform>(tip_explicit).unwrap();
+	assert!(updated_explicit.translation.distance(frozen_tf.translation) > 10.0);
+
+	// Re-enable tip_auto: next update must snap it back to tip_explicit.
+	app.world_mut().get_mut::<AnimationSocketFollower>(tip_auto).unwrap().set_enabled(true);
+	app.update();
+	assert!(app.world().get::<Transform>(tip_auto).unwrap().translation.distance(updated_explicit.translation) < 1e-4);
+}
+
+#[test]
+fn looping_markers_fire_across_loop_boundaries_and_nonzero_steps_without_drop_or_duplicate() {
+	let mut doc: serde_json::Value = serde_json::from_slice(SWING_JSON).unwrap();
+	doc["definitions"][0]["clips"][0]["markers"] = json!([
+		{"time": 0, "name": "loop_start"},
+		{"time": 12000, "name": "mid_hit"},
+		{"time": 24000, "name": "loop_end"}
+	]);
+
+	let mut app = headless_app();
+	let compiled = CompiledAnimation::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap();
+	let shared = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(compiled);
+
+	let actor = app
+		.world_mut()
+		.spawn((
+			AnimationPlayer2d::new(shared, "swing").with_tick(11000.0).with_looping(true).with_paused(true),
+			AnimationPoseState::default(),
+		))
+		.id();
+
+	app.update();
+	assert!(drain_markers(&mut app).is_empty());
+
+	// 1) Cross mid_hit with a non-zero step (11000 -> 13000).
+	app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap().advance_ticks(2000.0);
+	app.update();
+	assert_eq!(
+		drain_markers(&mut app),
+		vec![AnimationMarkerEvent {
+			entity: actor,
+			clip: "swing".into(),
+			name: "mid_hit".into(),
+			tick: 12000,
+		}]
+	);
+
+	// 2) Jump near end (23000) without emitting, then step across the 24000 loop boundary (23000 -> 25000).
+	{
+		let mut p = app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap();
+		p.seek_tick(23000.0);
+		p.advance_ticks(2000.0);
+	}
+	app.update();
+	assert_eq!(
+		drain_markers(&mut app),
+		vec![
+			AnimationMarkerEvent {
+				entity: actor,
+				clip: "swing".into(),
+				name: "loop_end".into(),
+				tick: 24000,
+			},
+			AnimationMarkerEvent {
+				entity: actor,
+				clip: "swing".into(),
+				name: "loop_start".into(),
+				tick: 24000,
+			},
+		]
+	);
+
+	// 3) Next step (25000 -> 26000) must not re-fire loop_end or loop_start.
+	app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap().advance_ticks(1000.0);
+	app.update();
+	assert!(drain_markers(&mut app).is_empty());
+
+	// 4) Landing directly on the loop seam (47000 -> 48000), then stepping past (48000 -> 49000).
+	{
+		let mut p = app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap();
+		p.seek_tick(47000.0);
+		p.advance_ticks(1000.0);
+	}
+	app.update();
+	assert_eq!(
+		drain_markers(&mut app),
+		vec![
+			AnimationMarkerEvent {
+				entity: actor,
+				clip: "swing".into(),
+				name: "loop_end".into(),
+				tick: 48000,
+			},
+			AnimationMarkerEvent {
+				entity: actor,
+				clip: "swing".into(),
+				name: "loop_start".into(),
+				tick: 48000,
+			},
+		]
+	);
+	app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap().advance_ticks(1000.0);
+	app.update();
+	assert!(drain_markers(&mut app).is_empty());
+
+	// 5) Large multi-loop step (49000 -> 97000, crossing 2 full loops) emits every marker in order.
+	app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap().advance_ticks(48000.0);
+	app.update();
+	let names_and_ticks: Vec<(String, u64)> = drain_markers(&mut app).into_iter().map(|e| (e.name, e.tick)).collect();
+	assert_eq!(
+		names_and_ticks,
+		vec![
+			("mid_hit".into(), 60000),
+			("loop_end".into(), 72000),
+			("loop_start".into(), 72000),
+			("mid_hit".into(), 84000),
+			("loop_end".into(), 96000),
+			("loop_start".into(), 96000),
+		]
+	);
+}
+
+#[test]
+fn layered_tracks_blend_upper_and_lower_body_and_transition_weights_smoothly() {
+	let value = json!({
+		"version": 1,
+		"ticksPerSecond": 24000,
+		"root": "hero",
+		"definitions": [{
+			"id": "hero",
+			"joints": [
+				{"id": "leg"},
+				{"id": "arm"}
+			],
+			"clips": [
+				{
+					"name": "run",
+					"duration": 24000,
+					"samplers": [
+						{"input": "time", "keys": [0, 24000], "values": [1.0, 1.0], "interpolation": "linear"},
+						{"input": "time", "keys": [0, 24000], "values": [0.2, 0.2], "interpolation": "linear"}
+					],
+					"channels": [
+						{"target": "leg", "property": "rotation", "sampler": 0},
+						{"target": "arm", "property": "rotation", "sampler": 1}
+					]
+				},
+				{
+					"name": "swing",
+					"duration": 24000,
+					"samplers": [
+						{"input": "time", "keys": [0, 24000], "values": [1.2, 1.2], "interpolation": "linear"}
+					],
+					"channels": [
+						{"target": "arm", "property": "rotation", "sampler": 0}
+					],
+					"markers": [
+						{"time": 12000, "name": "slash"}
+					]
+				}
+			]
+		}]
+	});
+	let mut app = headless_app();
+	let compiled = CompiledAnimation::from_json_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+	let shared = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(compiled);
+
+	let upper = AnimationTrack::new("upper", "swing")
+		.with_mask(["arm"])
+		.with_weight(0.0)
+		.with_looping(true)
+		.with_tick(11000.0);
+	let player = AnimationPlayer2d::new(shared, "run").with_looping(true).with_track(upper);
+	let actor = app.world_mut().spawn((player, AnimationPoseState::default())).id();
+
+	// Initial update: weight = 0.0 -> pure run pose (leg = 1.0, arm = 0.2).
+	app.update();
+	let pose = app.world().get::<AnimationPoseState>(actor).unwrap().root().unwrap();
+	assert!((pose.transforms["leg"].local.rotation - 1.0).abs() < 1e-12);
+	assert!((pose.transforms["arm"].local.rotation - 0.2).abs() < 1e-12);
+
+	// Muted track crossing 12000 must not emit markers.
+	app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap().track_mut("upper").unwrap().advance_ticks(2000.0);
+	app.update();
+	assert!(drain_markers(&mut app).is_empty());
+
+	// Reset upper track to 11000 and fade weight 0.0 -> 1.0 over 0.4s.
+	{
+		let mut p = app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap();
+		p.track_mut("upper").unwrap().seek_tick(11000.0);
+		assert!(p.fade_track("upper", 1.0, 0.4));
+	}
+
+	// Step 0.2s via Bevy ManualDuration (dt = 0.2s -> ticks += 4800, upper weight -> 0.5, upper crosses 12000!).
+	app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(0.2)));
+	app.update();
+	{
+		let p = app.world().get::<AnimationPlayer2d>(actor).unwrap();
+		assert!((p.track("upper").unwrap().weight - 0.5).abs() < 1e-6);
+		let pose = app.world().get::<AnimationPoseState>(actor).unwrap().root().unwrap();
+		assert!((pose.transforms["leg"].local.rotation - 1.0).abs() < 1e-12, "lower body must remain pure run");
+		assert!((pose.transforms["arm"].local.rotation - 0.7).abs() < 1e-6, "upper body must be 50% blended");
+		assert_eq!(
+			drain_markers(&mut app),
+			vec![AnimationMarkerEvent {
+				entity: actor,
+				clip: "swing".into(),
+				name: "slash".into(),
+				tick: 12000,
+			}]
+		);
+	}
+
+	// Step another 0.2s -> upper weight reaches 1.0 (leg = 1.0, arm = 1.2).
+	app.update();
+	{
+		let p = app.world().get::<AnimationPlayer2d>(actor).unwrap();
+		assert!((p.track("upper").unwrap().weight - 1.0).abs() < 1e-6);
+		let pose = app.world().get::<AnimationPoseState>(actor).unwrap().root().unwrap();
+		assert!((pose.transforms["leg"].local.rotation - 1.0).abs() < 1e-12);
+		assert!((pose.transforms["arm"].local.rotation - 1.2).abs() < 1e-6);
+	}
+
+	// Fade back out over 0.2s -> returns smoothly to pure run (arm = 0.2).
+	assert!(app.world_mut().get_mut::<AnimationPlayer2d>(actor).unwrap().fade_track("upper", 0.0, 0.2));
+	app.update();
+	let pose = app.world().get::<AnimationPoseState>(actor).unwrap().root().unwrap();
+	assert!((pose.transforms["leg"].local.rotation - 1.0).abs() < 1e-12);
+	assert!((pose.transforms["arm"].local.rotation - 0.2).abs() < 1e-6);
+}
+
+#[test]
+fn reused_buffers_match_unreused_evaluation_across_frames_and_skin_swaps() {
+	let g2da = multi_instance_g2da_bytes();
+	let mut app_base = headless_app();
+	let mut app_opt = headless_app();
+	app_base.world_mut().resource_mut::<AnimationBevyConfig>().reuse_buffers = false;
+	app_opt.world_mut().resource_mut::<AnimationBevyConfig>().reuse_buffers = true;
+
+	let h_base = app_base
+		.world_mut()
+		.resource_mut::<Assets<CompiledAnimation>>()
+		.add(CompiledAnimation::from_binary_bytes(&g2da).unwrap());
+	let h_opt = app_opt
+		.world_mut()
+		.resource_mut::<Assets<CompiledAnimation>>()
+		.add(CompiledAnimation::from_binary_bytes(&g2da).unwrap());
+
+	let e_base = app_base
+		.world_mut()
+		.spawn((
+			AnimationPlayer2d::new(h_base, "swing").with_tick(11000.0).with_paused(true),
+			AnimationPoseState::default(),
+			AnimationMeshSlots::default(),
+		))
+		.id();
+	let e_opt = app_opt
+		.world_mut()
+		.spawn((
+			AnimationPlayer2d::new(h_opt, "swing").with_tick(11000.0).with_paused(true),
+			AnimationPoseState::default(),
+			AnimationMeshSlots::default(),
+		))
+		.id();
+
+	for (tick, skin) in [(11000.0, "day"), (12000.0, "night"), (13000.0, "day"), (14000.0, "night"), (20000.0, "day")] {
+		for (app, entity) in [(&mut app_base, e_base), (&mut app_opt, e_opt)] {
+			let mut p = app.world_mut().get_mut::<AnimationPlayer2d>(entity).unwrap();
+			p.seek_tick(tick);
+			p.rig_mut(&[]).skin = Some(skin.into());
+			app.update();
+		}
+
+		let s_base = app_base.world().get::<AnimationPoseState>(e_base).unwrap();
+		let s_opt = app_opt.world().get::<AnimationPoseState>(e_opt).unwrap();
+		assert_eq!(s_base.poses, s_opt.poses);
+		assert_eq!(s_base.slots, s_opt.slots);
+		assert_eq!(s_base.last_error, s_opt.last_error);
+
+		let m_base = app_base.world().get::<AnimationMeshSlots>(e_base).unwrap();
+		let m_opt = app_opt.world().get::<AnimationMeshSlots>(e_opt).unwrap();
+		assert_eq!(m_base.slots.len(), m_opt.slots.len());
+		for (key, b_base) in &m_base.slots {
+			let b_opt = &m_opt.slots[key];
+			assert_eq!(b_base.visible, b_opt.visible);
+			assert_eq!(b_base.mesh_mode, b_opt.mesh_mode);
+			assert_eq!(b_base.vertex_count, b_opt.vertex_count);
+			assert_eq!(b_base.triangle_count, b_opt.triangle_count);
+			let mesh_base = app_base.world().resource::<Assets<Mesh>>().get(&b_base.mesh).unwrap();
+			let mesh_opt = app_opt.world().resource::<Assets<Mesh>>().get(&b_opt.mesh).unwrap();
+			assert_eq!(mesh_base.attribute(Mesh::ATTRIBUTE_POSITION), mesh_opt.attribute(Mesh::ATTRIBUTE_POSITION));
+			assert_eq!(mesh_base.indices(), mesh_opt.indices());
+		}
 	}
 }
