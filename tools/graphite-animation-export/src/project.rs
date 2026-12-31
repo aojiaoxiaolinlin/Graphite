@@ -39,6 +39,9 @@ pub async fn build(animation: &Animation, doc: OpenedDocument) -> Result<asset::
 
 pub async fn build_with_report(animation: &Animation, mut doc: OpenedDocument) -> Result<(asset::Asset, ProceduralBakeReport)> {
 	animation.validate()?;
+	if let Some((id, _)) = animation.definitions.iter().find(|(_, definition)| definition.rig.has_advanced_bindings()) {
+		return Err(format!("{id:?}: G2DA v1 requires baking IK, skin swaps and motion layers into channels and exposures before export").into());
+	}
 	if animation.definitions.is_empty() {
 		return Err("no embedded definitions, supply a JSON animation manifest for a layered drawing".into());
 	}

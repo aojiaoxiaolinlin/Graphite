@@ -149,6 +149,15 @@ pub enum FrontendMessage {
 		#[serde(rename = "documentId")]
 		document_id: DocumentId,
 	},
+	UpdateAnimationView {
+		view: Box<crate::messages::animation::view::AnimationView>,
+	},
+	UpdateAnimationPlayhead {
+		#[serde(rename = "documentId")]
+		document_id: DocumentId,
+		#[cfg_attr(feature = "wasm", tsify(type = "bigint"))]
+		tick: u64,
+	},
 	UpdateGradientStopColorPickerPosition {
 		color: SRGBA8, // TODO: Color (without `none`) -> Color (with `none`)
 		position: (f64, f64),

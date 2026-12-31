@@ -1,5 +1,6 @@
 use crate::utility_functions::widgets::patch_layout;
 use graph_craft::document::NodeId;
+use graphite_editor::messages::animation::view::AnimationView;
 use graphite_editor::messages::frontend::FrontendMessage;
 use graphite_editor::messages::frontend::utility_types::{DocumentInfo, JoinStage};
 use graphite_editor::messages::layout::utility_types::layout_widget::{Layout, LayoutTarget, WidgetDiff};
@@ -25,6 +26,7 @@ static DEMO_ARTWORK: &[(&str, &[u8])] = &[
 #[derive(Default)]
 pub(crate) struct PortfolioStore {
 	pub documents: Vec<DocumentInfo>,
+	pub animation_views: HashMap<DocumentId, Box<AnimationView>>,
 	pub loading_documents: HashSet<DocumentId>,
 	pub joining_documents: HashMap<DocumentId, JoinStage>,
 	pub active_document_index: usize,
@@ -54,10 +56,19 @@ impl PortfolioStore {
 			FrontendMessage::UpdateOpenDocumentsList { open_documents, loading_documents } => {
 				let active_document_id = self.documents.get(self.active_document_index).map(|document| document.id);
 				self.documents = open_documents;
+				self.animation_views.retain(|id, _| self.documents.iter().any(|document| document.id == *id));
 				self.loading_documents = loading_documents.into_iter().collect();
 
 				let clamped = self.active_document_index.min(self.documents.len().saturating_sub(1));
 				self.active_document_index = self.documents.iter().position(|document| Some(document.id) == active_document_id).unwrap_or(clamped);
+			}
+			FrontendMessage::UpdateAnimationView { view } => {
+				self.animation_views.insert(view.document_id, view);
+			}
+			FrontendMessage::UpdateAnimationPlayhead { document_id, tick } => {
+				if let Some(view) = self.animation_views.get_mut(&document_id) {
+					view.tick = tick;
+				}
 			}
 			FrontendMessage::UpdateJoiningDocuments { joining_documents } => {
 				self.joining_documents = joining_documents.into_iter().map(|joining| (joining.document_id, joining.stage)).collect();
@@ -156,6 +167,41 @@ mod tests {
 			loading_documents: Vec::new(),
 		});
 		portfolio.active_document_index
+	}
+
+	#[test]
+	fn animation_messages_update_only_the_addressed_tab_and_keep_its_visible_rows() {
+		use graphite_editor::messages::animation::view::{AnimationViewOptions, TrackSummary};
+		let mut store = PortfolioStore::default();
+		listed(&mut store, &[1, 2]);
+		let round_trip = |message: FrontendMessage| serde_json::from_value(serde_json::to_value(message).unwrap()).unwrap();
+		for id in [1, 2] {
+			let view = AnimationView {
+				document_id: DocumentId(id),
+				timebase: Default::default(),
+				tick: 0,
+				options: AnimationViewOptions {
+					first_track: 1,
+					track_count: 1,
+					..Default::default()
+				},
+				total_tracks: 20,
+				tracks: vec![TrackSummary::Markers { count: 3 }],
+			};
+			assert!(store.apply(round_trip(FrontendMessage::UpdateAnimationView { view: Box::new(view) })).is_none());
+		}
+		let rows = store.animation_views[&DocumentId(2)].tracks.as_ptr();
+		store.apply(FrontendMessage::UpdateActiveDocument { document_id: DocumentId(2) });
+		store.apply(round_trip(FrontendMessage::UpdateAnimationPlayhead {
+			document_id: DocumentId(2),
+			tick: u64::MAX,
+		}));
+		let view = &store.animation_views[&DocumentId(2)];
+		assert_eq!(view.tracks.as_ptr(), rows);
+		assert_eq!(view.tick, u64::MAX);
+		assert_eq!(store.animation_views[&DocumentId(1)].tick, 0);
+		listed(&mut store, &[1]);
+		assert!(!store.animation_views.contains_key(&DocumentId(2)));
 	}
 
 	#[test]

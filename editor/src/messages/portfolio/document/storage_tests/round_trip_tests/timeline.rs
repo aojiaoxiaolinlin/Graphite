@@ -78,6 +78,36 @@ async fn swing_during_playback_seeks_reverse_and_reopen_matches_the_player() {
 }
 
 #[tokio::test]
+async fn animation_wire_edits_share_the_lock_replay_cache_and_one_undo_step() {
+	use crate::messages::animation::request::AnimationRequest;
+	let mut editor = open_project(SWING.to_vec());
+	editor.dispatch(AnimationMessage::SubscribeView);
+	let before = editor.active_document().animation.clone();
+	let snapshot = editor.editor.read_timeline().unwrap();
+	let args = json!({
+		"documentId":snapshot.document_id,"revision":snapshot.revision,"requestId":"redraw-12",
+		"operations":[
+			{"op":"setOverrides","instanceId":10,"parameters":{"wind":0.25}},
+			{"op":"redrawFrame","clipId":101,"tick":12000,"slot":"armArt","attachment":"redrawn"}
+		]
+	});
+	let AnimationRequest::EditTimeline(mut request) = AnimationRequest::parse("edit_timeline", args).unwrap() else { unreachable!() };
+	editor.dispatch(DocumentMessage::StartTransaction);
+	assert_eq!(editor.editor.edit_timeline(&request).unwrap_err().code(), "Busy");
+	editor.dispatch(DocumentMessage::AbortTransaction);
+	let (messages, first) = editor.editor.edit_timeline(&request).unwrap();
+	assert!(!first.replayed);
+	assert!(messages.iter().any(|message| matches!(message, FrontendMessage::UpdateAnimationView { .. })));
+	let (messages, replay) = editor.editor.edit_timeline(&request).unwrap();
+	assert!(replay.replayed && messages.is_empty());
+	assert_eq!(replay.revision, first.revision);
+	request.request_id = Some("fresh".into());
+	assert_eq!(editor.editor.edit_timeline(&request).unwrap_err().code(), "StaleDocument");
+	editor.handle_message(DocumentMessage::Undo).await;
+	assert_eq!(editor.active_document().animation, before);
+}
+
+#[tokio::test]
 async fn independent_inputs_offset_and_single_frame_undo_survive_both_formats() {
 	let mut editor = open_project(SWING.to_vec());
 	let left = sample(&editor, 10, Some(12000));

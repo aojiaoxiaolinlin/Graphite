@@ -104,6 +104,54 @@ impl Rig {
 				deformation.validate(id, self.joints.len())?;
 			}
 		}
+		let mut tips = BTreeSet::new();
+		for ik in &self.two_bone_ik {
+			unique(&mut tips, "IK tip", &ik.tip)?;
+			for (parent, child) in [(&ik.root, &ik.mid), (&ik.mid, &ik.tip)] {
+				if !self.joints.iter().any(|j| j.id == *child && j.parent.as_ref() == Some(parent) && j.rest.translation != [0.; 2]) {
+					return Err(Error::reference("IK bone", child));
+				}
+			}
+			self.scalar(&ik.target.x)?;
+			self.scalar(&ik.target.y)?;
+			if ik.target.x == ik.target.y {
+				return Err(Error::Duplicate {
+					kind: "IK target axis",
+					id: ik.target.x.clone(),
+				});
+			}
+		}
+		for (name, mappings) in &self.skins {
+			if name.trim().is_empty() || mappings.is_empty() {
+				return Err(Error::reference("skin", name));
+			}
+			for (slot, attachment) in mappings {
+				let slot = self.slots.iter().find(|s| s.id == *slot).ok_or_else(|| Error::reference("skin slot", slot))?;
+				slot.validate_attachment(Some(attachment))?;
+			}
+		}
+		Ok(())
+	}
+
+	fn validate_layers(&self, definition: DefinitionId, clips: &BTreeMap<ClipId, Clip>) -> Result<(), Error> {
+		let mut layers = BTreeSet::new();
+		for layer in &self.layers {
+			unique(&mut layers, "motion layer", &layer.id)?;
+			if clips.get(&layer.clip_id).is_none_or(|clip| clip.definition_id != definition) {
+				return Err(Error::reference("motion layer clip", layer.clip_id.0));
+			}
+			if !(0.0..=1.).contains(&layer.weight) {
+				return Err(Error::LayerWeight(layer.id.clone()));
+			}
+			if layer.mask.is_empty() {
+				return Err(Error::reference("joint mask", &layer.id));
+			}
+			let mut mask = BTreeSet::new();
+			for joint in &layer.mask {
+				unique(&mut mask, "masked joint", joint)?;
+				self.check_joint(Some(joint))?;
+			}
+		}
 		Ok(())
 	}
 }
@@ -187,6 +235,7 @@ impl Animation {
 	pub(in crate::animation) fn validate_timelines(&self) -> Result<(), Error> {
 		for (&id, definition) in &self.definitions {
 			definition.rig.validate(id)?;
+			definition.rig.validate_layers(id, &self.clips)?;
 		}
 		for (&id, clip) in &self.clips {
 			let rig = &self.definitions[&clip.definition_id].rig;

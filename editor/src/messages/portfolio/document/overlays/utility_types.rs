@@ -34,6 +34,23 @@ use vello_gpu::peniko;
 
 pub type OverlayProvider = fn(OverlayContext) -> Message;
 
+/// Per-placement overlay samples for the viewport provider. Geometry stays in document space
+/// until draw time so pan and zoom use the current DocumentView. Never part of the timeline delta.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationOverlay {
+	pub instance_path: Vec<document_format::animation::InstanceId>,
+	pub tick: u64,
+	pub elements: Vec<AnimationOverlayElement>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnimationOverlayElement {
+	OnionContour { frame_offset: i16, opacity: f32, path: BezPath },
+	Joint { id: String, position: DVec2 },
+	Socket { id: String, position: DVec2 },
+	ActiveSlot { id: String, corners: [DVec2; 4] },
+}
+
 pub fn empty_provider() -> OverlayProvider {
 	|_| Message::NoOp
 }

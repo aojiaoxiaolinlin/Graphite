@@ -1,5 +1,7 @@
 mod animation_message;
 mod animation_message_handler;
+pub mod request;
+pub mod view;
 
 #[doc(inline)]
 pub use animation_message::{AnimationMessage, AnimationMessageDiscriminant};

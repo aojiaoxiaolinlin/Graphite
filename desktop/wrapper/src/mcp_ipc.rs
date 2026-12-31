@@ -8,6 +8,7 @@ use super::DesktopWrapperMessageDispatcher;
 use super::intercept_frontend_message::intercept_frontend_message;
 use super::messages::DesktopFrontendMessage;
 use glam::DVec2;
+use graphite_editor::messages::animation::request::AnimationRequest;
 use graphite_editor::messages::input_mapper::utility_types::keyboard::ModifierKeys;
 use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPointerState, MouseKeys};
 use graphite_editor::messages::prelude::*;
@@ -24,6 +25,12 @@ use std::path::PathBuf;
 pub struct IpcError {
 	pub code: String,
 	pub message: String,
+}
+
+/// Phase 0 wire validation for the future animation dispatcher. Writes use the existing
+/// WaitOutcome path and selection errors (including Busy and StaleDocument).
+pub fn parse_animation_request(method: &str, params: Value) -> Result<AnimationRequest, IpcError> {
+	AnimationRequest::parse(method, params).map_err(IpcError::invalid_params)
 }
 
 impl IpcError {

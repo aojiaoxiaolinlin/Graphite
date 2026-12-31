@@ -5,6 +5,11 @@ use document_format::animation::FrameRate;
 #[impl_message(Message, Animation)]
 #[derive(PartialEq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum AnimationMessage {
+	// Opt in once per frontend connection, including when rebuilding the UI after a restart.
+	SubscribeView,
+	// View-only changes never enter document history. Ignore commands from a tab that just lost focus.
+	SetView { document_id: DocumentId, options: super::view::AnimationViewOptions },
+	RefreshView,
 	ToggleLivePreview,
 	EnableLivePreview,
 	DisableLivePreview,

@@ -3,6 +3,10 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
+mod animation;
+pub use animation::animation_tools;
+pub use graphite_editor::messages::animation::request::AnimationRequest;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDefinition {
