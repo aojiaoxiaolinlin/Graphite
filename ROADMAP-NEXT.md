@@ -1,67 +1,72 @@
 # Graphite 近期开发路线
 
-**下一个里程碑是把桌面动画工作台打磨成“开箱可日常中文创作”的实用工具：** 画师在中文界面中流畅使用压感手绘、洋葱皮、视口骨骼/IK 操纵杆与时间轴曲线编辑器创作角色，配合 AI 同画布修帧，并一键导出 G2DA 资产或离线图像序列。
+**下一个里程碑是完成“专业二维动画工作台”的视觉交互改版，并收拢上一轮剩余的视口骨骼/IK 操纵杆、离线序列导出与曲线编辑器，交付开箱可日常中文创作的桌面工具：** 画师打开双角色工程后，能直接定位当前帧、看清编辑路径与共享实例影响范围，在中文工作台内完成压感修帧、视口 IK 摆姿、曲线微调与 AI 同画布协作，并一键导出 G2DA 或离线图像序列。
 
-2026-12-31 按 `develop@0ec6f23dd` 核对进度。上一阶段（PR #20 ~ #28，AOJIAO-20 ~ AOJIAO-28）已完成 egui 时间轴/元件库面板、视口洋葱皮与绑定覆盖层、MCP 动画协作、2-bone IK/换装/分层混合、矢量交点切割与共享边界，并完成了 egui 交互负载实测与 GPUI 评估决策（结论：**继续深耕 egui**，时间轴面板 P95 `< 1 ms`，瓶颈位于画布求值与共享图形队列）。以下为下一阶段计划，完成一轮集成后追加到实施记录，再滚动更新本页。[长期路线与设计原稿](ROADMAP.md) · [实施记录](PROGRESS.md)
+2026-12-31 按 `develop@314f350d6` 核对进度。截至目前（PR #20 ~ #31），已完成 egui 时间轴/元件库面板、视口洋葱皮与绑定覆盖层、MCP 动画协作、2-bone IK/换装/分层混合、矢量交点切割、egui 负载评估决策（**继续深耕 egui**），以及上一轮的前三项交付：**PR #29**（桌面打磨基础契约）、**PR #30**（CJK 系统字体回退、winit/egui IME 与中/英切换）和 **PR #31**（压感预览局部失效、洋葱皮相邻帧轮廓缓存与共享队列优化）。
+
+为避免 `feature/curve-editor` 在旧时间轴样式上重复返工，本页将上一轮尚未完成的三项任务（`rig-gizmos`、`sequence-export`、`curve-editor`）与已评审通过的 [桌面动画工作台设计](DESKTOP-UI-DESIGN.md) 合并为**两波并行 + 第 3 波统一集成**。[长期路线与设计原稿](ROADMAP.md) · [工作台设计评审](DESKTOP-UI-DESIGN.md) · [实施记录](PROGRESS.md)
 
 ## 从哪里开始
 
-| 已有能力 | 下一步要接通的部分 |
+| 已有能力（截至 `develop@314f350d6`） | 下一步要接通的部分 |
 | --- | --- |
-| egui 桌面端已具备时间轴、元件库、洋葱皮、骨骼显示与 `Export G2DA…`，且实测证实 egui 布局并非瓶颈 | 补齐 CJK 字体回退、中文输入法（IME）与中/英界面切换，并沉淀统一的设计 Token 与通用组件样式。[主题与字体](desktop/ui-egui/src/theme.rs) · [桌面输入](desktop/src/input.rs) |
-| AOJIAO-28 压测脚本已能端到端量化压感落笔、时间轴拖动与并发 MCP 的延迟、帧间隔与队列阻塞 | 针对实测瓶颈优化：落笔局部失效、洋葱皮相邻帧轮廓缓存、合并未呈现播放头刷新、减少共享 wgpu 队列重复提交。[压测脚本](tools/graphite-mcp/tests/egui_interaction_bench.py) · [共享队列](libraries/wgpu-sync/src/lib.rs) |
-| 视口覆盖层已能绘制骨骼、挂点与插槽，内核与 Bevy 已支持 2-bone IK、换装与分层混合 | 在画布中提供可拖拽的骨骼/IK 目标操纵杆，让画师直接在视口摆姿势并打关键帧。[绑定覆盖层](editor/src/messages/portfolio/document/overlays/animation_overlays.rs) |
-| 时间轴已支持精确 tick 拖动、嵌套子轨道与曝光区间编辑 | 在时间轴内补充曲线/缓动编辑器（可视化拖动贝塞尔控制柄）与一键导出 PNG 序列/雪碧图入口。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) |
+| PR #29 / #30 已落地 IME 预编辑与提交桥接、系统 CJK 字体回退、中/英界面切换与偏好持久化，PR #31 已落地压感局部失效与洋葱皮缓存 | 在现有 `theme.rs` 与 `i18n.rs` 上演进统一的设计系统（语义色、等宽数字角色、原创图标、基础控件与工作区预设），保留 CJK 回退链与中英切换。[主题与字体](desktop/ui-egui/src/theme.rs) · [国际化](desktop/ui-egui/src/i18n.rs) |
+| 视口覆盖层已能绘制骨骼、挂点与插槽，PR #29 已合入关节旋转与 IK 目标的拖动事务契约 | 落地视口可拖拽的骨骼/IK 目标操纵杆，让画师直接在画布摆姿势并松手单步提交关键帧。[绑定覆盖层](editor/src/messages/portfolio/document/overlays/animation_overlays.rs) · [拖动契约](editor/src/messages/animation/contract.rs) |
+| 时间轴已支持精确 tick 拖动、嵌套子轨道、曝光区间编辑与 `Export G2DA…` | 先补齐离线 PNG/SVG 序列导出管线；待设计系统落地后，统一改版时间轴/元件库并接入曲线/缓动编辑器。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) · [元件面板](desktop/ui-egui/src/components/panels/symbols.rs) |
+| 桌面端已具备本地 MCP IPC 与共享文档历史事务 | 在新版工作台中提供跨工作区按需展开的 AI 协作面板，直观呈现修改范围、补间候选预览与确认/撤销。[桌面 IPC](desktop/src/mcp_ipc.rs) |
 
-## Phase 0 基础契约 PR
+## 第 1 波并行开发（立即启动，基于 `fork/develop @ 314f350d6`）
 
-**先向 `develop` 合入一个轻量契约 PR，再并行切出各功能分支。** 建议使用 `feature/desktop-polish-contract`，只约定跨模块接口与缓存键，不实现具体面板或优化逻辑。
+本波三条分支文件边界清晰，不依赖新版主窗口布局，可并行推进；同时完成面向第 2 波的上游移植门禁评估。
 
-| 交付 | 合入前验证 |
-| --- | --- |
-| `desktop` → `egui` 的 IME 预编辑/提交事件桥接接口与轻量级 `i18n` 文案查找接口（支持 `zh-CN` / `en-US` 运行时切换） | `desktop` 与 `desktop/ui-egui` 单测验证 IME 组合态透传与缺失词条回退英文，零破坏现有快捷键 |
-| 视口绑定操纵杆（关节旋转、IK 目标拖拽）与曲线编辑器所需的增量消息定义 | 复用既有 `documentId` + `revision` 与单步撤销事务，保持 `editor` 与 `desktop/ui-egui` 编译及既有测试通过 |
-| 洋葱皮轮廓缓存键与视口局部失效标记约定（按图层版本、姿势与视图参数判定失效） | 单测覆盖缓存命中、切帧失效与缩放/平移同步 |
+| 建议分支 | 来源 | 首个可交付结果 | 验收方式 |
+| --- | --- | --- | --- |
+| `feature/rig-gizmos` | 上一轮续做 | 视口骨骼/IK 交互操纵杆：在画布直接选中并拖拽关节角度或 2-bone IK 目标点，实时驱动蒙皮变形与洋葱皮预览，松手单步写入关键帧（复用 PR #29 事务契约） | 打开 `run-swing` 工程，在视口拖动 IK 目标摆出新挥剑姿势并松手，自动写入当前 tick 关键帧；一次撤销恢复原姿势；导出 G2DA 在 Bevy 中与视口一致。[绑定覆盖层](editor/src/messages/portfolio/document/overlays/animation_overlays.rs) |
+| `feature/sequence-export` | 上一轮续做 | 离线 PNG 序列与 SVG 序列导出管线（支持帧范围、分辨率缩放与透明背景），对照上游 PR #5341 交互参数；先在时间轴挂轻量入口，后续并入导出工作区 | 导出 `swing` 第 11~14 帧 PNG/SVG 序列，与 `animation-render` 离线渲染逐帧核对尺寸、曝光切换与透明通道；取消或路径非法时给出明确提示。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) |
+| `feature/design-system` | 工作台第 1～2 周 | **第 1 周**：用双角色挥剑工程完成视觉稿与 egui 播放栏/轨道/元件行原型评审，核查 `AnimationPanelState` 是否完整覆盖顶部面包屑字段。<br>**第 2 周**：在 PR #30 的 `theme.rs` / `i18n.rs` 上沉淀语义颜色、间距、等宽数字字体角色、原创 SVG 图标（复用 `icons.rs`）与基础控件规范 | 画师在原型中能独立说明“当前帧、编辑路径与受影响角色”；中英混排、100%–200% 缩放与窄窗口无方块字、无数字跳动、无截断；`egui_kittest` 覆盖控件状态与布局。[主题](desktop/ui-egui/src/theme.rs) · [图标](desktop/ui-egui/src/icons.rs) |
 
-## 第一轮并行开发
+**第 1 → 第 2 波门禁（上游移植决策）：** 在第 1 周原型评审后、启动第 2 波主窗口改造前，核对上游 PR #5340（移除 CEF、默认使用 egui）与 PR #5314（IME 与文本工具修复），决定先移植还是延后，避免在旧兼容壳与 `input.rs` 上叠加冲突。
 
-各分支均可在 Phase 0 合入后并行推进，彼此文件边界清晰。
+## 第 2 波并行开发（待 `feature/design-system` 合入后切出）
+
+全部基于新版设计系统落地，严格遵守 [工作台设计边界](DESKTOP-UI-DESIGN.md#实施边界)：通用面板不重写 `editor` 动态 `Layout` 结构，仅统一 egui 渲染表现。
 
 | 建议分支 | 首个可交付结果 | 验收方式 |
 | --- | --- | --- |
-| `feature/cjk-ime-i18n` | CJK 系统字体回退链、winit/egui 中文输入法（IME）支持，以及核心界面中文化（菜单栏、工具栏、图层/属性/历史、时间轴、元件库与导出弹窗），支持中/英切换 | 在中文图层名、中文元件名、中文时间轴标记与画布文本中均无方块缺字；在重命名与文本工具中正常使用中文输入法上屏；切换中/英文即时生效且重开保留偏好。[字体与主题](desktop/ui-egui/src/theme.rs) · [输入路由](desktop/src/input.rs) |
-| `feature/viewport-perf` | 落地 AOJIAO-28 识别的性能优化：落笔预览局部失效、洋葱皮相邻帧轮廓缓存、合并未呈现播放头刷新、减少共享 wgpu 队列重复提交 | 运行同一套 `egui_interaction_bench.py` 三轮压测，对比 AOJIAO-28 基线：三项交互输入 P95 延迟与 `>25 ms` 帧间隔数显著下降，所有功能断言与 653 项回归全过。[压测脚本](tools/graphite-mcp/tests/egui_interaction_bench.py) · [桌面调度](desktop/src/app.rs) |
-| `feature/rig-gizmos` | 视口骨骼/IK 交互操纵杆：在画布直接选中并拖拽关节角度或 2-bone IK 目标点，实时驱动蒙皮变形与洋葱皮预览，松手写入关键帧 | 打开 `run-swing` 工程，在视口拖动 IK 目标点摆出新挥剑姿势并松手，自动写入当前 tick 关键帧；一次撤销恢复原姿势；导出 G2DA 在 Bevy 中与视口一致。[绑定覆盖层](editor/src/messages/portfolio/document/overlays/animation_overlays.rs) |
-| `feature/curve-editor` | 时间轴曲线编辑器与 egui 面板样式统一：支持展开连续通道查看/拖拽 `hold` / `linear` / `cubic_bezier` 关键帧与控制柄，同时在 `theme.rs` 沉淀设计 Token 与通用控件封装 | 在时间轴拖动 `arm` 旋转曲线的贝塞尔控制柄，视口与导出 G2DA 的亚刻度采样即时响应；撤销/重做与保存重开一致；`egui_kittest` 覆盖曲线拖拽与面板布局。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) · [元件面板](desktop/ui-egui/src/components/panels/symbols.rs) |
-| `feature/sequence-export` | 桌面端一键导出离线 PNG 序列与 SVG 序列（支持帧范围、分辨率缩放与透明背景），与现有 `Export G2DA…` 并列 | 从时间轴导出 `swing` 第 11~14 帧 PNG/SVG 序列，与 `animation-render` 离线渲染逐帧核对尺寸、曝光切换与透明通道，取消或路径非法时给出明确提示。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) |
+| `feature/desktop-workspace` | 主窗口框架、顶部“元件路径 + 共享实例数 + 覆盖状态”面包屑（直接消费 `AnimationPanelState`）、面板停靠恢复与工作区预设（首批落地 **绘制** 与 **动画** 两种预设） | 旧用户布局可恢复，切换绘制/动画工作区保留画布视点、当前帧、选区与编辑路径；100%–200% 高 DPI 缩放与窗口拖动正常。[布局模型](editor/src/messages/portfolio/utility_types.rs) · [主窗口](desktop/ui-egui/src/components/window/main_window.rs) |
+| `feature/animation-workbench` | 基于新设计系统统一改版时间轴、元件库、播放栏、曝光区间与嵌套子轨道，并向曲线编辑器暴露统一的时间映射与轨道选区接口 | 在双角色 `swing` 工程中定位第 12 帧、区分共享定义与实例覆盖、编辑曝光与子轨道后撤销/重开一致；`egui_kittest` 覆盖命中与中英文关键截图。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) · [元件面板](desktop/ui-egui/src/components/panels/symbols.rs) |
+| `feature/curve-editor` | **上一轮续做（卸下公共样式职责）**：直接复用新设计系统与时间轴视图，支持展开连续通道查看/拖拽 `hold` / `linear` / `cubic_bezier` 关键帧与贝塞尔控制柄 | 在时间轴拖动 `arm` 旋转曲线控制柄，视口与导出 G2DA 的亚刻度采样即时响应；撤销/重做与保存重开一致；`egui_kittest` 覆盖曲线拖拽。[时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) |
+| `feature/ai-workbench` | 跨工作区按需展开的 AI 协作面板：展示 AI 修改范围、补间候选预览、接受/拒绝与历史定位，沿用桌面 MCP IPC 与 `Busy` / `StaleDocument` 事务契约 | 拖动期间 AI 写入返回 `Busy`，过期版本返回 `StaleDocument` 且新增零条历史；接受候选一次写入历史，桌面撤销与 MCP 重做一致。[桌面协作测试](tools/graphite-mcp/tests/e2e_desktop_ipc.py) |
 
-## 第二轮集成
+## 第 3 波：全链路集成与基线收尾
 
-1. **完整中文桌面动画工作流联调。** 切换至中文界面，新建/打开双角色工程，用中文输入法命名元件与标记，在洋葱皮下压感重画一帧、用视口 IK 操纵杆调整姿势、在曲线编辑器微调缓动，同时经 MCP 协同修改局部样式，最终一键导出 G2DA 与 PNG 序列并在 Bevy 中核对。
-2. **软硬件环境性能复测。** 用 `egui_interaction_bench.py` 在当前环境与硬件加速桌面环境分别复测，记录优化前后的输入 P50/P95/P99、视口求值耗时、共享队列等待占比与 RSS，更新到 [PROGRESS.md](PROGRESS.md)。
-3. **整理实施记录基线。** 在 [PROGRESS.md](PROGRESS.md) 补齐 PR #20 ~ #28 及本阶段各 PR 的基线索引与验证命令。
+1. **完整中文桌面动画工作流联调。** 在中文新版工作台中打开双角色工程，使用 IME 命名元件与标记，验证顶部路径与共享定义/实例覆盖提示，在洋葱皮下压感重画一帧、用视口 IK 操纵杆摆姿、在曲线编辑器微调缓动、通过 AI 协作面板预览并接受一次局部修改，最后一键导出 G2DA 与 PNG/SVG 序列并在 Bevy 中核对。
+2. **软硬件环境性能复测。** 用 `egui_interaction_bench.py` 对比改版前后与 PR #31 优化效果（每类负载 3 轮），记录输入 P50/P95/P99、`>25 ms` 呈现间隔数、已呈现输入占比、面板耗时、共享队列等待与 RSS，分别建立软件渲染与硬件加速对照。
+3. **整理实施记录基线。** 在 [PROGRESS.md](PROGRESS.md) 补齐 PR #20 ~ #31 及本阶段各 PR 的基线索引、验收结果与复现命令，再滚动更新本页。
 
 ## 共同验收场景
 
-在保留既有双角色 `swing` / `run-swing` 跨端验收（[acceptance.py](animation-bevy/acceptance.py)）零退化前提下，新增以下四项验收：
+在保留既有双角色 `swing` / `run-swing` 跨端验收（[acceptance.py](animation-bevy/acceptance.py)）零退化前提下，统一核对以下五项验收：
 
 | 场景 | 预期结果 |
 | --- | --- |
-| 中文显示、输入与界面切换 | 切换为简体中文后，主菜单、工具栏与时间轴/元件库全部中文显示无截断、无方块字；使用 IME 输入中文图层名、元件名与时间标记，保存重开与 MCP 读取完全一致 |
-| 压感、洋葱皮与时间轴性能回归 | 运行 `egui_interaction_bench.py`（三类负载各 3 轮），洋葱皮轮廓缓存生效、未呈现播放头合并生效，输入延迟 P95 与掉帧数较 `develop@0ec6f23dd` 基线可量化改善 |
-| 视口 IK 摆姿 + 曲线缓动 + 跨端导出 | 在视口拖动 IK 目标并调整贝塞尔缓动曲线后，一次撤销/重做准确复原；点击 `Export G2DA…` 导出后，编辑器、Player 与 Bevy 剑尖及轮廓误差仍严格 `< 0.5 px` |
-| 离线序列导出一致性 | 从桌面导出指定帧范围的 PNG 与 SVG 序列，曝光换画、遮挡顺序与 `animation-render` 离线结果一致 |
+| 范围辨识与工作区体验 | 画师打开双角色工程后能独立判断当前帧、编辑路径、共享定义与实例覆盖；切换绘制/动画工作区保留视点与选区，旧布局可恢复 |
+| 中文显示、输入与高 DPI | 中英切换即时生效且重开保留；IME 命名图层、元件、标记及编辑画布文字无方块字、无数字抖动、无截断；100%–200% 缩放清晰 |
+| 压感、洋葱皮与时间轴性能回归 | 运行 `egui_interaction_bench.py`（三类负载各 3 轮），验证 PR #31 优化与新版工作台无性能退化，输入延迟 P95 与掉帧数较 `develop@0ec6f23dd` 持续改善 |
+| 视口 IK 摆姿 + 曲线缓动 + AI 协作 | 视口拖拽 IK 与曲线控制柄预览连续、松手单步提交、一次撤销复原；AI 协作 `Busy`/`StaleDocument` 与幂等重放行为准确；导出 G2DA 后跨端误差仍严格 `< 0.5 px` |
+| 离线序列导出一致性 | 导出指定帧范围的 PNG 与 SVG 序列，帧范围、尺寸、曝光换画、遮挡顺序与透明通道与 `animation-render` 离线结果一致 |
 
 ## 分支与工作目录
 
 `origin` 指向 Graphite 官方仓库，`fork` 指向本项目。`master` 跟踪上游，`develop` 汇集已验收功能。功能、修复、实验和发布准备分别使用 `feature/*`、`fix/*`、`experiment/*` 和 `release/*`。现有 `agent/*` 任务分支也可直接向 `develop` 提交 PR。
 
-Phase 0 契约合入 `fork/develop` 后，各并行任务从同一合入提交起步，使用独立 Git worktree 和独立的 `CARGO_TARGET_DIR`（主工作区、运行时、`animation-bevy` 分别隔离缓存），避免构建锁等待。
+各波并行任务从对应 `fork/develop` 提交起步，使用独立 Git worktree 和独立的 `CARGO_TARGET_DIR`（主工作区、运行时、`animation-bevy` 分别隔离缓存），合入后及时清理临时 worktree 缓存目录，避免磁盘膨胀。
 
 ```sh
 git fetch fork develop
-git worktree add --no-track -b feature/cjk-ime-i18n ../Graphite-CjkI18n fork/develop
-git worktree add --no-track -b feature/viewport-perf ../Graphite-ViewportPerf fork/develop
+git worktree add --no-track -b feature/rig-gizmos ../Graphite-RigGizmos fork/develop
+git worktree add --no-track -b feature/sequence-export ../Graphite-SequenceExport fork/develop
+git worktree add --no-track -b feature/design-system ../Graphite-DesignSystem fork/develop
 ```
 
 日常回归基线（合入 `develop` 前按涉及范围运行）：
