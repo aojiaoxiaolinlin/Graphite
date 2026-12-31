@@ -1,5 +1,5 @@
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use graphite_desktop_ui_types::{AiCandidateStatus, AiWorkbenchAction, AiWorkbenchSnapshot};
+use graphite_desktop_ui_types::{AiCandidate, AiCandidateStatus, AiWorkbenchAction, AiWorkbenchSnapshot};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -40,33 +40,27 @@ impl AiWorkbenchStore {
 		self.pending_actions.push(AiWorkbenchAction::ClearActivities);
 	}
 
-	pub(crate) fn preview_texture(&mut self, ctx: &Context, candidate_id: &str) -> Option<TextureHandle> {
-		if let Some(existing) = self.preview_textures.get(candidate_id) {
-			return Some(existing.clone());
-		}
-		let png_bytes = self
-			.snapshot
-			.candidates
-			.iter()
-			.find(|candidate| candidate.id == candidate_id)
-			.and_then(|candidate| candidate.preview_png.as_deref())?;
-		let decoded = image::load_from_memory(png_bytes).ok()?.to_rgba8();
-		let size = [decoded.width() as usize, decoded.height() as usize];
-		let color_image = ColorImage::from_rgba_unmultiplied(size, decoded.as_raw());
-		let texture = ctx.load_texture(format!("ai-candidate-preview-{candidate_id}"), color_image, TextureOptions::LINEAR);
-		self.preview_textures.insert(candidate_id.to_string(), texture.clone());
-		Some(texture)
+	/// Borrow the candidate payloads while populating the separate texture cache.
+	pub(crate) fn candidates<'a>(&'a mut self, ctx: &'a Context) -> impl Iterator<Item = (&'a AiCandidate, bool, Option<TextureHandle>)> {
+		let revision = self.snapshot.active_revision.as_deref();
+		let textures = &mut self.preview_textures;
+		self.snapshot.candidates.iter().map(move |candidate| {
+			let stale =
+				candidate.status == AiCandidateStatus::Stale || (candidate.status == AiCandidateStatus::Pending && revision.is_some_and(|active| !active.is_empty() && active != candidate.revision));
+			let texture = preview_texture(textures, ctx, candidate);
+			(candidate, stale, texture)
+		})
 	}
+}
 
-	/// Whether the candidate's target revision still matches the live document revision.
-	pub(crate) fn candidate_is_stale(&self, candidate_id: &str) -> bool {
-		let Some(candidate) = self.snapshot.candidates.iter().find(|candidate| candidate.id == candidate_id) else {
-			return false;
-		};
-		if candidate.status == AiCandidateStatus::Stale {
-			return true;
-		}
-		candidate.status == AiCandidateStatus::Pending
-			&& self.snapshot.active_revision.as_deref().is_some_and(|active| !active.is_empty() && active != candidate.revision)
+fn preview_texture(textures: &mut HashMap<String, TextureHandle>, ctx: &Context, candidate: &AiCandidate) -> Option<TextureHandle> {
+	if let Some(existing) = textures.get(&candidate.id) {
+		return Some(existing.clone());
 	}
+	let decoded = image::load_from_memory(candidate.preview_png.as_deref()?).ok()?.to_rgba8();
+	let size = [decoded.width() as usize, decoded.height() as usize];
+	let color_image = ColorImage::from_rgba_unmultiplied(size, decoded.as_raw());
+	let texture = ctx.load_texture(format!("ai-candidate-preview-{}", candidate.id), color_image, TextureOptions::LINEAR);
+	textures.insert(candidate.id.clone(), texture.clone());
+	Some(texture)
 }

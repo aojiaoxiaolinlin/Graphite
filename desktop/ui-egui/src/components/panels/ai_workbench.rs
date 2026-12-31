@@ -2,7 +2,7 @@ use crate::components::editor::Cx;
 use crate::i18n::{Locale, context_locale, translate};
 use crate::theme::{controls, tokens, with_alpha};
 use egui::{Align2, Color32, CornerRadius, FontId, Frame, Id, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-use graphite_desktop_ui_types::{AiActivityEntry, AiCandidate, AiCandidateStatus, AiConnectionState, AiGuardOutcome, AiScopeSummary};
+use graphite_desktop_ui_types::{AiCandidateStatus, AiConnectionState, AiGuardOutcome, AiScopeSummary};
 use graphite_editor::messages::portfolio::utility_types::PanelType;
 use graphite_editor::messages::prelude::DocumentMessage;
 use graphite_wasm_wrapper::EditorCommand;
@@ -185,10 +185,9 @@ fn show_status_section(ui: &mut Ui, cx: &Cx, locale: Locale) {
 
 fn show_candidates_section(ui: &mut Ui, cx: &mut Cx, locale: Locale, ticks_per_frame: Option<u32>) {
 	show_section_title(ui, translate(locale, "ai.candidates.section"));
-	let candidates: Vec<AiCandidate> = cx.stores.ai_workbench.snapshot.candidates.clone();
 	let editor_busy = cx.stores.ai_workbench.snapshot.editor_busy;
 
-	if candidates.is_empty() {
+	if cx.stores.ai_workbench.snapshot.candidates.is_empty() {
 		controls::group(ui, tokens::SURFACE_ROW_ALT, |ui| {
 			ui.label(RichText::new(translate(locale, "ai.candidates.empty")).size(tokens::FONT_SM).color(tokens::TEXT_MUTED));
 		});
@@ -198,10 +197,9 @@ fn show_candidates_section(ui: &mut Ui, cx: &mut Cx, locale: Locale, ticks_per_f
 	let mut accept_id: Option<String> = None;
 	let mut reject_id: Option<String> = None;
 
-	for candidate in &candidates {
-		let stale = cx.stores.ai_workbench.candidate_is_stale(&candidate.id);
+	let ctx = ui.ctx().clone();
+	for (candidate, stale, preview_texture) in cx.stores.ai_workbench.candidates(&ctx) {
 		let (badge_label, badge_color) = candidate_badge(candidate.status, stale, locale);
-		let preview_texture = cx.stores.ai_workbench.preview_texture(ui.ctx(), &candidate.id);
 
 		Frame::new()
 			.fill(tokens::SURFACE_ROW_ALT)
@@ -325,8 +323,7 @@ fn show_scope_section(ui: &mut Ui, cx: &Cx, locale: Locale, ticks_per_frame: Opt
 fn show_history_section(ui: &mut Ui, cx: &mut Cx, locale: Locale, ticks_per_frame: Option<u32>) {
 	show_section_title(ui, translate(locale, "ai.history.section"));
 
-	let activities: Vec<AiActivityEntry> = cx.stores.ai_workbench.snapshot.activities.clone();
-	let latest_history_id = cx.stores.history.state.rows.first().map(|row| row.id.clone());
+	let has_activities = !cx.stores.ai_workbench.snapshot.activities.is_empty();
 
 	let mut clear_clicked = false;
 	ui.horizontal_wrapped(|ui| {
@@ -339,7 +336,7 @@ fn show_history_section(ui: &mut Ui, cx: &mut Cx, locale: Locale, ticks_per_fram
 		if controls::compact_button(ui, translate(locale, "ai.history.open"), false).clicked() {
 			cx.send(EditorCommand::FocusPanel { panel_type: PanelType::History });
 		}
-		if !activities.is_empty() && controls::compact_button(ui, translate(locale, "ai.history.clear"), false).clicked() {
+		if has_activities && controls::compact_button(ui, translate(locale, "ai.history.clear"), false).clicked() {
 			clear_clicked = true;
 		}
 	});
@@ -347,11 +344,8 @@ fn show_history_section(ui: &mut Ui, cx: &mut Cx, locale: Locale, ticks_per_fram
 		cx.stores.ai_workbench.queue_clear_activities();
 	}
 
-	if activities.is_empty() {
-		return;
-	}
-
-	for entry in activities.iter().rev().take(8) {
+	let mut locate = false;
+	for entry in cx.stores.ai_workbench.snapshot.activities.iter().rev().take(8) {
 		Frame::new()
 			.fill(tokens::SURFACE_ROW)
 			.stroke(Stroke::new(tokens::BORDER_WIDTH, tokens::BORDER_SUBTLE))
@@ -386,14 +380,17 @@ fn show_history_section(ui: &mut Ui, cx: &mut Cx, locale: Locale, ticks_per_fram
 							ui.label(RichText::new(short_revision(rev)).font(tokens::numerals(tokens::FONT_XS)).color(tokens::TEXT_MUTED));
 						}
 						if controls::compact_button(ui, translate(locale, "ai.history.locate"), false).clicked() {
-							cx.send(EditorCommand::FocusPanel { panel_type: PanelType::History });
-							if let Some(row_id) = latest_history_id.clone() {
-								cx.send(EditorCommand::PreviewHistoryInteraction { id: Some(row_id) });
-							}
+							locate = true;
 						}
 					});
 				}
 			});
+	}
+	if locate {
+		cx.send(EditorCommand::FocusPanel { panel_type: PanelType::History });
+		if let Some(row_id) = cx.stores.history.state.rows.first().map(|row| row.id.clone()) {
+			cx.send(EditorCommand::PreviewHistoryInteraction { id: Some(row_id) });
+		}
 	}
 }
 
