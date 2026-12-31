@@ -24,6 +24,7 @@ use std::fmt::{self, Debug};
 pub struct ToolActionMessageContext<'a> {
 	pub document: &'a mut DocumentMessageHandler,
 	pub document_id: DocumentId,
+	pub animation: &'a AnimationMessageHandler,
 	pub global_tool_data: &'a DocumentToolData,
 	pub input: &'a InputPreprocessorMessageHandler,
 	pub fonts: &'a FontsMessageHandler,

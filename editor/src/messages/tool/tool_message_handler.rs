@@ -22,6 +22,7 @@ const SNAPPING_OVERLAY_PROVIDER: OverlayProvider = |context| ToolMessage::DrawSn
 pub struct ToolMessageContext<'a> {
 	pub document_id: DocumentId,
 	pub document: &'a mut DocumentMessageHandler,
+	pub animation: &'a AnimationMessageHandler,
 	pub input: &'a InputPreprocessorMessageHandler,
 	pub fonts: &'a FontsMessageHandler,
 	pub node_graph: &'a NodeGraphExecutor,
@@ -48,6 +49,7 @@ impl ToolMessageHandler {
 		let ToolMessageContext {
 			document_id,
 			document,
+			animation,
 			input,
 			fonts,
 			node_graph,
@@ -149,6 +151,7 @@ impl ToolMessageHandler {
 						let mut data = ToolActionMessageContext {
 							document,
 							document_id,
+							animation,
 							global_tool_data: &self.tool_state.document_tool_data,
 							input,
 							shape_editor: &mut self.shape_editor,
@@ -193,6 +196,7 @@ impl ToolMessageHandler {
 					let mut data = ToolActionMessageContext {
 						document,
 						document_id,
+						animation,
 						global_tool_data: &self.tool_state.document_tool_data,
 						input,
 						shape_editor: &mut self.shape_editor,
@@ -296,6 +300,7 @@ impl ToolMessageHandler {
 				let mut data = ToolActionMessageContext {
 					document,
 					document_id,
+					animation,
 					global_tool_data: &self.tool_state.document_tool_data,
 					input,
 					shape_editor: &mut self.shape_editor,
@@ -340,6 +345,7 @@ impl ToolMessageHandler {
 				let mut data = ToolActionMessageContext {
 					document,
 					document_id,
+					animation,
 					global_tool_data: &self.tool_state.document_tool_data,
 					input,
 					shape_editor: &mut self.shape_editor,
@@ -444,6 +450,7 @@ impl ToolMessageHandler {
 						let mut data = ToolActionMessageContext {
 							document,
 							document_id,
+							animation,
 							global_tool_data: &self.tool_state.document_tool_data,
 							input,
 							shape_editor: &mut self.shape_editor,

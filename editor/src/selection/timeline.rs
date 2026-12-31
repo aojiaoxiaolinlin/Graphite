@@ -11,10 +11,11 @@ pub use skin::ContourPose;
 
 use super::{IdempotencyCache, SelectionError, WriteOutcome};
 use crate::application::Editor;
-use crate::messages::animation::contract::{CubicBezierHandles, CurveEditOperation};
+use crate::messages::animation::contract::{CubicBezierHandles, CurveEditOperation, RigGizmoDelta};
 use crate::messages::prelude::{DocumentMessage, FrontendMessage};
 use document_format::animation::{
-	Animation, AnimationError, Clip, ClipId, DefinitionId, Exposure, InstanceId, Interpolation, OffsetOverride, ParameterValue, Rig, Source, Target, TimeError, TimelineError,
+	Animation, AnimationError, Channel, Clip, ClipId, DefinitionId, Exposure, InstanceId, Interpolation, OffsetOverride, Parameter, ParameterValue, Property, Rig, Sampler, Source, Target, Tick,
+	TimeError, TimelineError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -333,6 +334,272 @@ pub(crate) fn apply_curve_operations(animation: &mut Animation, clip_id: ClipId,
 				if sampler.interpolation == Interpolation::CubicBezier && !sampler.handles.is_empty() {
 					let handle_pos = (*key_index).min(sampler.handles.len() - 1);
 					sampler.handles.remove(handle_pos);
+				}
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Upsert a single `(tick, value)` keyframe into the sampler bound to `(clip_id, target)`.
+///
+/// Creates a new linear sampler and channel when `target` is not yet animated in `clip_id`, and
+/// clones shared samplers so other channels remain untouched.
+fn upsert_channel_keyframe(
+	animation: &mut Animation,
+	clip_id: ClipId,
+	target: Target,
+	rest_value: f64,
+	tick: Tick,
+	value: f64,
+	param_values: &BTreeMap<String, ParameterValue>,
+) -> Result<(), Error> {
+	if !value.is_finite() {
+		return Err(TimelineError::Transform(format!("{target:?}")).into());
+	}
+	let clip = animation.clips.get_mut(&clip_id).ok_or_else(|| TimelineError::reference("clip", clip_id.0))?;
+	let duration = clip.duration.get();
+	if tick > duration {
+		return Err(TimeError::OutOfRange(u64::from(tick)).into());
+	}
+
+	if let Some(channel_index) = clip.timeline.channels.iter().position(|channel| channel.target == target) {
+		let stored_value = if let Some(scale_param) = clip.timeline.channels[channel_index].scale_by.as_deref() {
+			match param_values.get(scale_param) {
+				Some(ParameterValue::Scalar(scale)) if scale.is_finite() && scale.abs() > 1e-12 => value / scale,
+				_ => {
+					clip.timeline.channels[channel_index].scale_by = None;
+					value
+				}
+			}
+		} else {
+			value
+		};
+
+		match clip.timeline.channels[channel_index].source {
+			Source::Sampler(mut sampler_index) => {
+				if sampler_index >= clip.timeline.samplers.len() {
+					return Err(TimelineError::reference("sampler", sampler_index).into());
+				}
+				let shared_count = clip
+					.timeline
+					.channels
+					.iter()
+					.filter(|channel| channel.source == Source::Sampler(sampler_index))
+					.count();
+				if shared_count > 1 {
+					let cloned = clip.timeline.samplers[sampler_index].clone();
+					sampler_index = clip.timeline.samplers.len();
+					clip.timeline.samplers.push(cloned);
+					clip.timeline.channels[channel_index].source = Source::Sampler(sampler_index);
+				}
+				let sampler = &mut clip.timeline.samplers[sampler_index];
+				match sampler.keys.binary_search(&tick) {
+					Ok(existing) => {
+						sampler.values[existing] = stored_value;
+					}
+					Err(insert_pos) => {
+						sampler.keys.insert(insert_pos, tick);
+						sampler.values.insert(insert_pos, stored_value);
+						if sampler.interpolation == Interpolation::CubicBezier && sampler.keys.len() >= 2 {
+							let handle_pos = insert_pos.min(sampler.handles.len());
+							sampler.handles.insert(handle_pos, CubicBezierHandles::LINEAR.to_sampler_pair());
+						}
+					}
+				}
+			}
+			Source::Parameter(_) => {
+				let (keys, values) = if tick > 0 { (vec![0, tick], vec![rest_value, value]) } else { (vec![tick], vec![value]) };
+				let sampler_index = clip.timeline.samplers.len();
+				clip.timeline.samplers.push(Sampler {
+					keys,
+					values,
+					interpolation: Interpolation::Linear,
+					handles: Vec::new(),
+					time_channel: None,
+				});
+				clip.timeline.channels[channel_index].source = Source::Sampler(sampler_index);
+				clip.timeline.channels[channel_index].scale_by = None;
+			}
+		}
+	} else {
+		let (keys, values) = if tick > 0 { (vec![0, tick], vec![rest_value, value]) } else { (vec![tick], vec![value]) };
+		let sampler_index = clip.timeline.samplers.len();
+		clip.timeline.samplers.push(Sampler {
+			keys,
+			values,
+			interpolation: Interpolation::Linear,
+			handles: Vec::new(),
+			time_channel: None,
+		});
+		clip.timeline.channels.push(Channel {
+			source: Source::Sampler(sampler_index),
+			target,
+			scale_by: None,
+		});
+	}
+	Ok(())
+}
+
+fn clamp_scalar_param(param: Option<&Parameter>, value: f64) -> f64 {
+	match param {
+		Some(Parameter::Scalar { range: Some([min, max]), .. }) if min.is_finite() && max.is_finite() => value.clamp(*min, *max),
+		_ => value,
+	}
+}
+
+/// Apply a viewport rig gizmo pose delta (direct joint rotation or 2-bone IK target) to `animation`.
+///
+/// When `record_keyframe` is true, records/updates keyframes at `tick` in `clip_id` so the posed
+/// joints persist on the timeline as a single undoable edit.
+pub(crate) fn apply_rig_gizmo_delta(
+	animation: &mut Animation,
+	network: &crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface,
+	instance_path: &[InstanceId],
+	clip_id: ClipId,
+	tick: Tick,
+	delta: &RigGizmoDelta,
+	record_keyframe: bool,
+) -> Result<(), Error> {
+	delta.validate().map_err(|msg| TimelineError::Transform(msg))?;
+	let Some(&target_instance_id) = instance_path.last() else {
+		return Err(TimelineError::reference("instance", 0).into());
+	};
+	let definition_id = animation
+		.instances
+		.get(&target_instance_id)
+		.ok_or_else(|| TimelineError::reference("instance", target_instance_id.0))?
+		.definition_id;
+	let clip = animation.clips.get(&clip_id).ok_or_else(|| TimelineError::reference("clip", clip_id.0))?;
+	if clip.definition_id != definition_id {
+		return Err(TimelineError::reference("clip", clip_id.0).into());
+	}
+	if tick > clip.duration.get() {
+		return Err(TimeError::OutOfRange(u64::from(tick)).into());
+	}
+
+	let mut param_values: BTreeMap<String, ParameterValue> = animation
+		.definitions
+		.get(&definition_id)
+		.ok_or_else(|| TimelineError::reference("definition", definition_id.0))?
+		.rig
+		.parameters
+		.iter()
+		.map(|(name, param)| (name.clone(), param.default_value()))
+		.collect();
+	param_values.extend(animation.instances[&target_instance_id].overrides.parameters.clone());
+
+	match delta {
+		RigGizmoDelta::JointRotation { joint_id, rotation_radians } => {
+			let rest_rotation = animation.definitions[&definition_id]
+				.rig
+				.joints
+				.iter()
+				.find(|joint| joint.id == *joint_id)
+				.ok_or_else(|| TimelineError::reference("joint", joint_id))?
+				.rest
+				.rotation;
+			if record_keyframe {
+				upsert_channel_keyframe(
+					animation,
+					clip_id,
+					Target::Joint {
+						joint: joint_id.clone(),
+						property: Property::Rotation,
+					},
+					rest_rotation,
+					tick,
+					*rotation_radians,
+					&param_values,
+				)?;
+			} else if let Some(joint) = animation
+				.definitions
+				.get_mut(&definition_id)
+				.and_then(|def| def.rig.joints.iter_mut().find(|j| j.id == *joint_id))
+			{
+				joint.rest.rotation = *rotation_radians;
+			}
+		}
+		RigGizmoDelta::TwoBoneIkTarget {
+			tip_joint_id,
+			target_local,
+			weight,
+		} => {
+			let (root_id, mid_id, target_x_param, target_y_param, effective_weight, clamped_x, clamped_y, root_rest, mid_rest) = {
+				let definition = animation
+					.definitions
+					.get_mut(&definition_id)
+					.ok_or_else(|| TimelineError::reference("definition", definition_id.0))?;
+				let ik = definition
+					.rig
+					.two_bone_ik
+					.iter_mut()
+					.find(|ik| ik.tip == *tip_joint_id)
+					.ok_or_else(|| TimelineError::reference("IK tip", tip_joint_id))?;
+				if let Some(w) = weight {
+					ik.weight = *w;
+				}
+				let root_id = ik.root.clone();
+				let mid_id = ik.mid.clone();
+				let target_x_param = ik.target.x.clone();
+				let target_y_param = ik.target.y.clone();
+				let effective_weight = ik.weight;
+				let clamped_x = clamp_scalar_param(definition.rig.parameters.get(&target_x_param), target_local[0]);
+				let clamped_y = clamp_scalar_param(definition.rig.parameters.get(&target_y_param), target_local[1]);
+				let root_rest = definition.rig.joints.iter().find(|j| j.id == root_id).map_or(0., |j| j.rest.rotation);
+				let mid_rest = definition.rig.joints.iter().find(|j| j.id == mid_id).map_or(0., |j| j.rest.rotation);
+				(root_id, mid_id, target_x_param, target_y_param, effective_weight, clamped_x, clamped_y, root_rest, mid_rest)
+			};
+
+			if let Some(instance) = animation.instances.get_mut(&target_instance_id) {
+				instance.overrides.parameters.insert(target_x_param.clone(), ParameterValue::Scalar(clamped_x));
+				instance.overrides.parameters.insert(target_y_param.clone(), ParameterValue::Scalar(clamped_y));
+			}
+			param_values.insert(target_x_param.clone(), ParameterValue::Scalar(clamped_x));
+			param_values.insert(target_y_param.clone(), ParameterValue::Scalar(clamped_y));
+
+			if record_keyframe && effective_weight >= 1.0 - 1e-9 {
+				let root_instance = instance_path[0];
+				let request = SampleTimeline {
+					instance_id: root_instance,
+					tick: Some(u64::from(tick)),
+					looping: false,
+					parameters: BTreeMap::new(),
+					clocks: BTreeMap::new(),
+					rigs: BTreeMap::new(),
+				};
+				if let Ok(poses) = evaluate_timeline(animation, network, &request, crate::messages::animation::PlaybackPosition::exact(u64::from(tick))) {
+					let relative_path = &instance_path[1..];
+					if let Some(pose) = poses.iter().find(|pose| pose.instance_id == target_instance_id && pose.path.as_slice() == relative_path)
+						&& let (Some(root_pose), Some(mid_pose)) = (pose.joints.get(&root_id), pose.joints.get(&mid_id))
+					{
+						let root_rot = root_pose.local.rotation;
+						let mid_rot = mid_pose.local.rotation;
+						upsert_channel_keyframe(
+							animation,
+							clip_id,
+							Target::Joint {
+								joint: root_id,
+								property: Property::Rotation,
+							},
+							root_rest,
+							tick,
+							root_rot,
+							&param_values,
+						)?;
+						upsert_channel_keyframe(
+							animation,
+							clip_id,
+							Target::Joint {
+								joint: mid_id,
+								property: Property::Rotation,
+							},
+							mid_rest,
+							tick,
+							mid_rot,
+							&param_values,
+						)?;
+					}
 				}
 			}
 		}

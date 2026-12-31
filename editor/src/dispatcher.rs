@@ -369,6 +369,7 @@ impl Dispatcher {
 					let context = ToolMessageContext {
 						document_id,
 						document,
+						animation: &self.message_handlers.animation_message_handler,
 						input: &self.message_handlers.input_preprocessor_message_handler,
 						fonts: &self.message_handlers.portfolio_message_handler.fonts,
 						node_graph: &self.message_handlers.portfolio_message_handler.executor,

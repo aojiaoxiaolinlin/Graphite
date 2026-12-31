@@ -5,16 +5,17 @@
 use super::cache_contract::{OnionCacheSync, OnionContourCacheKey, OnionGeometryKey, ViewportTransformKey};
 use super::document_view::DocumentView;
 use super::grid_overlays::faded_color;
-use super::utility_types::{AnimationOverlay, AnimationOverlayElement, OverlayContext, Pivot};
-use crate::consts::{COLOR_OVERLAY_BLACK_75, COLOR_OVERLAY_CYAN, COLOR_OVERLAY_GREEN, COLOR_OVERLAY_WHITE, COLOR_OVERLAY_YELLOW};
+use super::utility_types::{AnimationOverlay, AnimationOverlayElement, GizmoEmphasis, OverlayContext, Pivot};
+use crate::consts::{COLOR_OVERLAY_BLACK_75, COLOR_OVERLAY_BLUE, COLOR_OVERLAY_CYAN, COLOR_OVERLAY_GREEN, COLOR_OVERLAY_WHITE, COLOR_OVERLAY_YELLOW};
+use crate::messages::animation::contract::RigGizmoHandle;
 use crate::messages::animation::view::{AnimationViewOptions, OnionSkin, SymbolEditPath};
 use crate::messages::animation::{AnimationMessageHandler, PlaybackPosition};
 use crate::messages::portfolio::document::document_message_handler::DocumentMessageHandler;
 use crate::messages::portfolio::document::utility_types::document_metadata::{DocumentMetadata, LayerNodeIdentifier};
 use crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface;
-use crate::messages::prelude::DocumentId;
+use crate::messages::prelude::{DocumentId, ViewportMessageHandler};
 use crate::selection::timeline::{Pose, SampleTimeline, SlotPose, evaluate_timeline};
-use document_format::animation::{Animation, Definition, DefinitionId, InstanceId, Joint};
+use document_format::animation::{Animation, ClipId, Definition, DefinitionId, InstanceId, Joint, ParameterValue, Tick};
 use glam::{DAffine2, DVec2};
 use graph_craft::document::NodeId;
 use graphene_std::CacheHash;
@@ -33,8 +34,159 @@ pub const ONION_SKIN_AFTER_COLOR: &str = "#ff7b3a";
 
 const BONE_LINE_THICKNESS: f64 = 1.5;
 const JOINT_MARKER_RADIUS: f64 = 4.0;
+const JOINT_HOVER_RADIUS: f64 = 5.5;
+const JOINT_ACTIVE_RADIUS: f64 = 6.0;
+const JOINT_HIT_RADIUS: f64 = 10.0;
+const IK_TARGET_RADIUS: f64 = 6.5;
+const IK_TARGET_HOVER_RADIUS: f64 = 8.5;
+const IK_TARGET_ACTIVE_RADIUS: f64 = 9.5;
+const IK_TARGET_HIT_RADIUS: f64 = 12.0;
 const SOCKET_DIAMOND_RADIUS: f64 = 5.5;
 const LOGICAL_SLOT_HALF_EXTENT: f64 = 6.0;
+
+/// Visual hover/active state for viewport rig and 2-bone IK gizmos.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RigGizmoVisualState<'a> {
+	pub hovered: Option<(&'a [InstanceId], &'a RigGizmoHandle)>,
+	pub active: Option<(&'a [InstanceId], &'a RigGizmoHandle)>,
+}
+
+impl RigGizmoVisualState<'_> {
+	fn emphasis(&self, instance_path: &[InstanceId], handle: &RigGizmoHandle) -> GizmoEmphasis {
+		if self.active.is_some_and(|(path, active)| path == instance_path && active == handle) {
+			GizmoEmphasis::Active
+		} else if self.hovered.is_some_and(|(path, hovered)| path == instance_path && hovered == handle) {
+			GizmoEmphasis::Hovered
+		} else {
+			GizmoEmphasis::Regular
+		}
+	}
+}
+
+/// Viewport hit-test result for an interactive rig joint or 2-bone IK target handle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RigGizmoHit {
+	pub instance_path: Vec<InstanceId>,
+	pub clip_id: ClipId,
+	pub tick: Tick,
+	pub handle: RigGizmoHandle,
+	/// Document-space position of the handle (IK target position or joint pivot).
+	pub pivot_document: DVec2,
+	/// World transform of the owning placement in document space.
+	pub instance_world: DAffine2,
+	/// World transform of the joint's parent (or `instance_world` for root joints) in document space.
+	pub parent_world: DAffine2,
+	/// Joint's current local rotation in radians (for joint rotation handles).
+	pub initial_rotation: f64,
+	/// Current definition-local `[x, y]` target coordinates (for 2-bone IK target handles).
+	pub initial_target_local: Option<[f64; 2]>,
+}
+
+/// Hit-test interactive rig joints and 2-bone IK target handles at `pointer_viewport`.
+///
+/// 2-bone IK target handles take priority over underlying joint dots when both lie within hit radius.
+pub fn hit_test_rig_gizmo(
+	document: &DocumentMessageHandler,
+	document_id: DocumentId,
+	animation: &AnimationMessageHandler,
+	viewport: &ViewportMessageHandler,
+	pointer_viewport: DVec2,
+) -> Option<RigGizmoHit> {
+	if !document.overlays_visibility_settings.animation_rig() {
+		return None;
+	}
+	let anim = &document.animation;
+	if anim.definitions.is_empty() || anim.instances.is_empty() {
+		return None;
+	}
+	let tick_u64 = animation.playback_position(Some(document_id), anim.timebase).tick;
+	let tick = Tick::try_from(tick_u64).ok()?;
+	let options = animation.view_options(document_id);
+	let editing = options.editing.as_ref().filter(|path| path.valid(anim));
+	let roots = root_instances_to_overlay(anim, &options, editing);
+	if roots.is_empty() {
+		return None;
+	}
+
+	let to_viewport = DocumentView::of(document, viewport).document_to_viewport;
+	let mut best_ik: Option<(f64, RigGizmoHit)> = None;
+	let mut best_joint: Option<(f64, RigGizmoHit)> = None;
+
+	for root in roots {
+		let Some(poses) = sample_root_at(document, root, tick_u64) else { continue };
+		for pose in &poses {
+			if !pose_matches_editing(root, pose, editing) {
+				continue;
+			}
+			let Some(definition) = anim.definitions.get(&pose.definition_id) else { continue };
+			let instance_path = full_instance_path(root, &pose.path);
+
+			for ik in &definition.rig.two_bone_ik {
+				let (Some(ParameterValue::Scalar(tx)), Some(ParameterValue::Scalar(ty))) = (pose.parameters.get(&ik.target.x), pose.parameters.get(&ik.target.y)) else {
+					continue;
+				};
+				let target_doc = pose.world.transform_point2(DVec2::new(*tx, *ty));
+				if !target_doc.is_finite() {
+					continue;
+				}
+				let target_vp = to_viewport.transform_point2(target_doc);
+				let dist = target_vp.distance(pointer_viewport);
+				if dist <= IK_TARGET_HIT_RADIUS && best_ik.as_ref().is_none_or(|(best, _)| dist < *best) {
+					best_ik = Some((
+						dist,
+						RigGizmoHit {
+							instance_path: instance_path.clone(),
+							clip_id: pose.clip_id,
+							tick,
+							handle: RigGizmoHandle::TwoBoneIkTarget { tip_joint_id: ik.tip.clone() },
+							pivot_document: target_doc,
+							instance_world: pose.world,
+							parent_world: pose.world,
+							initial_rotation: 0.,
+							initial_target_local: Some([*tx, *ty]),
+						},
+					));
+				}
+			}
+
+			for joint in &definition.rig.joints {
+				if is_named_socket(anim, pose.definition_id, joint) {
+					continue;
+				}
+				let Some(joint_pose) = pose.joints.get(&joint.id) else { continue };
+				let pivot_doc = joint_pose.world.translation;
+				if !pivot_doc.is_finite() {
+					continue;
+				}
+				let pivot_vp = to_viewport.transform_point2(pivot_doc);
+				let dist = pivot_vp.distance(pointer_viewport);
+				if dist <= JOINT_HIT_RADIUS && best_joint.as_ref().is_none_or(|(best, _)| dist < *best) {
+					let parent_world = joint
+						.parent
+						.as_deref()
+						.and_then(|parent_id| pose.joints.get(parent_id))
+						.map_or(pose.world, |parent_pose| parent_pose.world);
+					best_joint = Some((
+						dist,
+						RigGizmoHit {
+							instance_path: instance_path.clone(),
+							clip_id: pose.clip_id,
+							tick,
+							handle: RigGizmoHandle::JointRotation { joint_id: joint.id.clone() },
+							pivot_document: pivot_doc,
+							instance_world: pose.world,
+							parent_world,
+							initial_rotation: joint_pose.local.rotation,
+							initial_target_local: None,
+						},
+					));
+				}
+			}
+		}
+	}
+
+	best_ik.or(best_joint).map(|(_, hit)| hit)
+}
 
 /// Compute the decayed opacity for a neighboring onion-skin frame.
 /// Closer frames (`|frame_offset| == 1`) receive the configured base opacity and farther frames
@@ -474,6 +626,22 @@ fn build_overlays(
 						elements.push(AnimationOverlayElement::Joint { id: joint.id.clone(), position });
 					}
 				}
+
+				for ik in &definition.rig.two_bone_ik {
+					let (Some(ParameterValue::Scalar(tx)), Some(ParameterValue::Scalar(ty))) = (pose.parameters.get(&ik.target.x), pose.parameters.get(&ik.target.y)) else {
+						continue;
+					};
+					let position = pose.world.transform_point2(DVec2::new(*tx, *ty));
+					if !position.is_finite() {
+						continue;
+					}
+					let effector_position = pose.joints.get(&ik.tip).map(|joint| joint.world.translation).filter(|p| p.is_finite()).unwrap_or(position);
+					elements.push(AnimationOverlayElement::IkTarget {
+						tip_joint_id: ik.tip.clone(),
+						position,
+						effector_position,
+					});
+				}
 			}
 		}
 	}
@@ -502,6 +670,16 @@ fn resolve_definition_for_path(animation: &Animation, instance_path: &[InstanceI
 
 /// Render document-space [`AnimationOverlay`] items into `overlay_context` using the live [`DocumentView`].
 pub fn draw_animation_overlays(document: &DocumentMessageHandler, overlays: &[AnimationOverlay], overlay_context: &mut OverlayContext) {
+	draw_animation_overlays_with_state(document, overlays, RigGizmoVisualState::default(), overlay_context);
+}
+
+/// Render document-space [`AnimationOverlay`] items with hover/active rig gizmo emphasis.
+pub fn draw_animation_overlays_with_state(
+	document: &DocumentMessageHandler,
+	overlays: &[AnimationOverlay],
+	visual_state: RigGizmoVisualState<'_>,
+	overlay_context: &mut OverlayContext,
+) {
 	if overlays.is_empty() {
 		return;
 	}
@@ -523,9 +701,10 @@ pub fn draw_animation_overlays(document: &DocumentMessageHandler, overlays: &[An
 		overlay_context.stroke_cached_path(path.clone(), to_viewport, color);
 	}
 
-	// Pass 2: Active slot bounding boxes, bone connection lines, joints, and named sockets.
+	// Pass 2: Active slot bounding boxes, bone connection lines, joints, named sockets, and 2-bone IK targets.
 	let slot_color = faded_color(COLOR_OVERLAY_GREEN, 0.8);
 	let bone_color = faded_color(COLOR_OVERLAY_YELLOW, 0.85);
+	let ik_tether_color = faded_color(COLOR_OVERLAY_CYAN, 0.65);
 
 	for overlay in overlays {
 		let mut node_positions: BTreeMap<&str, DVec2> = BTreeMap::new();
@@ -539,7 +718,7 @@ pub fn draw_animation_overlays(document: &DocumentMessageHandler, overlays: &[An
 				AnimationOverlayElement::Joint { id, position } | AnimationOverlayElement::Socket { id, position } => {
 					node_positions.insert(id.as_str(), *position);
 				}
-				AnimationOverlayElement::OnionContour { .. } => {}
+				AnimationOverlayElement::OnionContour { .. } | AnimationOverlayElement::IkTarget { .. } => {}
 			}
 		}
 
@@ -558,12 +737,25 @@ pub fn draw_animation_overlays(document: &DocumentMessageHandler, overlays: &[An
 			}
 		}
 
-		// Draw joint circles and socket diamonds + labels.
+		// Draw joint circles, socket diamonds, and 2-bone IK target reticles.
 		for element in &overlay.elements {
 			match element {
-				AnimationOverlayElement::Joint { position, .. } => {
+				AnimationOverlayElement::Joint { id, position } => {
 					let pos_vp = to_viewport.transform_point2(*position);
-					overlay_context.circle(pos_vp, JOINT_MARKER_RADIUS, Some(COLOR_OVERLAY_WHITE), Some(COLOR_OVERLAY_YELLOW));
+					let emphasis = visual_state.emphasis(&overlay.instance_path, &RigGizmoHandle::JointRotation { joint_id: id.clone() });
+					match emphasis {
+						GizmoEmphasis::Regular => {
+							overlay_context.circle(pos_vp, JOINT_MARKER_RADIUS, Some(COLOR_OVERLAY_WHITE), Some(COLOR_OVERLAY_YELLOW));
+						}
+						GizmoEmphasis::Hovered => {
+							overlay_context.circle(pos_vp, JOINT_HOVER_RADIUS + 3.0, Some(COLOR_OVERLAY_CYAN), None);
+							overlay_context.circle(pos_vp, JOINT_HOVER_RADIUS, Some(COLOR_OVERLAY_CYAN), Some(COLOR_OVERLAY_WHITE));
+						}
+						GizmoEmphasis::Active => {
+							overlay_context.circle(pos_vp, JOINT_ACTIVE_RADIUS + 4.0, Some(COLOR_OVERLAY_BLUE), None);
+							overlay_context.circle(pos_vp, JOINT_ACTIVE_RADIUS, Some(COLOR_OVERLAY_WHITE), Some(COLOR_OVERLAY_BLUE));
+						}
+					}
 				}
 				AnimationOverlayElement::Socket { id, position } => {
 					let pos_vp = to_viewport.transform_point2(*position);
@@ -579,6 +771,36 @@ pub fn draw_animation_overlays(document: &DocumentMessageHandler, overlays: &[An
 						2.,
 						[Pivot::Start, Pivot::Middle],
 					);
+				}
+				AnimationOverlayElement::IkTarget {
+					tip_joint_id,
+					position,
+					effector_position,
+				} => {
+					let pos_vp = to_viewport.transform_point2(*position);
+					let eff_vp = to_viewport.transform_point2(*effector_position);
+					if pos_vp.distance_squared(eff_vp) > 1.0 {
+						overlay_context.dashed_line(eff_vp, pos_vp, Some(&ik_tether_color), Some(1.25), Some(3.), Some(3.), Some(0.));
+					}
+					let emphasis = visual_state.emphasis(
+						&overlay.instance_path,
+						&RigGizmoHandle::TwoBoneIkTarget { tip_joint_id: tip_joint_id.clone() },
+					);
+					let (radius, stroke, fill) = match emphasis {
+						GizmoEmphasis::Regular => (IK_TARGET_RADIUS, COLOR_OVERLAY_BLUE, COLOR_OVERLAY_WHITE),
+						GizmoEmphasis::Hovered => {
+							overlay_context.circle(pos_vp, IK_TARGET_HOVER_RADIUS + 3.0, Some(COLOR_OVERLAY_CYAN), None);
+							(IK_TARGET_HOVER_RADIUS, COLOR_OVERLAY_CYAN, COLOR_OVERLAY_WHITE)
+						}
+						GizmoEmphasis::Active => {
+							overlay_context.circle(pos_vp, IK_TARGET_ACTIVE_RADIUS + 3.5, Some(COLOR_OVERLAY_YELLOW), None);
+							(IK_TARGET_ACTIVE_RADIUS, COLOR_OVERLAY_YELLOW, COLOR_OVERLAY_BLUE)
+						}
+					};
+					draw_diamond(overlay_context, pos_vp, radius, stroke, Some(fill));
+					let cross = radius + 3.0;
+					overlay_context.line(pos_vp - DVec2::X * cross, pos_vp + DVec2::X * cross, Some(stroke), Some(1.25));
+					overlay_context.line(pos_vp - DVec2::Y * cross, pos_vp + DVec2::Y * cross, Some(stroke), Some(1.25));
 				}
 				AnimationOverlayElement::OnionContour { .. } | AnimationOverlayElement::ActiveSlot { .. } => {}
 			}
@@ -598,7 +820,11 @@ pub fn animation_overlay(document: &DocumentMessageHandler, document_id: Documen
 	let mut cache = document.overlays_message_handler.onion_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 	let overlays = build_overlays(document, tick, &options, include_rig, Some((&mut cache, document_id, view)));
 	drop(cache);
-	draw_animation_overlays(document, &overlays, overlay_context);
+	let visual_state = RigGizmoVisualState {
+		hovered: animation.rig_gizmo_hovered(document_id),
+		active: animation.rig_gizmo_active(document_id),
+	};
+	draw_animation_overlays_with_state(document, &overlays, visual_state, overlay_context);
 }
 
 #[cfg(test)]
@@ -1235,5 +1461,205 @@ mod tests {
 
 		let overlays_after_reopen = build_animation_overlays(reopened.active_document(), 12_000, &options);
 		assert_eq!(overlays_after_reopen, overlays_before_save, "reopened document must produce identical overlays");
+	}
+
+	#[tokio::test]
+	async fn rig_gizmo_hit_test_hover_active_draw_and_joint_rotation_drag_undo_redo() {
+		use crate::messages::animation::contract::RigGizmoHandle;
+		use crate::messages::tool::tool_messages::select_tool::SelectToolMessage;
+		use document_format::animation::{Property, Target};
+
+		let (mut editor, _sleeve) = setup_swing_with_vector_attachments().await;
+		let doc_id = active_doc_id(&editor);
+		editor.set_viewport_size(DVec2::ZERO, DVec2::new(800., 600.)).await;
+		editor.dispatch(AnimationMessage::SetTick { tick: 12_000 });
+		editor.select_tool(ToolType::Select).await;
+
+		let viewport = editor.editor.dispatcher.message_handlers.viewport_message_handler;
+		let to_viewport = DocumentView::of(editor.active_document(), &viewport).document_to_viewport;
+		let before_pose = editor
+			.editor
+			.sample_timeline(&SampleTimeline {
+				instance_id: InstanceId(10),
+				tick: Some(12_000),
+				looping: false,
+				parameters: BTreeMap::new(),
+				clocks: BTreeMap::new(),
+				rigs: BTreeMap::new(),
+			})
+			.unwrap();
+		let arm_before_rot = before_pose[0].joints["arm"].local.rotation;
+		let arm_doc = before_pose[0].joints["arm"].world.translation;
+		let arm_vp = to_viewport.transform_point2(arm_doc);
+
+		// 1. Hit-test finds the "arm" joint when animation_rig overlay is enabled, and returns None when disabled.
+		let hit = hit_test_rig_gizmo(
+			editor.active_document(),
+			doc_id,
+			&editor.editor.dispatcher.message_handlers.animation_message_handler,
+			&viewport,
+			arm_vp,
+		)
+		.expect("arm joint gizmo should be hit-testable");
+		assert_eq!(hit.instance_path, vec![InstanceId(10)]);
+		assert_eq!(hit.clip_id, ClipId(101));
+		assert_eq!(hit.tick, 12_000);
+		assert_eq!(hit.handle, RigGizmoHandle::JointRotation { joint_id: "arm".into() });
+
+		editor.dispatch(DocumentMessage::SetOverlaysVisibility {
+			visible: false,
+			overlays_type: Some(OverlaysType::AnimationRig),
+		});
+		assert!(
+			hit_test_rig_gizmo(
+				editor.active_document(),
+				doc_id,
+				&editor.editor.dispatcher.message_handlers.animation_message_handler,
+				&viewport,
+				arm_vp,
+			)
+			.is_none(),
+			"rig gizmo hit-test must respect AnimationRig overlay visibility"
+		);
+		editor.dispatch(DocumentMessage::SetOverlaysVisibility {
+			visible: true,
+			overlays_type: Some(OverlaysType::AnimationRig),
+		});
+
+		// 2. Hover state adds emphasis draw commands compared to regular state.
+		let regular_ctx = OverlayContext::new(viewport, OverlaysVisibilitySettings::default());
+		editor.dispatch(DocumentMessage::AnimationOverlays { context: regular_ctx.clone() });
+		let regular_commands = regular_ctx.command_count();
+
+		editor.move_mouse(arm_vp.x, arm_vp.y, Default::default(), Default::default()).await;
+		let hover_ctx = OverlayContext::new(viewport, OverlaysVisibilitySettings::default());
+		editor.dispatch(DocumentMessage::AnimationOverlays { context: hover_ctx.clone() });
+		assert!(hover_ctx.command_count() > regular_commands, "hovered rig joint should render additional emphasis ring");
+
+		// 3. Begin drag on "arm" joint via SelectTool, verify Busy protection and live preview.
+		editor.left_mousedown(arm_vp.x, arm_vp.y, Default::default()).await;
+		assert!(
+			editor.editor.dispatcher.message_handlers.animation_message_handler.is_rig_dragging(Some(doc_id)),
+			"active rig gizmo drag must mark document busy"
+		);
+
+		let snap = editor.editor.read_timeline().unwrap();
+		let busy_request: EditTimeline = serde_json::from_value(json!({
+			"documentId": snap.document_id,
+			"revision": snap.revision,
+			"operations": [{"op": "bindInstance", "instanceId": 10, "clipId": 101}]
+		}))
+		.unwrap();
+		assert_eq!(
+			editor.editor.edit_timeline(&busy_request).unwrap_err().code(),
+			"Busy",
+			"concurrent MCP timeline write must be rejected with Busy during rig gizmo drag"
+		);
+
+		// Drag pointer around the joint pivot to rotate the arm by ~0.5 rad.
+		let drag_vp = arm_vp + DVec2::new(40.0, 22.0);
+		editor.move_mouse(drag_vp.x, drag_vp.y, Default::default(), MouseKeys::LEFT).await;
+		let preview_pose = editor
+			.editor
+			.sample_timeline(&SampleTimeline {
+				instance_id: InstanceId(10),
+				tick: Some(12_000),
+				looping: false,
+				parameters: BTreeMap::new(),
+				clocks: BTreeMap::new(),
+				rigs: BTreeMap::new(),
+			})
+			.unwrap();
+		let preview_rot = preview_pose[0].joints["arm"].local.rotation;
+		assert!((preview_rot - arm_before_rot).abs() > 0.1, "live preview should update joint rotation while dragging");
+
+		// 4. Esc/Abort cancels the drag cleanly without committing a history step.
+		editor.handle_message(SelectToolMessage::Abort).await;
+		editor
+			.mouseup(EditorPointerState::from_keys_and_editor_position(0, drag_vp), Default::default())
+			.await;
+		assert!(
+			!editor.editor.dispatcher.message_handlers.animation_message_handler.is_rig_dragging(Some(doc_id)),
+			"abort must clear rig drag state"
+		);
+		let after_abort_pose = editor
+			.editor
+			.sample_timeline(&SampleTimeline {
+				instance_id: InstanceId(10),
+				tick: Some(12_000),
+				looping: false,
+				parameters: BTreeMap::new(),
+				clocks: BTreeMap::new(),
+				rigs: BTreeMap::new(),
+			})
+			.unwrap();
+		assert!((after_abort_pose[0].joints["arm"].local.rotation - arm_before_rot).abs() < 1e-9);
+
+		// 5. Drag again and release to commit keyframe at tick 12_000 as a single undo step.
+		editor.left_mousedown(arm_vp.x, arm_vp.y, Default::default()).await;
+		editor.move_mouse(drag_vp.x, drag_vp.y, Default::default(), MouseKeys::LEFT).await;
+		editor
+			.mouseup(EditorPointerState::from_keys_and_editor_position(0, drag_vp), Default::default())
+			.await;
+		assert!(!editor.editor.dispatcher.message_handlers.animation_message_handler.is_rig_dragging(Some(doc_id)));
+
+		let committed_pose = editor
+			.editor
+			.sample_timeline(&SampleTimeline {
+				instance_id: InstanceId(10),
+				tick: Some(12_000),
+				looping: false,
+				parameters: BTreeMap::new(),
+				clocks: BTreeMap::new(),
+				rigs: BTreeMap::new(),
+			})
+			.unwrap();
+		let committed_rot = committed_pose[0].joints["arm"].local.rotation;
+		assert!(
+			(committed_rot - preview_rot).abs() < 1e-6,
+			"expected committed_rot ({committed_rot}) == preview_rot ({preview_rot}), before={arm_before_rot}"
+		);
+
+		// Verify a keyframe was recorded at tick 12_000 on arm.rotation.
+		let clip = &editor.active_document().animation.clips[&ClipId(101)];
+		let arm_channel = clip
+			.timeline
+			.channels
+			.iter()
+			.find(|ch| ch.target == Target::Joint { joint: "arm".into(), property: Property::Rotation })
+			.expect("arm rotation channel should exist");
+		let document_format::animation::Source::Sampler(sampler_idx) = arm_channel.source else {
+			panic!("arm rotation channel should use a sampler");
+		};
+		assert!(clip.timeline.samplers[sampler_idx].keys.contains(&12_000));
+
+		// Single Undo restores original rotation; single Redo restores committed rotation.
+		editor.handle_message(DocumentMessage::Undo).await;
+		let undone_pose = editor
+			.editor
+			.sample_timeline(&SampleTimeline {
+				instance_id: InstanceId(10),
+				tick: Some(12_000),
+				looping: false,
+				parameters: BTreeMap::new(),
+				clocks: BTreeMap::new(),
+				rigs: BTreeMap::new(),
+			})
+			.unwrap();
+		assert!((undone_pose[0].joints["arm"].local.rotation - arm_before_rot).abs() < 1e-9);
+
+		editor.handle_message(DocumentMessage::Redo).await;
+		let redone_pose = editor
+			.editor
+			.sample_timeline(&SampleTimeline {
+				instance_id: InstanceId(10),
+				tick: Some(12_000),
+				looping: false,
+				parameters: BTreeMap::new(),
+				clocks: BTreeMap::new(),
+				rigs: BTreeMap::new(),
+			})
+			.unwrap();
+		assert!((redone_pose[0].joints["arm"].local.rotation - committed_rot).abs() < 1e-9);
 	}
 }

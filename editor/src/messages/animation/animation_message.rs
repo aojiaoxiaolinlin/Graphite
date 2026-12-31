@@ -22,6 +22,13 @@ pub enum AnimationMessage {
 	RemoveExposure { clip_id: ClipId, slot: String, start: Tick, end: Tick },
 	/// Incremental timeline curve editor preview, single-undo commit, or preview cancellation (Phase 5 contract).
 	CurveEdit { message: super::contract::CurveEditorMessage },
+	/// Incremental viewport rig/IK gizmo drag, live preview, single-undo commit, or cancellation (Phase 5 contract).
+	RigGizmo { message: super::contract::RigGizmoMessage },
+	/// View-only hover target for viewport rig/IK gizmo highlighting (never enters undo history).
+	SetRigGizmoHover {
+		document_id: DocumentId,
+		target: Option<(Vec<document_format::animation::InstanceId>, super::contract::RigGizmoHandle)>,
+	},
 	ToggleLivePreview,
 	EnableLivePreview,
 	DisableLivePreview,
