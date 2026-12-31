@@ -3,6 +3,7 @@
 pub mod artwork;
 pub mod procedural_bake;
 pub mod project;
+pub mod sequence;
 pub mod skin;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

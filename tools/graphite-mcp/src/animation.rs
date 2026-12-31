@@ -10,11 +10,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use graphene_cli::OpenedDocument;
 use graphite_animation_export::project;
+pub use graphite_animation_export::sequence::{SequenceExportOptions, SequenceExportReport, SequenceFormat};
 use graphite_editor::application::Editor;
 use graphite_editor::messages::prelude::FrontendMessage;
 use graphite_editor::selection::{SelectionError, WriteOutcome, timeline};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn is_tool(method: &str) -> bool {
 	matches!(
@@ -115,5 +116,65 @@ impl ExportJob {
 		let bytes = Self::encode(self.document).await.map_err(|error| EngineError::from_code("ExportFailed", error.to_string()))?;
 		write_output(Path::new(&self.path), &bytes).map_err(|error| EngineError::from_code("IoError", error.to_string()))?;
 		Ok(json!({"documentId":self.document_id, "revision":self.revision, "path":self.path, "byteLength":bytes.len()}))
+	}
+}
+
+/// Capture the live graph and animation in the same turn for offline PNG/SVG sequence export.
+pub struct SequenceExportJob {
+	document_id: String,
+	revision: String,
+	output_dir: PathBuf,
+	options: SequenceExportOptions,
+	document: OpenedDocument,
+}
+
+impl SequenceExportJob {
+	pub fn snapshot(editor: &Editor, output_dir: PathBuf, options: SequenceExportOptions) -> EngineResult<Self> {
+		options.validate_basic().map_err(|msg| EngineError::from_code("InvalidParams", msg))?;
+		graphite_animation_export::sequence::validate_output_dir(&output_dir).map_err(|msg| EngineError::from_code("InvalidParams", msg))?;
+		let snapshot = editor.read_timeline()?;
+		let (_, document) = editor.active_document().ok_or(SelectionError::NoDocument)?;
+		let network = &document.network_interface;
+		let layers = network.layer_paths();
+		let names = layers
+			.iter()
+			.filter_map(|path| {
+				let (node, parent) = path.split_last()?;
+				Some((path.clone(), network.display_name(node, parent)))
+			})
+			.collect();
+		Ok(Self {
+			document_id: snapshot.document_id,
+			revision: snapshot.revision,
+			output_dir,
+			options,
+			document: OpenedDocument {
+				animation: snapshot.animation.clone(),
+				network: network.document_network().clone(),
+				layers,
+				names: Some(names),
+				gdd: None,
+			},
+		})
+	}
+
+	pub async fn run(mut self) -> EngineResult<Value> {
+		let animation = std::mem::take(&mut self.document.animation);
+		let report = graphite_animation_export::sequence::export_project_sequence(&animation, self.document, &self.output_dir, &self.options)
+			.await
+			.map_err(|error| EngineError::from_code("ExportFailed", error.to_string()))?;
+		Ok(json!({
+			"documentId": self.document_id,
+			"revision": self.revision,
+			"outputDir": report.output_dir,
+			"clip": report.clip,
+			"format": report.format,
+			"startFrame": report.start_frame,
+			"endFrame": report.end_frame,
+			"frameCount": report.frame_count,
+			"width": report.width,
+			"height": report.height,
+			"files": report.files,
+		}))
 	}
 }

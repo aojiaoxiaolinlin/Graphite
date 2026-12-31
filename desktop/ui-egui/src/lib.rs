@@ -155,6 +155,26 @@ pub enum UiCommand {
 	Message(Vec<FrontendMessage>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceExportFormat {
+	Png,
+	Svg,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SequenceExportRequest {
+	pub document_id: graphite_editor::messages::prelude::DocumentId,
+	pub clip_name: String,
+	pub format: SequenceExportFormat,
+	pub start_frame: u32,
+	pub end_frame: u32,
+	pub scale: f32,
+	pub transparent_background: bool,
+	pub fps: u32,
+	pub width: u32,
+	pub height: u32,
+}
+
 #[derive(Debug)]
 pub enum UiEvent {
 	Ready,
@@ -175,6 +195,7 @@ pub enum UiEvent {
 	/// Runtime UI locale changed by the user.
 	LocaleChanged(i18n::Locale),
 	ExportG2da(graphite_editor::messages::prelude::DocumentId),
+	ExportSequence(SequenceExportRequest),
 	Message(Box<Message>),
 	Failure(String),
 	Crashed,
