@@ -2,14 +2,16 @@ use crate::vector::addressing::{self, Span};
 use crate::vector::contour::contours;
 use crate::vector::misc::{ManipulatorGroup, Tangent, point_to_dvec2, segment_to_handles};
 use crate::vector::path::{CurveType, Path, append_segment, continues_previous_path, curve_type_at, curve_types_of};
+use crate::vector::topology::compute_face_interior_point;
 use crate::vector::vector_types::Vector;
+use core_types::Color;
 use core_types::list::{ATTR_ID, Item, List};
 use dyn_any::DynAny;
 use fixedbitset::FixedBitSet;
 use glam::DVec2;
 use kurbo::{ParamCurve, PathSeg};
 use rustc_hash::FxHashSet;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// A simple macro for creating strongly typed ids (to avoid confusion when passing around ids).
@@ -52,7 +54,75 @@ macro_rules! create_ids {
 	};
 }
 
-create_ids! { PointId, SegmentId }
+create_ids! { PointId, SegmentId, FaceId }
+
+impl FaceId {
+	/// Deterministically computes a topological [`FaceId`] from the sorted canonical half-edge list
+	/// `(SegmentId, reversed)` forming the face's outer boundary. Because the ID depends only on the
+	/// boundary topology and not on vertex coordinates, dragging a shared anchor or handle preserves
+	/// every adjacent face's ID and fill assignment.
+	pub fn from_boundary_half_edges(half_edges: &[(SegmentId, bool)]) -> Self {
+		let mut canonical: Vec<(u64, bool)> = half_edges.iter().map(|&(id, rev)| (id.inner(), rev)).collect();
+		canonical.sort_unstable();
+		// Deterministic FNV-1a 64-bit hash so FaceId is stable across processes, platforms, and save/reopen cycles.
+		let mut hash: u64 = 0xcbf29ce484222325;
+		for (seg_id, rev) in canonical {
+			for byte in seg_id.to_le_bytes() {
+				hash ^= u64::from(byte);
+				hash = hash.wrapping_mul(0x100000001b3);
+			}
+			hash ^= u64::from(rev);
+			hash = hash.wrapping_mul(0x100000001b3);
+		}
+		Self(hash)
+	}
+}
+
+/// A bounded planar face extracted from a [`Vector`] segment graph, carrying its stable topological
+/// [`FaceId`], traced [`kurbo::BezPath`] (including any subtracted holes), boundary segment IDs,
+/// and a guaranteed interior sample point.
+#[derive(Clone, Debug)]
+pub struct FaceRegion {
+	pub id: FaceId,
+	pub path: kurbo::BezPath,
+	pub boundary_segments: Vec<SegmentId>,
+	pub boundary_curves: Vec<PathSeg>,
+	pub interior_point: DVec2,
+	pub area: f64,
+}
+
+/// Per-face solid color fill overrides stored as an item attribute (`ATTR_REGION_FILLS`) on `Item<Vector>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, DynAny)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RegionFills(pub BTreeMap<FaceId, Color>);
+
+impl RegionFills {
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	pub fn get(&self, face: FaceId) -> Option<Color> {
+		self.0.get(&face).copied()
+	}
+
+	pub fn insert(&mut self, face: FaceId, color: Color) {
+		self.0.insert(face, color);
+	}
+
+	pub fn remove(&mut self, face: FaceId) {
+		self.0.remove(&face);
+	}
+}
+
+impl graphene_hash::CacheHash for RegionFills {
+	fn cache_hash<H: core::hash::Hasher>(&self, state: &mut H) {
+		self.0.len().cache_hash(state);
+		for (face_id, color) in &self.0 {
+			face_id.cache_hash(state);
+			color.cache_hash(state);
+		}
+	}
+}
 
 impl PointId {
 	/// The filler naming nothing, carried by pool points that are handles rather than anchors.
@@ -459,16 +529,14 @@ impl SegmentGraph {
 		None
 	}
 
-	/// Returns the fillable faces of the segment graph: bounded regions, skipping the unbounded
-	/// silhouette orbits and any face classified as deliberate negative space by its boundary winding.
-	/// Negative space loops are subtracted from any separately-bounded face covering them, so a
-	/// reverse-wound contour still punches its hole when it shares no points with what surrounds it.
-	pub fn construct_faces(&self) -> Vec<kurbo::BezPath> {
+	/// Returns the fillable faces of the segment graph, each with its stable topological [`FaceId`],
+	/// traced path (with holes subtracted), boundary segment IDs, and an interior sample point.
+	pub fn construct_face_regions(&self) -> Vec<FaceRegion> {
 		let orbits = self.face_orbits();
 		let (core_degree, ..) = self.two_core();
 
 		// Split the bounded orbits (negative area) into fillable faces and deliberate negative space
-		let mut kept_faces: Vec<(kurbo::BezPath, HashSet<usize>)> = Vec::new();
+		let mut kept_faces: Vec<(FaceRegion, HashSet<usize>)> = Vec::new();
 		let mut negative_regions: Vec<(kurbo::BezPath, HashSet<usize>)> = Vec::new();
 		for orbit_index in 0..orbits.face_count() {
 			if orbits.areas[orbit_index] > 0. {
@@ -483,9 +551,25 @@ impl SegmentGraph {
 			}
 
 			let path = orbits.paths[orbit_index].clone();
+			let area = orbits.areas[orbit_index].abs();
 			let segment_set: HashSet<usize> = sides.iter().map(|side| side.segment_index).collect();
+			let build_region = |path: kurbo::BezPath| {
+				let half_edges: Vec<(SegmentId, bool)> = non_spur_sides.iter().map(|side| (self.ids[side.segment_index], side.reversed)).collect();
+				let boundary_segments: Vec<SegmentId> = non_spur_sides.iter().map(|side| self.ids[side.segment_index]).collect();
+				let boundary_curves: Vec<PathSeg> = non_spur_sides.iter().map(|side| self.segment(side.segment_index, side.reversed)).collect();
+				let id = FaceId::from_boundary_half_edges(&half_edges);
+				let interior_point = compute_face_interior_point(&path);
+				FaceRegion {
+					id,
+					path,
+					boundary_segments,
+					boundary_curves,
+					interior_point,
+					area,
+				}
+			};
 			if non_spur_sides.iter().any(|side| side.reversed) {
-				kept_faces.push((path, segment_set));
+				kept_faces.push((build_region(path), segment_set));
 				continue;
 			}
 
@@ -501,7 +585,7 @@ impl SegmentGraph {
 			if is_standalone_loop || surrounded_by_one_face {
 				negative_regions.push((path, segment_set));
 			} else {
-				kept_faces.push((path, segment_set));
+				kept_faces.push((build_region(path), segment_set));
 			}
 		}
 
@@ -512,14 +596,23 @@ impl SegmentGraph {
 			let Some(first_segment) = negative_path.segments().next() else { continue };
 			let sample = first_segment.eval(0.5);
 			let reversed_negative = negative_path.reverse_subpaths();
-			for (face_path, face_segments) in kept_faces.iter_mut() {
-				if face_segments.is_disjoint(negative_segments) && kurbo::Shape::winding(face_path, sample) != 0 {
-					face_path.extend(reversed_negative.clone());
+			for (region, face_segments) in kept_faces.iter_mut() {
+				if face_segments.is_disjoint(negative_segments) && kurbo::Shape::winding(&region.path, sample) != 0 {
+					region.path.extend(reversed_negative.clone());
+					region.interior_point = compute_face_interior_point(&region.path);
 				}
 			}
 		}
 
-		kept_faces.into_iter().map(|(path, _)| path).collect()
+		kept_faces.into_iter().map(|(region, _)| region).collect()
+	}
+
+	/// Returns the fillable faces of the segment graph: bounded regions, skipping the unbounded
+	/// silhouette orbits and any face classified as deliberate negative space by its boundary winding.
+	/// Negative space loops are subtracted from any separately-bounded face covering them, so a
+	/// reverse-wound contour still punches its hole when it shares no points with what surrounds it.
+	pub fn construct_faces(&self) -> Vec<kurbo::BezPath> {
+		self.construct_face_regions().into_iter().map(|region| region.path).collect()
 	}
 }
 
@@ -554,6 +647,23 @@ impl Vector {
 	/// Returns the fillable faces of the segment graph, one closed path per bounded face.
 	pub fn construct_faces(&self, paths: &List<Path>) -> Vec<kurbo::BezPath> {
 		SegmentGraph::new(self, paths).construct_faces()
+	}
+
+	/// Returns the fillable face regions of the segment graph, each with its stable [`FaceId`] and boundary metadata.
+	pub fn construct_face_regions(&self, paths: &List<Path>) -> Vec<FaceRegion> {
+		SegmentGraph::new(self, paths).construct_face_regions()
+	}
+
+	/// Finds the smallest-area bounded face region containing `point` in local vector coordinates.
+	pub fn face_region_at_point(&self, paths: &List<Path>, point: DVec2) -> Option<FaceRegion> {
+		if !point.is_finite() {
+			return None;
+		}
+		let pt = kurbo::Point::new(point.x, point.y);
+		self.construct_face_regions(paths)
+			.into_iter()
+			.filter(|region| kurbo::Shape::winding(&region.path, pt) != 0)
+			.min_by(|a, b| a.area.total_cmp(&b.area))
 	}
 
 	/// The direction of travel through every pool point in O(points + references), following the contour that passes

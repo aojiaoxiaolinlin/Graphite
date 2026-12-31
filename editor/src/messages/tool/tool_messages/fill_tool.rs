@@ -10,6 +10,7 @@ use graphene_std::color::SRGBA8;
 use graphene_std::raster::color::Color;
 use graphene_std::vector::misc::dvec2_to_point;
 use graphene_std::vector::style::FillChoice;
+use graphene_std::vector::{FaceRegion, VectorModificationType};
 use kurbo::{BezPath, DEFAULT_ACCURACY, Rect, Shape};
 
 #[derive(Default, ExtractField)]
@@ -167,13 +168,15 @@ impl Fsm for FillToolFsmState {
 				let use_secondary = input.keyboard.get(Key::Shift as usize);
 				let preview_color = if use_secondary { global_tool_data.secondary_color } else { global_tool_data.primary_color };
 
-				// Pattern the layer the fill would land on, over its whole expanse when the color is its entire content, except a raster layer a click skips
-				if let Some(layer) = fill_target_layer(document, input, viewport)
+				// Pattern the layer (or the specific planar face under the pointer on a branching mesh) that the fill would land on, except a raster layer a click skips
+				if let Some((layer, hovered_face)) = fill_target_layer_or_face(document, input, viewport)
 					&& !NodeGraphLayer::is_raster_layer(layer, &mut document.network_interface)
 				{
 					let color_hex = SRGBA8::from(preview_color).to_css_hex();
 
-					if paints_whole_expanse(layer, &document.network_interface) {
+					if let Some(face) = hovered_face {
+						overlay_context.fill_path_pattern(&face.path, document.metadata().transform_to_viewport_if_feeds(layer, &document.network_interface), &color_hex);
+					} else if paints_whole_expanse(layer, &document.network_interface) {
 						let expanse = whole_expanse_rect(layer, document, overlay_context.viewport.size().into_dvec2());
 						overlay_context.fill_path_pattern(&expanse, DAffine2::IDENTITY, &color_hex);
 					} else {
@@ -193,7 +196,7 @@ impl Fsm for FillToolFsmState {
 				self
 			}
 			(FillToolFsmState::Ready, color_event) => {
-				let Some(layer_identifier) = fill_target_layer(document, input, viewport) else { return self };
+				let Some((layer_identifier, target_face)) = fill_target_layer_or_face(document, input, viewport) else { return self };
 
 				// A whole-expanse color chain (existing, or newly started on a blank layer) routes to its 'Color' node; geometry gets its Fill set
 				let route_to_color_chain = routes_to_color_chain(layer_identifier, &document.network_interface);
@@ -210,7 +213,15 @@ impl Fsm for FillToolFsmState {
 
 				// Left open until the release, so Esc or right-click while the button is held can still roll the fill back
 				responses.add(DocumentMessage::StartTransaction);
-				if route_to_color_chain {
+				if let Some(face) = target_face {
+					responses.add(GraphOperationMessage::Vector {
+						layer: layer_identifier,
+						modification_type: VectorModificationType::SetRegionFill {
+							region: face.id,
+							color: Some(color),
+						},
+					});
+				} else if route_to_color_chain {
 					responses.add(GraphOperationMessage::ColorValueSet { layer: layer_identifier, color });
 				} else {
 					responses.add(GraphOperationMessage::FillColorSet {
@@ -256,6 +267,51 @@ impl Fsm for FillToolFsmState {
 /// a layer the Gradient tool painted, since a whole-expanse gradient gives way to a solid color.
 fn routes_to_color_chain(layer: LayerNodeIdentifier, network_interface: &NodeNetworkInterface) -> bool {
 	get_upstream_color_value_node_id(layer, network_interface).is_some() || replaceable_paint_chain(layer, network_interface).is_some()
+}
+
+/// The layer the fill acts on, plus the specific planar face region under the pointer when the layer
+/// is a branching vector mesh with multiple adjacent regions (or a single unfilled region enclosed by
+/// intersecting strokes).
+fn fill_target_layer_or_face(
+	document: &DocumentMessageHandler,
+	input: &InputPreprocessorMessageHandler,
+	viewport: &ViewportMessageHandler,
+) -> Option<(LayerNodeIdentifier, Option<FaceRegion>)> {
+	let pointer = input.mouse.position;
+	let face_in_layer = |layer: LayerNodeIdentifier| -> Option<FaceRegion> {
+		let vector = document.network_interface.compute_modified_vector(layer)?;
+		if !vector.use_face_fill() {
+			return None;
+		}
+		let to_viewport = document.metadata().transform_to_viewport_if_feeds(layer, &document.network_interface);
+		if to_viewport.matrix2.determinant().abs() < f64::EPSILON {
+			return None;
+		}
+		let local_point = to_viewport.inverse().transform_point2(pointer);
+		vector.face_region_at_point(local_point)
+	};
+
+	if let Some(layer) = fill_target_layer(document, input, viewport) {
+		let face = face_in_layer(layer);
+		return Some((layer, face));
+	}
+
+	// An unfilled branching mesh (e.g. intersecting strokes with no layer fill yet) won't be hit by `document.click`
+	// when clicking inside an enclosed region, so fall back to checking visible unlocked branching layers by face winding.
+	for layer in document.metadata().all_layers() {
+		if layer == LayerNodeIdentifier::ROOT_PARENT
+			|| document.network_interface.is_artboard(&layer.to_node(), &[])
+			|| !document.network_interface.is_visible(&layer.to_node(), &[])
+			|| document.network_interface.is_locked(&layer.to_node(), &[])
+		{
+			continue;
+		}
+		if let Some(face) = face_in_layer(layer) {
+			return Some((layer, Some(face)));
+		}
+	}
+
+	None
 }
 
 /// The layer the fill acts on: the one under the cursor, or else a selected, unlocked layer with no geometry of its own
@@ -858,5 +914,67 @@ mod test_fill {
 			get_upstream_color_value_node_id(layer, &document.network_interface).is_none(),
 			"only a 'Merge' layer may have a whole-expanse color chain started on it"
 		);
+	}
+
+	#[tokio::test]
+	async fn branching_mesh_fills_adjacent_faces_independently_and_aborts_cleanly() {
+		use crate::messages::tool::tool_messages::freehand_tool::{FreehandOptionsUpdate, FreehandToolMessage};
+
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.select_tool(ToolType::Freehand).await;
+		editor
+			.handle_message(ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+				options: FreehandOptionsUpdate::Smooth(false),
+			}))
+			.await;
+
+		// Closed rectangle + Shift-appended vertical divider => 2 adjacent planar faces on one layer
+		editor
+			.drag_path(
+				&[
+					DVec2::new(100., 100.),
+					DVec2::new(300., 100.),
+					DVec2::new(300., 300.),
+					DVec2::new(100., 300.),
+					DVec2::new(100., 100.),
+				],
+				ModifierKeys::empty(),
+			)
+			.await;
+		let layer = editor.active_document().metadata().all_layers().next().unwrap();
+		editor.handle_message(NodeGraphMessage::SelectedNodesSet { nodes: vec![layer.to_node()] }).await;
+		editor.drag_path(&[DVec2::new(200., 80.), DVec2::new(200., 320.)], ModifierKeys::SHIFT).await;
+
+		let (regions, to_viewport) = {
+			let doc = editor.active_document();
+			let vec = doc.network_interface.compute_modified_vector(layer).unwrap();
+			(vec.construct_face_regions(), doc.metadata().transform_to_viewport(layer))
+		};
+		assert_eq!(regions.len(), 2);
+
+		let p0 = to_viewport.transform_point2(regions[0].interior_point);
+		let p1 = to_viewport.transform_point2(regions[1].interior_point);
+
+		// Primary click fills face 0, Shift+click fills face 1 with secondary color
+		editor.select_primary_color(Color::GREEN).await;
+		editor.select_secondary_color(Color::YELLOW).await;
+		editor.click_tool(ToolType::Fill, MouseKeys::LEFT, p0, ModifierKeys::empty()).await;
+		editor.click_tool(ToolType::Fill, MouseKeys::LEFT, p1, ModifierKeys::SHIFT).await;
+
+		let (_, modification) = editor.active_document().network_interface.layer_path_node(layer).unwrap();
+		let fills = modification.unwrap().region_fills();
+		assert_eq!(fills.get(&regions[0].id).copied().map(SRGBA8::from), Some(SRGBA8::from(Color::GREEN)));
+		assert_eq!(fills.get(&regions[1].id).copied().map(SRGBA8::from), Some(SRGBA8::from(Color::YELLOW)));
+
+		// Pressing on face 0 and hitting Escape rolls back the new fill without altering face 0 or face 1
+		editor.select_primary_color(Color::RED).await;
+		editor.left_mousedown(p0.x, p0.y, ModifierKeys::empty()).await;
+		editor.press(Key::Escape, ModifierKeys::empty()).await;
+
+		let (_, modification) = editor.active_document().network_interface.layer_path_node(layer).unwrap();
+		let fills = modification.unwrap().region_fills();
+		assert_eq!(fills.get(&regions[0].id).copied().map(SRGBA8::from), Some(SRGBA8::from(Color::GREEN)));
+		assert_eq!(fills.get(&regions[1].id).copied().map(SRGBA8::from), Some(SRGBA8::from(Color::YELLOW)));
 	}
 }

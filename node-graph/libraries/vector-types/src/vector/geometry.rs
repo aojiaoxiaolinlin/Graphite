@@ -2,7 +2,7 @@ use super::contour::{OrientedContour, oriented_contours};
 use super::geometry_cache::SetVectorPaths;
 use super::misc::{HandleId, ManipulatorGroup, ManipulatorPointId};
 use super::path::{Path, paths_from_item_attributes};
-use super::vector_attributes::{FoundSubpath, PointId, SegmentId};
+use super::vector_attributes::{FaceRegion, FoundSubpath, PointId, SegmentId};
 use super::vector_types::Vector;
 use core_types::list::{Item, List};
 use glam::{DAffine2, DVec2};
@@ -170,6 +170,18 @@ impl VectorGeometry {
 
 	pub fn check_point_inside_shape(&self, transform: DAffine2, point: DVec2) -> bool {
 		self.vector.check_point_inside_shape(&self.paths, transform, point)
+	}
+
+	pub fn use_face_fill(&self) -> bool {
+		self.vector.use_face_fill(&self.paths)
+	}
+
+	pub fn construct_face_regions(&self) -> Vec<FaceRegion> {
+		self.vector.construct_face_regions(&self.paths)
+	}
+
+	pub fn face_region_at_point(&self, point: DVec2) -> Option<FaceRegion> {
+		self.vector.face_region_at_point(&self.paths, point)
 	}
 
 	pub fn start_connected(&self, point: PointId) -> impl Iterator<Item = SegmentId> {

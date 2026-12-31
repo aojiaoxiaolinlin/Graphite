@@ -14,7 +14,7 @@ use core_types::color::Color;
 use core_types::color::SRGBA8;
 use core_types::consts::DEFAULT_FONT_SIZE;
 use core_types::list::ATTR_APPEARANCE;
-use core_types::list::{ATTR_GEOMETRY_CACHE, ATTR_PATHS};
+use core_types::list::{ATTR_GEOMETRY_CACHE, ATTR_PATHS, ATTR_REGION_FILLS};
 use core_types::list::{Item, List, NodeIdPath};
 use core_types::math::quad::Quad;
 use core_types::transform::Footprint;
@@ -43,7 +43,8 @@ use graphic_types::vector_types::vector::click_target::{ClickTarget, FreePoint, 
 use graphic_types::vector_types::vector::misc::dvec2_to_point;
 use graphic_types::vector_types::vector::style::{RenderMode, StrokeAlign, StrokeCap, StrokeJoin};
 use graphic_types::vector_types::vector::{
-	GeometryCache, Path, PlacedContours, contour_bezpaths, contours_bounding_box, contours_stroke_inclusive_bounding_box, edit_item_geometry, edit_list_row_geometry, no_paths,
+	FaceRegion, GeometryCache, Path, PlacedContours, RegionFills, contour_bezpaths, contours_bounding_box, contours_stroke_inclusive_bounding_box, edit_item_geometry, edit_list_row_geometry,
+	no_paths,
 };
 use graphic_types::{Adjustment, Appearance, Artboard, BevelStyle, Cover, Coverage, EffectOperation, Effects, FillAndStroke, Generator, Graphic, Vector};
 use kurbo::{Affine, BezPath, Cap, Join, PathEl, Shape};
@@ -205,9 +206,21 @@ impl<'a> ItemRef<'a, Vector> {
 		}
 	}
 
-	/// Whether SVG fills the item's faces, as its segments branch, rather than the interiors of its contours.
+	fn face_regions(self) -> Arc<[FaceRegion]> {
+		let Some(vector) = self.element() else { return Arc::default() };
+		match self.attribute::<GeometryCache>(ATTR_GEOMETRY_CACHE) {
+			Some(cache) => cache.face_regions(vector, self.paths()),
+			None => vector.construct_face_regions(self.paths()).into(),
+		}
+	}
+
+	fn region_fills(self) -> Option<&'a RegionFills> {
+		self.attribute::<RegionFills>(ATTR_REGION_FILLS).filter(|fills| !fills.is_empty())
+	}
+
+	/// Whether SVG fills the item's faces, as its segments branch or carry per-face fills, rather than the interiors of its contours.
 	fn fills_faces(self) -> bool {
-		self.element().is_some_and(|vector| vector.use_face_fill(self.paths()))
+		self.element().is_some_and(|vector| vector.use_face_fill(self.paths())) || self.region_fills().is_some()
 	}
 
 	/// The contours combined into one click target path, covering what the fill paints when `filled`.
@@ -4947,18 +4960,49 @@ fn render_vector_shape_svg(item: ItemRef<'_, Vector>, vector: &Vector, opacity: 
 	});
 
 	if use_face_fill {
-		let faces = item.faces();
-		let face_outlines = faces.iter().map(|face_path| (stroke_affine * face_path).to_svg());
-		emit_svg_fill_paths(
-			render,
-			face_outlines,
-			fill_paint,
-			item_transform,
-			element_transform,
-			applied_stroke_transform,
-			bounds_matrix,
-			render_params,
-		);
+		if let Some(region_fills) = item.region_fills() {
+			let regions = item.face_regions();
+			for region in regions.iter() {
+				let d = (stroke_affine * &region.path).to_svg();
+				if let Some(color) = region_fills.get(region.id) {
+					let override_paint = Graphic::Color(Item::new_from_element(color));
+					emit_svg_fill_paths(
+						render,
+						[d],
+						Some(&override_paint),
+						item_transform,
+						element_transform,
+						applied_stroke_transform,
+						bounds_matrix,
+						render_params,
+					);
+				} else if fill_paint.is_some() {
+					emit_svg_fill_paths(
+						render,
+						[d],
+						fill_paint,
+						item_transform,
+						element_transform,
+						applied_stroke_transform,
+						bounds_matrix,
+						render_params,
+					);
+				}
+			}
+		} else {
+			let faces = item.faces();
+			let face_outlines = faces.iter().map(|face_path| (stroke_affine * face_path).to_svg());
+			emit_svg_fill_paths(
+				render,
+				face_outlines,
+				fill_paint,
+				item_transform,
+				element_transform,
+				applied_stroke_transform,
+				bounds_matrix,
+				render_params,
+			);
+		}
 	}
 
 	render.leaf_tag("path", |attributes| {
@@ -5397,11 +5441,24 @@ fn render_vector_item_to_backend(
 		}
 	};
 
-	let use_face_fill = element.use_face_fill(element_paths);
+	let region_fills = item.region_fills();
+	let use_face_fill = element.use_face_fill(element_paths) || region_fills.is_some();
 	let do_fill = |backend: &mut dyn RenderBackend| {
 		if use_face_fill {
-			for face_path in item.faces().iter() {
-				do_fill_path(backend, &(stroke_affine * face_path));
+			if let Some(region_fills) = region_fills {
+				for region in item.face_regions().iter() {
+					let placed_face = stroke_affine * &region.path;
+					if let Some(color) = region_fills.get(region.id) {
+						let paint = if render_params.for_mask { Color::WHITE.with_alpha(color.a()) } else { color };
+						backend.fill(&placed_face, element_transform, &Paint::Solid(paint));
+					} else {
+						do_fill_path(backend, &placed_face);
+					}
+				}
+			} else {
+				for face_path in item.faces().iter() {
+					do_fill_path(backend, &(stroke_affine * face_path));
+				}
 			}
 		} else {
 			do_fill_path(backend, path);
@@ -5568,7 +5625,7 @@ fn collect_vector_items_metadata<'a>(items: impl Iterator<Item = ItemRef<'a, Vec
 					extend_targets_from_bezpaths(&mut click_targets_unwrapped, appearance, &split_bezpath_contours(override_path), item_relative_transform);
 					click_targets_unwrapped.into_iter().map(Arc::new).collect()
 				}
-				None if is_filled_for_hit_testing(appearance) => {
+				None if is_filled_for_hit_testing(appearance) || item.region_fills().is_some() => {
 					let mut click_targets_unwrapped = Vec::new();
 					extend_targets_from_vector(&mut click_targets_unwrapped, appearance, item, item_relative_transform, true);
 					click_targets_unwrapped.into_iter().map(Arc::new).collect()
@@ -5584,7 +5641,11 @@ fn collect_vector_items_metadata<'a>(items: impl Iterator<Item = ItemRef<'a, Vec
 			// Only item 0 is recorded since editing tools can only target a single item currently.
 			// If that item has no paint attribute, none is recorded.
 			if let std::collections::hash_map::Entry::Vacant(e) = metadata.vector_data.entry(element_id) {
-				e.insert(Arc::new(Item::new_from_element(source.clone()).with_attribute(ATTR_PATHS, source_paths.clone())));
+				let mut recorded = Item::new_from_element(source.clone()).with_attribute(ATTR_PATHS, source_paths.clone());
+				if let Some(region_fills) = item.region_fills() {
+					recorded.set_attribute(ATTR_REGION_FILLS, region_fills.clone());
+				}
+				e.insert(Arc::new(recorded));
 
 				if let Some(appearance) = appearance {
 					metadata.appearance_attributes.insert(element_id, Arc::new(appearance.clone()));
@@ -5710,7 +5771,8 @@ impl Render for List<Vector> {
 /// The target's path is shared through the item's geometry cache with every copy drawing the same geometry.
 fn extend_targets_from_vector(targets: &mut Vec<ClickTarget>, appearance: Option<&Appearance>, item: ItemRef<'_, Vector>, transform: DAffine2, close_filled_contours: bool) {
 	// Click targets cover a filled layer's fill so a click anywhere on it hits
-	let target_path = item.target_path(close_filled_contours && is_filled_for_hit_testing(appearance));
+	let has_fill = is_filled_for_hit_testing(appearance) || item.region_fills().is_some();
+	let target_path = item.target_path(close_filled_contours && has_fill);
 	push_path_target(targets, appearance, target_path, &item.contours(), transform);
 
 	let Some(geometry) = item.element() else { return };
