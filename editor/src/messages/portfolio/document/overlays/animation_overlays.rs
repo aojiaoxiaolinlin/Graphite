@@ -267,6 +267,7 @@ fn sample_root_at(document: &DocumentMessageHandler, root: InstanceId, tick: u64
 		looping: false,
 		parameters: BTreeMap::new(),
 		clocks: BTreeMap::new(),
+		rigs: BTreeMap::new(),
 	};
 	evaluate_timeline(&document.animation, &document.network_interface, &request, PlaybackPosition::exact(tick)).ok()
 }
@@ -745,6 +746,7 @@ mod tests {
 					looping: false,
 					parameters: BTreeMap::new(),
 					clocks: BTreeMap::new(),
+					rigs: BTreeMap::new(),
 				})
 				.expect("sample timeline");
 
@@ -971,6 +973,7 @@ mod tests {
 				looping: false,
 				parameters: BTreeMap::new(),
 				clocks: BTreeMap::new(),
+				rigs: BTreeMap::new(),
 			})
 			.unwrap();
 		assert_eq!(pose_redrawn[0].slots[0].attachment.as_deref(), Some("redrawn"));
@@ -997,6 +1000,7 @@ mod tests {
 				looping: false,
 				parameters: BTreeMap::new(),
 				clocks: BTreeMap::new(),
+				rigs: BTreeMap::new(),
 			})
 			.unwrap();
 		assert_eq!(pose_undone[0].slots[0].attachment.as_deref(), Some("smear"));
@@ -1023,6 +1027,7 @@ mod tests {
 				looping: false,
 				parameters: BTreeMap::new(),
 				clocks: BTreeMap::new(),
+				rigs: BTreeMap::new(),
 			})
 			.unwrap();
 		assert_eq!(pose_redone[0].slots[0].attachment.as_deref(), Some("redrawn"));

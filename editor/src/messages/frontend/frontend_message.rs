@@ -152,6 +152,9 @@ pub enum FrontendMessage {
 	UpdateAnimationView {
 		view: Box<crate::messages::animation::view::AnimationView>,
 	},
+	UpdateAnimationPanel {
+		state: Box<crate::messages::animation::panel::AnimationPanelState>,
+	},
 	UpdateAnimationPlayhead {
 		#[serde(rename = "documentId")]
 		document_id: DocumentId,

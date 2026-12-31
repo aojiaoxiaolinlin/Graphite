@@ -1,4 +1,4 @@
-//! Phase 0 draft catalog. Keep tools/list limited to executable tools until the backends land.
+//! Animation tools for headless sessions and live desktop documents.
 //! AnimationRequest::parse is shared with desktop IPC. Timeline IDs use native project integers,
 //! symbol and layer IDs use the editor's decimal strings.
 
@@ -59,6 +59,24 @@ fn parameters() -> Value {
 	json!({"type":"object", "additionalProperties":{"type":["number","boolean"]}})
 }
 
+fn rig_inputs() -> Value {
+	let weight = json!({"type":"number", "minimum":0, "maximum":1});
+	let layer = object(
+		&[],
+		json!({
+			"tick":{"type":"number"}, "looping":{"type":"boolean"}, "weight":weight, "parameters":parameters()
+		}),
+	);
+	let inputs = object(
+		&[],
+		json!({
+			"skin":text(), "layers":{"type":"object", "additionalProperties":layer},
+			"ikWeights":{"type":"object", "additionalProperties":weight}
+		}),
+	);
+	json!({"type":"object", "propertyNames":{"pattern":"^[0-9]+$"}, "additionalProperties":inputs})
+}
+
 fn timeline_operation() -> Value {
 	let mut overrides = object(
 		&["op", "instanceId"],
@@ -114,7 +132,7 @@ pub fn animation_tools() -> Vec<ToolDefinition> {
 				&["instanceId"],
 				json!({
 					"instanceId":id(), "tick":tick(), "looping":{"type":"boolean"}, "parameters":parameters(),
-					"clocks":{"type":"object", "additionalProperties":{"type":"number"}}
+					"clocks":{"type":"object", "additionalProperties":{"type":"number"}}, "rigs":rig_inputs()
 				}),
 			),
 		},
@@ -135,7 +153,7 @@ pub fn animation_tools() -> Vec<ToolDefinition> {
 		},
 		ToolDefinition {
 			name: "propose_inbetween",
-			description: "Create a candidate for a slot at startTick < tick < endTick in one undo step. Keep the source exposure until acceptance.",
+			description: "Preview a slot at startTick < tick < endTick. Returns a comparison PNG and an accept payload for edit_timeline. Submit it with a new requestId to replace one frame in one undo step.",
 			input_schema: write(
 				&["clipId", "slot", "startTick", "tick", "endTick"],
 				json!({
@@ -152,11 +170,15 @@ mod tests {
 	use crate::schema::AnimationRequest;
 
 	#[test]
-	fn seven_draft_schemas_match_typed_reads_and_single_undo_writes() {
+	fn seven_schemas_match_typed_reads_and_single_undo_writes() {
 		let cases = [
 			("read_symbols", json!({}), false),
 			("read_timeline", json!({}), false),
-			("sample_timeline", json!({"instanceId":10,"tick":12000,"parameters":{"wind":0.4},"clocks":{"glow":400}}), false),
+			(
+				"sample_timeline",
+				json!({"instanceId":10,"tick":12000,"parameters":{"wind":0.4},"clocks":{"glow":400},"rigs":{"10":{"skin":"day","layers":{"upper":{"tick":250}},"ikWeights":{"wrist":0.8}}}}),
+				false,
+			),
 			("export_g2da", json!({"path":"swing.g2da"}), false),
 			("edit_symbols", json!({"operation":{"op":"editInstance","instanceId":"10","opacity":0.5}}), true),
 			(
@@ -169,6 +191,7 @@ mod tests {
 		let tools = animation_tools();
 		assert_eq!(tools.len(), cases.len());
 		for (name, mut args, write) in cases {
+			assert!(crate::animation::is_tool(name));
 			let schema = &tools.iter().find(|tool| tool.name == name).unwrap().input_schema;
 			assert_eq!(schema["type"], "object");
 			assert_eq!(schema["additionalProperties"], false);
@@ -210,6 +233,7 @@ mod tests {
 			("read_timeline", json!({"operations":[]})),
 			("sample_timeline", json!({"instanceId":10,"tick":4294967296_u64})),
 			("sample_timeline", json!({"instanceId":10,"parameters":{"wind":"high"}})),
+			("sample_timeline", json!({"instanceId":10,"rigs":{"10":{"layers":{"upper":{"tick":"fast"}}}}})),
 			("export_g2da", json!({"path":" "})),
 			(
 				"edit_symbols",

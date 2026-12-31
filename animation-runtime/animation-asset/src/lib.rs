@@ -7,6 +7,7 @@ pub use binary::{Binary, BinaryError, Precision};
 pub use geometry::*;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const VERSION: u32 = 1;
 pub type Tick = u32;
@@ -46,6 +47,8 @@ pub struct Asset {
 #[serde(deny_unknown_fields)]
 pub struct Definition {
 	pub id: Id,
+	#[serde(default, skip_serializing_if = "Rig::is_empty")]
+	pub rig: Rig,
 	#[serde(default)]
 	pub parameters: Vec<Parameter>,
 	#[serde(default)]
@@ -57,6 +60,49 @@ pub struct Definition {
 	#[serde(default)]
 	pub instances: Vec<Instance>,
 	pub clips: Vec<Clip>,
+}
+
+/// Additional bindings are stored in a separate G2DA block, in definition order.
+#[derive(Debug, Default, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Rig {
+	pub two_bone_ik: Vec<TwoBoneIk>,
+	pub skins: BTreeMap<Id, BTreeMap<Id, Id>>,
+	pub layers: Vec<MotionLayer>,
+}
+
+impl Rig {
+	pub fn is_empty(&self) -> bool {
+		self.two_bone_ik.is_empty() && self.skins.is_empty() && self.layers.is_empty()
+	}
+}
+
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwoBoneIk {
+	pub root: Id,
+	pub mid: Id,
+	pub tip: Id,
+	pub clockwise: bool,
+	pub target: IkTarget,
+	#[serde(default = "normal_rate")]
+	pub weight: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IkTarget {
+	pub x: Id,
+	pub y: Id,
+}
+
+#[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MotionLayer {
+	pub id: Id,
+	pub clip: Id,
+	pub mask: Vec<Id>,
+	pub weight: f64,
 }
 
 #[derive(Debug, Serialize, Deserialize, borsh::BorshSerialize, borsh::BorshDeserialize)]

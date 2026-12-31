@@ -1,8 +1,10 @@
 //! Resolve the selected drawing after channel evaluation, exposure selection and joint solving.
-use super::Pose;
+use super::{Pose, RigInputs};
 use crate::messages::portfolio::document::utility_types::document_metadata::{DocumentMetadata, LayerNodeIdentifier};
 use crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface;
-use document_format::animation::{Animation, BendPool, Definition, Deformation, Influence, TimelineError};
+use crate::selection::symbols::placement_matrix;
+use animation_rig::{Bone, solve_two_bone};
+use document_format::animation::{Animation, BendPool, Definition, Deformation, Influence, ParameterValue, Rig, TimelineError};
 use glam::{DAffine2, DVec2};
 use graph_craft::document::NodeId;
 use graphene_std::vector::{VectorGeometry, curve_type_at};
@@ -12,7 +14,7 @@ use std::collections::BTreeMap;
 
 pub(super) type MorphWeights<'a> = BTreeMap<(&'a str, &'a str), f64>;
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ContourPose {
 	pub start: u32,
 	/// Each segment lists its zero, one or two handles followed by its endpoint.
@@ -21,6 +23,12 @@ pub struct ContourPose {
 }
 
 fn source(network: &NodeNetworkInterface, layer: Option<u64>, name: &str, binding: &Deformation) -> Result<(LayerNodeIdentifier, VectorGeometry), TimelineError> {
+	let (layer, vector) = drawing(network, layer, name)?;
+	binding.check_point_count(name, vector.point_count())?;
+	Ok((layer, vector))
+}
+
+fn drawing(network: &NodeNetworkInterface, layer: Option<u64>, name: &str) -> Result<(LayerNodeIdentifier, VectorGeometry), TimelineError> {
 	let id = layer.ok_or_else(|| TimelineError::reference("deformation layer", name))?;
 	let layer = LayerNodeIdentifier::new_unchecked(NodeId(id));
 	let vector = network
@@ -37,7 +45,6 @@ fn source(network: &NodeNetworkInterface, layer: Option<u64>, name: &str, bindin
 			Some(geometry)
 		})
 		.ok_or_else(|| TimelineError::reference("deformation vector layer", id))?;
-	binding.check_point_count(name, vector.point_count())?;
 	Ok((layer, vector))
 }
 
@@ -99,7 +106,53 @@ fn attachment_transform(layer: LayerNodeIdentifier, definition: &Definition, net
 	transform
 }
 
+/// The unmodified pool is the reference for an inbetween's morph offsets, even for a rigid drawing.
+pub(super) fn rest_drawing(slot: &mut super::SlotPose, definition: &Definition, network: &NodeNetworkInterface) -> Result<Vec<DVec2>, TimelineError> {
+	let name = slot.attachment.as_deref().unwrap_or_default();
+	let (layer, vector) = drawing(network, slot.layer_id, name)?;
+	let transform = attachment_transform(layer, definition, network);
+	let rest: Vec<_> = vector.positions().map(|point| transform.transform_point2(point)).collect();
+	if slot.points.is_empty() {
+		slot.contours = outlines(&vector, None, name)?;
+		slot.points = rest.iter().map(|&point| slot.world.transform_point2(point)).collect();
+	}
+	Ok(rest)
+}
+
 impl Pose {
+	pub(super) fn solve_ik(&mut self, rig: &Rig, inputs: Option<&RigInputs>) {
+		if rig.two_bone_ik.is_empty() {
+			return;
+		}
+		let parents: BTreeMap<_, _> = rig.joints.iter().map(|joint| (&joint.id, joint.parent.as_ref())).collect();
+		let scalar = |id: &str| match self.parameters[id] {
+			ParameterValue::Scalar(v) => v,
+			ParameterValue::Bool(_) => unreachable!("validated IK axis"),
+		};
+		for ik in &rig.two_bone_ik {
+			let weight = inputs.and_then(|controls| controls.ik_weights.get(&ik.tip)).copied().unwrap_or(ik.weight);
+			let target = DVec2::new(scalar(&ik.target.x), scalar(&ik.target.y));
+			let mut parent = DAffine2::IDENTITY;
+			let mut ancestor = parents[&ik.root];
+			while let Some(name) = ancestor {
+				parent = placement_matrix(self.joints[name].local, [0.; 2]) * parent;
+				ancestor = parents[name];
+			}
+			let bone = |name: &str| {
+				let local = self.joints[name].local;
+				Bone {
+					translation: local.translation.into(),
+					rotation: local.rotation,
+					scale: local.scale.into(),
+				}
+			};
+			let tip = self.joints[&ik.tip].local.translation.into();
+			let [root, mid] = solve_two_bone(parent, bone(&ik.root), bone(&ik.mid), tip, target, ik.clockwise, weight);
+			self.joints.get_mut(&ik.root).expect("validated IK root").local.rotation = root;
+			self.joints.get_mut(&ik.mid).expect("validated IK mid").local.rotation = mid;
+		}
+	}
+
 	pub(super) fn deform(&mut self, definition: &Definition, network: &NodeNetworkInterface, weights: &MorphWeights) -> Result<(), TimelineError> {
 		let rig = &definition.rig;
 		for (slot, drawing) in rig.slots.iter().zip(&mut self.slots) {

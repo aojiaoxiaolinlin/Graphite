@@ -81,6 +81,7 @@ pub(crate) struct App {
 	active_mcp_ipc: Option<PendingMcpIpc>,
 	viewport_frames_bound: u64,
 	window_frames_presented: u64,
+	animation_views_sent: u64,
 	viewport_logical_offset: DVec2,
 	exiting: bool,
 	exit_reason: ExitReason,
@@ -240,6 +241,7 @@ impl App {
 			active_mcp_ipc: None,
 			viewport_frames_bound: 0,
 			window_frames_presented: 0,
+			animation_views_sent: 0,
 			viewport_logical_offset: DVec2::ZERO,
 			exiting: false,
 			exit_reason: ExitReason::Shutdown,
@@ -743,6 +745,7 @@ impl App {
 		let dispatched = self.desktop_wrapper.dispatch_ipc(&req.method, req.params, self.viewport_logical_offset);
 		self.handle_desktop_frontend_messages(dispatched.frontend_messages);
 		match dispatched.outcome {
+			Ok(IpcDispatchOutcome::ExportG2da(job)) => mcp_ipc::export_g2da(&self.async_runtime_handle, job, req.reply),
 			Ok(IpcDispatchOutcome::Immediate(value)) => {
 				let _ = req.reply.send(Ok(value));
 			}
@@ -923,6 +926,7 @@ impl App {
 						"revision": state.revision,
 						"viewportFramesBound": self.viewport_frames_bound,
 						"windowFramesPresented": self.window_frames_presented,
+						"animationViewsSent": self.animation_views_sent,
 						"viewportSize": [texture.width(), texture.height()],
 						"pixel": pixel_info,
 					})));
@@ -974,6 +978,9 @@ impl App {
 	}
 
 	fn send_or_queue_ui_message(&mut self, message: Vec<FrontendMessage>) {
+		if self.mcp_ipc_handle.is_some() && message.iter().any(|item| matches!(item, FrontendMessage::UpdateAnimationView { .. })) {
+			self.animation_views_sent += 1;
+		}
 		if self.ui_initialized {
 			self.ui.send(UiCommand::Message(message));
 		} else {

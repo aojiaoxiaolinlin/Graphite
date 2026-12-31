@@ -144,7 +144,7 @@ fn contours(slot: &timeline::SlotPose, smear: &[PathSeg]) -> Vec<Vec<PathSeg>> {
 			})
 			.collect(),
 		Some("guard") => vec![polygon(&[(-1., -3.), (0., -3.), (0., -2.), (1., -2.), (1., 3.), (-1., 3.), (-1., -3.)])],
-		Some("sleeve") => {
+		Some("sleeve" | "day" | "night") => {
 			let [contour] = &slot.contours[..] else { panic!("expected a single sleeve outline") };
 			assert!(contour.closed);
 			let point = |i: u32| {
@@ -168,6 +168,40 @@ fn contours(slot: &timeline::SlotPose, smear: &[PathSeg]) -> Vec<Vec<PathSeg>> {
 			vec![edges]
 		}
 		Some(name) => vec![geometry::reference(name, slot.world).to_vec()],
+	}
+}
+
+pub(super) fn observation(poses: &[timeline::Pose], tick: u32, wind: u32, flipped: usize, smear: &[PathSeg]) -> Sample {
+	let id = poses[0].instance_id;
+	Sample {
+		actor: id.0.to_string(),
+		tick,
+		wind,
+		flipped,
+		tip: poses[2].joints["tip"].world.translation.to_array(),
+		flame: poses[2].joints["flame"].local.rotation,
+		poses: poses
+			.iter()
+			.enumerate()
+			.map(|(i, p)| {
+				assert_eq!(p.clip_id.0, 101 + i as u64);
+
+				Pose {
+					path: std::iter::once(id.0.to_string()).chain(p.path.iter().map(|n| n.0.to_string())).collect(),
+					definition: p.definition_id.0.to_string(),
+					tick: p.tick,
+					slots: p
+						.slots
+						.iter()
+						.map(|s| Slot {
+							id: s.id.clone(),
+							attachment: s.attachment.clone(),
+							contours: contours(s, smear),
+						})
+						.collect(),
+				}
+			})
+			.collect(),
 	}
 }
 
@@ -196,36 +230,8 @@ fn reference(studio: &Studio, swing: &Swing, smear: &[PathSeg]) -> Vec<Sample> {
 					assert!((poses[0].joints["elbow"].local.rotation - angle.to_radians()).abs() < 1e-12);
 				}
 				assert_eq!(flipped, if tick == 14000 { 2 } else { 0 });
-				samples.push(Sample {
-					actor: id.to_string(),
-					tick,
-					wind,
-					flipped,
-					tip: poses[2].joints["tip"].world.translation.to_array(),
-					flame: poses[2].joints["flame"].local.rotation,
-					poses: poses
-						.iter()
-						.enumerate()
-						.map(|(i, p)| {
-							assert_eq!(p.clip_id.0, 101 + i as u64);
-							assert_eq!(p.definition_id.0, swing.definitions[i]);
-							Pose {
-								path: std::iter::once(id.to_string()).chain(p.path.iter().map(|n| n.0.to_string())).collect(),
-								definition: p.definition_id.0.to_string(),
-								tick: p.tick,
-								slots: p
-									.slots
-									.iter()
-									.map(|s| Slot {
-										id: s.id.clone(),
-										attachment: s.attachment.clone(),
-										contours: contours(s, smear),
-									})
-									.collect(),
-							}
-						})
-						.collect(),
-				});
+				assert!(poses.iter().map(|p| p.definition_id.0).eq(swing.definitions));
+				samples.push(observation(&poses, tick, wind, flipped, smear));
 			}
 		}
 	}

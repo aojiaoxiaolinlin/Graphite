@@ -3,6 +3,7 @@
 use super::click_target::TargetPath;
 use super::contour::contour_bezpaths;
 use super::path::Path;
+use super::vector_attributes::FaceRegion;
 use super::vector_types::{Vector, contours_bounding_box};
 use core_types::list::{ATTR_CURVE_TYPE, ATTR_GEOMETRY_CACHE, ATTR_PATHS, AttributeWitness, ElementsWitness, Item, ItemAttributeValues, List};
 use glam::{DAffine2, DVec2};
@@ -25,6 +26,7 @@ struct CachedGeometry {
 	curve_types: AttributeWitness,
 	contours: OnceLock<Arc<[BezPath]>>,
 	faces: OnceLock<Arc<[BezPath]>>,
+	face_regions: OnceLock<Arc<[FaceRegion]>>,
 	filled_target_path: OnceLock<Option<Arc<TargetPath>>>,
 	unfilled_target_path: OnceLock<Option<Arc<TargetPath>>>,
 	bounding_box: OnceLock<Option<[DVec2; 2]>>,
@@ -42,6 +44,10 @@ impl CachedGeometry {
 
 	fn faces(&self, vector: &Vector, paths: &List<Path>) -> &Arc<[BezPath]> {
 		self.faces.get_or_init(|| vector.construct_faces(paths).into())
+	}
+
+	fn face_regions(&self, vector: &Vector, paths: &List<Path>) -> &Arc<[FaceRegion]> {
+		self.face_regions.get_or_init(|| vector.construct_face_regions(paths).into())
 	}
 
 	/// The contours placed by `transform`, kept for the few most recent transforms.
@@ -157,6 +163,11 @@ impl GeometryCache {
 		self.entry(vector, paths).faces(vector, paths).clone()
 	}
 
+	/// The fillable face regions (with stable [`FaceId`]s) of `vector` and `paths`, cached until geometry changes.
+	pub fn face_regions(&self, vector: &Vector, paths: &List<Path>) -> Arc<[FaceRegion]> {
+		self.entry(vector, paths).face_regions(vector, paths).clone()
+	}
+
 	/// The bounding box of the contours in their own space, computed once and reused for as long as neither changes.
 	pub fn bounding_box(&self, vector: &Vector, paths: &List<Path>) -> Option<[DVec2; 2]> {
 		let entry = self.entry(vector, paths);
@@ -185,6 +196,7 @@ impl GeometryCache {
 			curve_types: paths.attribute_witness(ATTR_CURVE_TYPE),
 			contours: OnceLock::new(),
 			faces: OnceLock::new(),
+			face_regions: OnceLock::new(),
 			filled_target_path: OnceLock::new(),
 			unfilled_target_path: OnceLock::new(),
 			bounding_box: OnceLock::new(),

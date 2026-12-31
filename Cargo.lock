@@ -155,9 +155,19 @@ name = "animation-player"
 version = "0.1.0"
 dependencies = [
  "animation-asset",
+ "animation-rig",
  "glam",
  "kurbo",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "animation-rig"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "kurbo",
+ "serde",
 ]
 
 [[package]]
@@ -3348,6 +3358,7 @@ dependencies = [
  "glam",
  "graph-craft",
  "graphite-editor",
+ "graphite-mcp",
  "image",
  "keyboard-types",
  "serde",
@@ -3362,6 +3373,7 @@ dependencies = [
 name = "graphite-editor"
 version = "0.0.0"
 dependencies = [
+ "animation-rig",
  "base64 0.23.1",
  "bitflags 2.13.2",
  "blake3",
@@ -3421,12 +3433,18 @@ dependencies = [
 name = "graphite-mcp"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
+ "animation-asset",
+ "animation-player",
  "base64 0.23.1",
  "glam",
  "graph-craft",
+ "graphene-cli",
+ "graphite-animation-export",
  "graphite-editor",
  "serde",
  "serde_json",
+ "tiny-skia",
  "tokio",
 ]
 

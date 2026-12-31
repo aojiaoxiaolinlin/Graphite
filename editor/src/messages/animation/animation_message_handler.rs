@@ -6,7 +6,9 @@ use document_format::animation::{Tick, TimeError, Timebase};
 use crate::messages::prelude::*;
 
 use super::TimingInformation;
+use super::panel::AnimationPanelState;
 use super::view::{AnimationView, AnimationViewOptions};
+use graph_craft::document::NodeId;
 
 #[derive(PartialEq, Eq, Clone, Copy, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub enum AnimationTimeMode {
@@ -154,22 +156,68 @@ pub struct AnimationMessageHandler {
 	pub(crate) view_subscribed: bool,
 	view_options: HashMap<DocumentId, AnimationViewOptions>,
 	last_view: Option<AnimationView>,
+	last_panel: Option<AnimationPanelState>,
 }
 impl AnimationMessageHandler {
 	fn refresh_view(&mut self, portfolio: &PortfolioMessageHandler, responses: &mut VecDeque<Message>) {
+		if !self.view_subscribed {
+			return;
+		}
 		self.view_options.retain(|id, _| portfolio.documents.contains_key(id));
 		let Some(id) = portfolio.active_document_id.filter(|id| portfolio.documents.contains_key(id)) else {
 			self.last_view = None;
+			self.last_panel = None;
 			return;
 		};
 		let animation = &portfolio.documents[&id].animation;
 		let tick = self.playback_position(Some(id), animation.timebase).tick;
 		let options = self.view_options.get(&id).cloned().unwrap_or_default();
 		let view = AnimationView::new(id, animation, tick, options);
+		let active_clip = view.options.clip_id;
+		let editing = view.options.editing.clone();
 		if self.last_view.as_ref() != Some(&view) {
 			self.last_view = Some(view.clone());
 			responses.add(FrontendMessage::UpdateAnimationView { view: Box::new(view) });
 			responses.add(OverlaysMessage::Draw);
+		}
+		let panel = AnimationPanelState::new(id, animation, self.is_playing(Some(id)), active_clip, editing);
+		if self.last_panel.as_ref() != Some(&panel) {
+			self.last_panel = Some(panel.clone());
+			responses.add(FrontendMessage::UpdateAnimationPanel { state: Box::new(panel) });
+		}
+	}
+
+	fn commit_animation_edit(
+		&self,
+		portfolio: &PortfolioMessageHandler,
+		responses: &mut VecDeque<Message>,
+		action: &str,
+		mutate: impl FnOnce(&mut document_format::animation::Animation) -> Result<(), crate::selection::timeline::Error>,
+	) {
+		let Some(document) = portfolio.active_document() else { return };
+		let mut next = document.animation.clone();
+		if let Err(error) = mutate(&mut next) {
+			responses.add(DialogMessage::DisplayDialogError {
+				title: format!("{action} Failed"),
+				description: error.to_string(),
+			});
+			return;
+		}
+		match crate::selection::timeline::prepare_animation_delta(document, &next) {
+			Ok(Some(delta)) => {
+				responses.add(DocumentMessage::CommitDocumentAttributes {
+					deltas: vec![delta],
+					action: action.to_string(),
+				});
+				responses.add(PortfolioMessage::SubmitActiveGraphRender);
+			}
+			Ok(None) => {}
+			Err(error) => {
+				responses.add(DialogMessage::DisplayDialogError {
+					title: format!("{action} Failed"),
+					description: error.to_string(),
+				});
+			}
 		}
 	}
 
@@ -272,6 +320,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 			AnimationMessage::SubscribeView => {
 				self.view_subscribed = true;
 				self.last_view = None;
+				self.last_panel = None;
 				self.refresh_view(portfolio, responses);
 			}
 			AnimationMessage::SetView { document_id, options } => {
@@ -283,6 +332,50 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				}
 			}
 			AnimationMessage::RefreshView => self.refresh_view(portfolio, responses),
+			AnimationMessage::EnterSymbolEdit { document_id, path } => {
+				if portfolio.active_document_id != Some(document_id) {
+					return;
+				}
+				self.view_subscribed = true;
+				let definition_id = path.definition_id;
+				let entry = self.view_options.entry(document_id).or_default();
+				entry.editing = Some(path);
+				entry.clip_id = None;
+				self.refresh_view(portfolio, responses);
+				if let Some(layer_id) = portfolio
+					.documents
+					.get(&document_id)
+					.and_then(|doc| doc.animation.definitions.get(&definition_id))
+					.and_then(|def| def.layer_id)
+				{
+					responses.add(NodeGraphMessage::SelectedNodesSet { nodes: vec![NodeId(layer_id)] });
+				}
+			}
+			AnimationMessage::ExitSymbolEdit { document_id } => {
+				if portfolio.active_document_id != Some(document_id) {
+					return;
+				}
+				self.view_subscribed = true;
+				let entry = self.view_options.entry(document_id).or_default();
+				entry.editing = None;
+				entry.clip_id = None;
+				self.refresh_view(portfolio, responses);
+			}
+			AnimationMessage::RedrawFrame { clip_id, slot, tick, attachment } => {
+				self.commit_animation_edit(portfolio, responses, "Redraw Frame", |animation| {
+					crate::selection::timeline::apply_redraw_frame(animation, clip_id, &slot, tick, &attachment, true)
+				});
+			}
+			AnimationMessage::SetExposure { clip_id, slot, start, end, attachment } => {
+				self.commit_animation_edit(portfolio, responses, "Edit Exposure", |animation| {
+					crate::selection::timeline::apply_set_exposure(animation, clip_id, &slot, start, end, attachment)
+				});
+			}
+			AnimationMessage::RemoveExposure { clip_id, slot, start, end } => {
+				self.commit_animation_edit(portfolio, responses, "Remove Exposure", |animation| {
+					crate::selection::timeline::apply_remove_exposure(animation, clip_id, &slot, start, end)
+				});
+			}
 			AnimationMessage::ToggleLivePreview => match self.playback(portfolio.active_document_id).animation_state {
 				AnimationState::Stopped => responses.add(AnimationMessage::EnableLivePreview),
 				AnimationState::Playing { .. } => responses.add(AnimationMessage::DisableLivePreview),
@@ -302,6 +395,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 
 				// Update the restart and pause/play buttons
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
+				self.refresh_view(portfolio, responses);
 			}
 			AnimationMessage::DisableLivePreview => {
 				let timebase = Self::document_timebase(portfolio, portfolio.active_document_id);
@@ -315,6 +409,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 
 				// Update the restart and pause/play buttons
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
+				self.refresh_view(portfolio, responses);
 			}
 			AnimationMessage::SetTimebase { ticks_per_second, fps } => {
 				self.apply_timebase(portfolio, ticks_per_second, fps.p, fps.q, responses);

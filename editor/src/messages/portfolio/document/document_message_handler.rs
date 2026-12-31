@@ -2805,6 +2805,7 @@ impl DocumentMessageHandler {
 			Ok(animation) => {
 				if self.animation != animation {
 					self.animation = animation;
+					responses.add(AnimationMessage::RefreshView);
 					responses.add(OverlaysMessage::Draw);
 				}
 			}

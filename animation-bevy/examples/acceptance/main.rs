@@ -16,7 +16,7 @@ use bevy::ecs::message::Messages;
 use bevy::mesh::Mesh;
 use bevy::prelude::{App, Entity, MinimalPlugins, Transform, World};
 use metric::SCALE;
-use reference::Sample;
+use reference::{RunSwing, Sample};
 use std::fs;
 use std::path::PathBuf;
 use support::{TICKS, live_bytes, measure};
@@ -206,6 +206,59 @@ fn verify(app: &mut App, actors: &[Actor], samples: &[Sample], player: &Player) 
 	println!("tip {:?}, outline {:?}", results.tips, [errors.editor_player, errors.editor_bevy, errors.player_bevy]);
 }
 
+fn verify_run_swing(directory: &std::path::Path) {
+	let samples: Vec<RunSwing> = serde_json::from_slice(&fs::read(directory.join("run-swing.json")).unwrap()).unwrap();
+	let asset = CompiledAnimation::from_binary_bytes(&fs::read(directory.join("run-swing.g2da")).unwrap()).unwrap();
+	let mut app = App::new();
+	app.add_plugins((MinimalPlugins, AssetPlugin::default(), AnimationBevyPlugin));
+	let handle = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(asset.clone());
+	let actors = samples[..2].iter().map(|case| Actor::spawn(app.world_mut(), handle.clone(), &case.sample, 1.)).collect::<Vec<_>>();
+	let mut results = Results::default();
+	let mut tips = [DVec2::ZERO; 2];
+	let mut hand_error = 0_f64;
+	assert_eq!(samples.len(), 12);
+	for (round, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
+		for (actor, case) in actors.iter().zip(pair) {
+			let mut host = app.world_mut().get_mut::<AnimationPlayer2d>(actor.entity).unwrap();
+			let id = &case.sample.actor;
+			host.seek_tick(case.sample.tick.into());
+			host.set_parameter(&actor.wind, Value::Scalar(case.sample.wind.into()));
+			host.set_parameter(format!("{id}.aimX"), Value::Scalar(case.aim[0]));
+			host.set_parameter(format!("{id}.aimY"), Value::Scalar(case.aim[1]));
+			*host.rig_mut(&[id]) = serde_json::from_value(case.controls.clone()).unwrap();
+		}
+		app.update();
+		for (i, (actor, case)) in actors.iter().zip(pair).enumerate() {
+			let id = &case.sample.actor;
+			let state = actor.state(app.world());
+			let hero = state.pose(&[id]).unwrap();
+			let wrist = &hero.transforms["wrist"];
+			let target = hero.world.transform_point2(case.aim.into());
+			hand_error = hand_error.max(wrist.world.translation.distance(target) * SCALE);
+			assert!((hero.transforms["leg"].local.rotation - case.leg).abs() < 1e-6);
+			assert!((wrist.local.rotation - case.wrist).abs() < 1e-6);
+			let mut instance = asset.player().instance();
+			instance.set_display_scale(SCALE).unwrap();
+			instance.set_parameter(&actor.wind, Value::Scalar(case.sample.wind.into())).unwrap();
+			instance.set_parameter(&format!("{id}.aimX"), Value::Scalar(case.aim[0])).unwrap();
+			instance.set_parameter(&format!("{id}.aimY"), Value::Scalar(case.aim[1])).unwrap();
+			instance.set_rig(&[id], &serde_json::from_value(case.controls.clone()).unwrap()).unwrap();
+			let frame = instance.sample(&actor.clip, case.sample.tick.into()).unwrap();
+			results.check(app.world(), actor, &case.sample, &frame);
+			assert_eq!(frame.pose(&[id]).unwrap().transform("wrist").unwrap().world, wrist.world);
+			if round % 2 == 1 {
+				assert_eq!(tips[i], actor.point(app.world()));
+			}
+			tips[i] = actor.point(app.world());
+		}
+	}
+	assert!(hand_error < 0.5);
+	let errors = results.outline;
+	assert_eq!(errors.contours, 72);
+	println!("run+swing: {} poses, {} contours, hand target max {hand_error} px", samples.len(), errors.contours);
+	println!("tip {:?}, outline {:?}", results.tips, [errors.editor_player, errors.editor_bevy, errors.player_bevy]);
+}
+
 fn main() {
 	let dir = PathBuf::from(std::env::args_os().nth(1).expect("directory with editor.json and swing.g2da"));
 	let samples: Vec<Sample> = serde_json::from_slice(&fs::read(dir.join("editor.json")).unwrap()).unwrap();
@@ -243,4 +296,5 @@ fn main() {
 			verify(&mut app, &actors, &samples, asset.player());
 		}
 	}
+	verify_run_swing(&dir);
 }

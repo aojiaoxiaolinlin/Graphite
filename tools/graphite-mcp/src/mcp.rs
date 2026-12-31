@@ -90,10 +90,14 @@ fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
 	})
 }
 
-fn tool_ok_json<T: serde::Serialize>(value: &T) -> Value {
+fn tool_content<T: serde::Serialize>(value: &T, png: Option<Value>) -> Value {
 	let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into());
+	let mut content = vec![json!({ "type": "text", "text": text })];
+	if let Some(data) = png {
+		content.push(json!({ "type": "image", "data": data, "mimeType": "image/png" }));
+	}
 	json!({
-		"content": [{ "type": "text", "text": text }],
+		"content": content,
 		"isError": false
 	})
 }
@@ -107,7 +111,7 @@ fn tool_error(message: impl Into<String>) -> Value {
 
 fn map_engine_result<T: serde::Serialize>(result: Result<T, EngineError>) -> Result<Value, (i64, String)> {
 	match result {
-		Ok(val) => Ok(tool_ok_json(&val)),
+		Ok(val) => Ok(tool_content(&val, None)),
 		Err(err) if err.is_invalid_params => Err((-32602, err.message)),
 		Err(err) => Ok(tool_error(err.to_tool_message())),
 	}
@@ -200,6 +204,14 @@ impl<B: EngineBackend> McpServer<B> {
 
 	async fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, (i64, String)> {
 		match name {
+			method if crate::animation::is_tool(method) => {
+				let mut value = match self.backend.animation(method, args).await {
+					Ok(value) => value,
+					Err(error) => return map_engine_result::<Value>(Err(error)),
+				};
+				let image = value.as_object_mut().and_then(|object| object.remove("pngBase64"));
+				Ok(tool_content(&value, image))
+			}
 			"new_document" => {
 				let parsed: NewDocumentArgs = serde_json::from_value(args).map_err(|e| (-32602, format!("Invalid arguments for new_document: {e}")))?;
 				map_engine_result(self.backend.new_document(parsed.name).await)
@@ -250,21 +262,8 @@ impl<B: EngineBackend> McpServer<B> {
 							"revision": exported.revision,
 							"includedImage": include_image
 						});
-						let mut content = vec![json!({
-							"type": "text",
-							"text": serde_json::to_string_pretty(&metadata).unwrap_or_else(|_| "{}".into())
-						})];
-						if include_image {
-							content.push(json!({
-								"type": "image",
-								"data": BASE64_STANDARD.encode(&exported.bytes),
-								"mimeType": "image/png"
-							}));
-						}
-						Ok(json!({
-							"content": content,
-							"isError": false
-						}))
+						let image = include_image.then(|| Value::String(BASE64_STANDARD.encode(&exported.bytes)));
+						Ok(tool_content(&metadata, image))
 					}
 					Err(err) if err.is_invalid_params => Err((-32602, err.message)),
 					Err(err) => Ok(tool_error(err.to_tool_message())),

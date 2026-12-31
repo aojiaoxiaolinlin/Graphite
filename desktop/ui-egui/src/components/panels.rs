@@ -4,4 +4,6 @@ pub(crate) mod document;
 pub(crate) mod history;
 pub(crate) mod inspector;
 pub(crate) mod layers;
+pub(crate) mod symbols;
+pub(crate) mod timeline;
 pub(crate) mod welcome;

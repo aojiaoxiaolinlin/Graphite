@@ -1,6 +1,6 @@
 use super::animation_message_handler::AnimationTimeMode;
 use crate::messages::prelude::*;
-use document_format::animation::FrameRate;
+use document_format::animation::{ClipId, FrameRate, Tick};
 
 #[impl_message(Message, Animation)]
 #[derive(PartialEq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -10,6 +10,16 @@ pub enum AnimationMessage {
 	// View-only changes never enter document history. Ignore commands from a tab that just lost focus.
 	SetView { document_id: DocumentId, options: super::view::AnimationViewOptions },
 	RefreshView,
+	/// Enter definition editing from the Symbol Library panel (view-only, plus optional source layer selection).
+	EnterSymbolEdit { document_id: DocumentId, path: super::view::SymbolEditPath },
+	/// Return from definition editing to the root scene timeline.
+	ExitSymbolEdit { document_id: DocumentId },
+	/// Single-frame redraw on a slot exposure (splits containing span or creates a 1-frame exposure; single undo step).
+	RedrawFrame { clip_id: ClipId, slot: String, tick: u64, attachment: String },
+	/// Set or replace an exposure interval `[start, end)` on a slot (trims overlapping spans; single undo step).
+	SetExposure { clip_id: ClipId, slot: String, start: Tick, end: Tick, attachment: Option<String> },
+	/// Remove an explicit exposure interval `[start, end)` on a slot (falls back to slot default; single undo step).
+	RemoveExposure { clip_id: ClipId, slot: String, start: Tick, end: Tick },
 	ToggleLivePreview,
 	EnableLivePreview,
 	DisableLivePreview,

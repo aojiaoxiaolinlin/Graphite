@@ -39,9 +39,6 @@ pub async fn build(animation: &Animation, doc: OpenedDocument) -> Result<asset::
 
 pub async fn build_with_report(animation: &Animation, mut doc: OpenedDocument) -> Result<(asset::Asset, ProceduralBakeReport)> {
 	animation.validate()?;
-	if let Some((id, _)) = animation.definitions.iter().find(|(_, definition)| definition.rig.has_advanced_bindings()) {
-		return Err(format!("{id:?}: G2DA v1 requires baking IK, skin swaps and motion layers into channels and exposures before export").into());
-	}
 	if animation.definitions.is_empty() {
 		return Err("no embedded definitions, supply a JSON animation manifest for a layered drawing".into());
 	}
@@ -157,6 +154,7 @@ pub async fn build_with_report(animation: &Animation, mut doc: OpenedDocument) -
 fn empty_definition(id: String) -> asset::Definition {
 	asset::Definition {
 		id,
+		rig: asset::Rig::default(),
 		parameters: Vec::new(),
 		joints: Vec::new(),
 		sockets: Vec::new(),
@@ -170,6 +168,28 @@ fn definition(animation: &Animation, id: DefinitionId, art: &Artwork, geometry_p
 	let definition = &animation.definitions[&id];
 	let rig = &definition.rig;
 	let mut output = empty_definition(id.0.to_string());
+	output.rig.skins.clone_from(&rig.skins);
+	for ik in &rig.two_bone_ik {
+		output.rig.two_bone_ik.push(asset::TwoBoneIk {
+			root: ik.root.clone(),
+			mid: ik.mid.clone(),
+			tip: ik.tip.clone(),
+			clockwise: ik.clockwise,
+			target: asset::IkTarget {
+				x: ik.target.x.clone(),
+				y: ik.target.y.clone(),
+			},
+			weight: ik.weight,
+		});
+	}
+	for layer in &rig.layers {
+		output.rig.layers.push(asset::MotionLayer {
+			id: layer.id.clone(),
+			clip: layer.clip_id.0.to_string(),
+			mask: layer.mask.clone(),
+			weight: layer.weight,
+		});
+	}
 	output.parameters = rig.parameters.iter().map(|(name, &p)| parameter(name.clone(), p, p.default_value())).collect();
 	// Skin rows and inverse binds address the original joint order, including terminal joints.
 	let skinned = rig.slots.iter().flat_map(|slot| slot.deformations.values()).any(|binding| binding.skin.is_some());

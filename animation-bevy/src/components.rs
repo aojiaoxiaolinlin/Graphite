@@ -1,6 +1,6 @@
 use crate::asset::CompiledAnimation;
 use animation_asset::{Transform as AnimTransform, Value};
-use animation_player::{DAffine2, DVec2, MeshFallback};
+use animation_player::{DAffine2, DVec2, MeshFallback, RigInputs};
 use bevy::asset::Handle;
 use bevy::color::Color;
 use bevy::ecs::component::Component;
@@ -28,6 +28,8 @@ pub struct AnimationPlayer2d {
 	pub parameters: BTreeMap<String, Value>,
 	/// Per-entity independent time channels (e.g. `"flame"`, `"glow"`).
 	pub clocks: BTreeMap<String, f64>,
+	/// Per-placement skin, IK weights and independent layer clocks, keyed by instance path.
+	pub rigs: BTreeMap<Vec<String>, RigInputs>,
 	/// Marker cursor tracking the last queried integer tick for `(from, to]` emission.
 	last_marker_tick: Option<u64>,
 }
@@ -44,6 +46,7 @@ impl AnimationPlayer2d {
 			display_scale: 1.0,
 			parameters: BTreeMap::new(),
 			clocks: BTreeMap::new(),
+			rigs: BTreeMap::new(),
 			last_marker_tick: Some(0),
 		}
 	}
@@ -104,6 +107,11 @@ impl AnimationPlayer2d {
 
 	pub fn set_parameter(&mut self, name: impl Into<String>, value: Value) {
 		self.parameters.insert(name.into(), value);
+	}
+
+	/// Use [] for a root character, or e.g. ["10"] for a placement in an exported scene.
+	pub fn rig_mut(&mut self, path: &[&str]) -> &mut RigInputs {
+		self.rigs.entry(path.iter().map(|s| (*s).to_owned()).collect()).or_default()
 	}
 
 	pub fn with_clock(mut self, name: impl Into<String>, tick: f64) -> Self {

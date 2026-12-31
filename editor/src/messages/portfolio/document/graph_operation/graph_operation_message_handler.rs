@@ -195,6 +195,63 @@ impl MessageHandler<GraphOperationMessage, GraphOperationMessageContext<'_>> for
 					modify_inputs.vector_modify(&modification_types);
 				}
 			}
+			GraphOperationMessage::SplitVectorIntersections { layer } => {
+				if layer == LayerNodeIdentifier::ROOT_PARENT {
+					log::error!("Cannot run SplitVectorIntersections on ROOT_PARENT");
+					return;
+				}
+				let Some(vector) = network_interface.compute_modified_vector(layer) else { return };
+				let existing_region_fills = network_interface
+					.layer_path_node(layer)
+					.and_then(|(_, modification)| modification)
+					.map(|modification| modification.region_fills().clone())
+					.unwrap_or_default();
+				let (mut split_mod, result) = graphene_std::vector::split_modification_from_vector(
+					&vector.vector,
+					&vector.paths,
+					&existing_region_fills,
+					graphene_std::vector::DEFAULT_TOPOLOGY_TOLERANCE,
+				);
+				if !result.modified {
+					return;
+				}
+				if let Some(mut modify_inputs) = ModifyInputsContext::new_with_layer(layer, network_interface, responses)
+					&& let Some(path_node_id) = modify_inputs.existing_proto_node_id(graphene_std::vector::path::IDENTIFIER, true)
+				{
+					// If the Path node receives upstream geometry (e.g. from a shape generator), remove upstream
+					// segments/points that were replaced by the split so `split_mod` does not leave duplicates.
+					if let Some(upstream) = modify_inputs.network_interface.document_metadata().vector_modify.get(&path_node_id).cloned()
+						&& (!upstream.segment_ids().is_empty() || upstream.anchor_points().next().is_some())
+					{
+						let added_segments: std::collections::HashSet<_> = split_mod.added_segments().collect();
+						let mut split_preview_vec = graphene_std::vector::Vector::default();
+						let mut split_preview_paths = graphene_std::list::List::new();
+						split_mod.apply(&mut split_preview_vec, &mut split_preview_paths);
+						let added_points: std::collections::HashSet<_> = split_preview_vec.anchor_points(&split_preview_paths).collect();
+						for seg_id in upstream.segment_ids() {
+							if !added_segments.contains(&seg_id) {
+								split_mod.modify(&graphene_std::vector::VectorModificationType::RemoveSegment { id: seg_id });
+							}
+						}
+						for pt_id in upstream.anchor_points() {
+							if !added_points.contains(&pt_id) {
+								split_mod.modify(&graphene_std::vector::VectorModificationType::RemovePoint { id: pt_id });
+							}
+						}
+					}
+					use graphene_std::NodeParameter;
+					let input_connector = InputConnector::node_at_index(path_node_id, graphene_std::vector::path::ModificationInput::INDEX);
+					let is_exposed = modify_inputs
+						.network_interface
+						.input_from_connector(&input_connector, &[])
+						.is_some_and(|input| input.is_exposed());
+					modify_inputs.set_input_with_refresh(
+						input_connector,
+						NodeInput::value(TaggedValue::VectorModification(Box::new(split_mod)), is_exposed),
+						false,
+					);
+				}
+			}
 			GraphOperationMessage::NewBrushGroupLayer {
 				id,
 				strokes_node_id,

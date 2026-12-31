@@ -6,7 +6,7 @@
 //! once the desktop thread finishes executing and rendering the request.
 
 use crate::event::{AppEvent, AppEventScheduler};
-use crate::wrapper::mcp_ipc::IpcError;
+use crate::wrapper::mcp_ipc::{ExportJob, IpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,15 @@ fn generate_token() -> String {
 	let a: u64 = rng.random();
 	let b: u64 = rng.random();
 	format!("{a:016x}{b:016x}")
+}
+
+/// Graph evaluation owns a snapshot and can run independently of the window's event loop.
+pub(crate) fn export_g2da(runtime: &tokio::runtime::Handle, job: Box<ExportJob>, reply: oneshot::Sender<Result<Value, IpcError>>) {
+	let handle = runtime.clone();
+	runtime.spawn_blocking(move || {
+		let result = handle.block_on(job.run()).map_err(IpcError::from);
+		let _ = reply.send(result);
+	});
 }
 
 /// Incoming request queued from the async socket listener onto the desktop main thread.
