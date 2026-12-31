@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive a live egui window. See PROGRESS.md (AOJIAO-28 Linux, AOJIAO-40 Windows) for the builds."""
+"""Drive a live egui window. See PROGRESS.md (AOJIAO-28, AOJIAO-40, AOJIAO-48) for the builds."""
 
 import argparse
 from bisect import bisect_left
@@ -16,13 +16,14 @@ from tempfile import TemporaryDirectory
 import time
 
 from e2e_desktop_ipc import (
-    McpStdioClient, RawDesktopIpcClient, default_target_dir, version,
+    BETWEEN, McpStdioClient, RawDesktopIpcClient, default_target_dir, version,
     wait_for_discovery, wait_for_document_ready, wait_geometry_settled,
 )
 
 
 DURATION = 12 * 24000
 RATES = {"pen": 120, "scrub": 60, "mcp": 20}
+CASES = [*RATES, "ai_pen", "ai_scrub"]
 
 
 if os.name == "nt":
@@ -59,7 +60,7 @@ else:
     wall_time_ns = time.time_ns
 
 
-def prepare(desktop, mcp):
+def prepare(desktop, mcp, ai=False):
     snapshot = wait_for_document_ready(mcp, expected_min_layers=7)
     desktop.call_ok("bench_open")
     timeline = mcp.call_tool("read_timeline")
@@ -90,6 +91,14 @@ def prepare(desktop, mcp):
         assert {c["frameOffset"] for c in onion if c["instancePath"] == [actor]} == {-2, -1, 1, 2}
     desktop.call_ok("desktop_activate_tool", {"tool": "freehand"})
     desktop.call_ok("desktop_freehand_options", {"smooth": True, "pressureWidth": True, "lineWeight": 3.0})
+    if ai:
+        ready = wait_geometry_settled(mcp)
+        proposal = mcp.call_tool("propose_inbetween", {**version(ready), **BETWEEN, "requestId": "bench-preview"})
+        assert proposal["preview"]["panels"] == ["start", "original", "candidate", "end"]
+        workbench = desktop.call_ok("desktop_ai_workbench_state")
+        candidate = next(c for c in workbench["candidates"] if c["id"] == "bench-preview")
+        assert candidate["hasPreviewPng"] and candidate["status"] == "pending", candidate
+        assert version(ready) == version(proposal)
     time.sleep(0.5)
     info = desktop.call_ok("bench_info")
     assert info["window"] == [1200, 800] and info["scale"] == 1 and info["zoom"] == 5 and info["ruler"], info
@@ -141,7 +150,9 @@ def cpu_time_ms(pid):
 
 
 def drive(case, pid, desktop, mcp):
-    info, layers, contours, actor, put, state = prepare(desktop, mcp)
+    scenario = case
+    case = scenario.removeprefix("ai_")
+    info, layers, contours, actor, put, state = prepare(desktop, mcp, ai=scenario != case)
     if case == "scrub":
         drag(desktop, "move", 1000)
         drag(desktop, "down", 1000)
@@ -195,7 +206,7 @@ def drive(case, pid, desktop, mcp):
         assert len(after["layers"]) - layers == 7 * rate // 24
         stroke = desktop.call_ok("desktop_inspect_topology", {"layerId": after["selectedLayerIds"][0]})
         assert stroke["closed"] and stroke["anchorCount"] >= 4
-    return dict(case=case, info=info, layers=layers, contours=contours, inputs=inputs, end=end, memory=memory, cpu=cpu, trace=trace)
+    return dict(case=scenario, info=info, layers=layers, contours=contours, inputs=inputs, end=end, memory=memory, cpu=cpu, trace=trace)
 
 
 def capture(case, project, binaries):
@@ -211,7 +222,8 @@ def capture(case, project, binaries):
             if os.name == "nt":
                 configure_window(directory)
                 client = WindowsBenchClient
-            env = dict(os.environ, GRAPHITE_INTERACTION_BENCH="1", XDG_DATA_HOME=str(directory / "data"), XDG_CONFIG_HOME=str(directory / "config"))
+            mode = "ai" if case.startswith("ai_") else "1"
+            env = dict(os.environ, GRAPHITE_INTERACTION_BENCH=mode, XDG_DATA_HOME=str(directory / "data"), XDG_CONFIG_HOME=str(directory / "config"))
             process = stack.enter_context(subprocess.Popen([
                 binaries / "graphite", "--no-single-instance", "--mcp-ipc", sock, "--mcp-ipc-discovery", discovery, project,
             ], env=env, stdout=subprocess.DEVNULL))
@@ -230,12 +242,13 @@ def capture(case, project, binaries):
             return drive(case, process.pid, desktop, mcp)
 
 
-def presentations(trace):
+def presentations(trace, *, require_preview_since=None):
     # Each producer sends to the host in FIFO order. Multiple binds before a
     # present overwrite older frames. A redraw request alone is not a present.
     viewport, ui = deque(), deque()
     tick = marker = update = bound_update = None
-    bound_ui = (None, None)
+    bound_ui = (None, None, False)
+    preview = False
     for at, event, value in trace:
         if event == "update":
             update = at
@@ -248,13 +261,18 @@ def presentations(trace):
             marker = None
         elif event == "playing_marker":
             marker = value
+        elif event == "ai_preview":
+            preview = True
         elif event == "ui_frame":
-            ui.append((tick, marker))
+            ui.append((tick, marker, preview))
             tick = marker = None
+            preview = False
         elif event == "bind_ui":
             bound_ui = ui.popleft()
         elif event == "present":
-            yield at, bound_update, *bound_ui
+            if require_preview_since is not None and at >= require_preview_since:
+                assert bound_ui[2], "Presented a frame without the complete AI candidate strip"
+            yield at, bound_update, *bound_ui[:2]
 
 
 def input_latencies(case, inputs, frames, active):
@@ -292,6 +310,10 @@ def distribution(samples, *, latency=False):
     return [round(t / 1e6, 3) for t in quantiles]
 
 
+def tails(samples):
+    return [*distribution(samples, latency=True)[:2], round(max(samples) / 1e6, 3)]
+
+
 def overlap_percent(received, waits, trace, stage):
     """Fraction of total waiting time spent inside a rendering call on the receiving thread."""
     spans = [(at, at - duration) for at, event, duration in trace if event == stage]
@@ -312,8 +334,10 @@ def summarize(data):
     seconds = (end - begin) / 1e9
     assert all(a[0] <= b[0] for a, b in zip(trace, trace[1:])), "System clock jumped"
     active = [(at, event, value) for at, event, value in trace if begin <= at < end]
-    frames = [frame for frame in presentations(trace) if frame[0] >= begin]
-    latency, distinct = input_latencies(data["case"], inputs, frames, active)
+    case = data["case"].removeprefix("ai_")
+    preview_since = begin if case != data["case"] else None
+    frames = [frame for frame in presentations(trace, require_preview_since=preview_since) if frame[0] >= begin]
+    latency, distinct = input_latencies(case, inputs, frames, active)
     sends = deque((at, count) for at, event, count in trace if event == "send")
     waits = []
     queued = peak = 0
@@ -344,7 +368,7 @@ def summarize(data):
             editor = 0
     assert set(values["expanded"]) == {102, 103, 104}
     assert len(times["dispatch"]) == len(inputs)
-    if data["case"] != "pen":
+    if case != "pen":
         assert values["playhead"]
     dispatch = [at - sent for (sent, _), at in zip(inputs, times["dispatch"])]
     presents = times["present"]
@@ -356,6 +380,11 @@ def summarize(data):
         "case": data["case"], "info": data["info"], "layers": data["layers"], "onion_contours": data["contours"],
         "seconds": round(seconds, 3), "requests": len(inputs), "presented_inputs": len(latency), "distinct_presents": distinct,
         "latency_p50_p95_p99_ms": distribution(latency, latency=True),
+        "latency_max_ms": round(max(latency) / 1e6, 3),
+        "present_gap_p50_p95_max_ms": tails(gaps),
+        "stage_p50_p95_max_ms": {key: tails(values[key]) for key in ("ipc_editor", "write_result", "present", "viewport", "ui_submit") if values[key]},
+        "runtime_updates": len(times["update"]), "write_waits": len(times["write_wait"]),
+        "ai_previews": len(times["ai_preview"]), "deferred_ui": len(times["deferred_ui"]),
         "mean_p95_p99_ms": {
             "client_to_dispatch": distribution(dispatch), "ui_queue": distribution(waits), "present_gap": distribution(gaps),
             **{key: distribution(values[key]) for key in ("clock_delay", "editor_per_present", "viewport", "layout", "timeline", "ui_frame", "ui_submit", "present", "acquire")},
@@ -380,6 +409,8 @@ def main():
     )
     parser.add_argument("project", type=Path, help="run-swing.graphite from run_and_swing_on_shared_rig")
     parser.add_argument("--output", type=Path, help="save raw JSON traces for independent analysis")
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(RATES),
+                        help="default: pen scrub mcp. Add ai_pen ai_scrub to measure with a live four-panel preview")
     args = parser.parse_args()
     binaries = default_target_dir() / "fast-bench"
     for name in ("graphite", "graphite-mcp"):
@@ -388,7 +419,7 @@ def main():
             raise SystemExit(f"Missing benchmark binary: {binary}\nBuild both binaries with {build}")
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
-    for case in RATES:
+    for case in args.cases:
         data = capture(case, args.project.resolve(strict=True), binaries)
         if args.output:
             (args.output / f"{case}.json").write_text(json.dumps(data))

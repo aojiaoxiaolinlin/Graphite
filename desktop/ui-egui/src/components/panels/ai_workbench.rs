@@ -244,7 +244,11 @@ fn show_candidates_section(ui: &mut Ui, cx: &mut Cx, locale: Locale, ticks_per_f
 					let size = texture.size_vec2();
 					let width = ui.available_width().max(1.);
 					let height = if size.x > 0. { (width * (size.y / size.x)).min(110.) } else { 72. };
-					ui.image((texture.id(), vec2(width, height)));
+					let _image = ui.image((texture.id(), vec2(width, height)));
+					#[cfg(feature = "interaction-bench")]
+					if ui.clip_rect().contains_rect(_image.rect) {
+						crate::benchmark::record("ai_preview", 1);
+					}
 					ui.label(RichText::new(translate(locale, "ai.candidates.preview_strip")).size(tokens::FONT_XS).color(tokens::TEXT_MUTED));
 				}
 
