@@ -1240,19 +1240,10 @@ impl App {
 				}
 			}
 			PendingMcpKind::WaitOutcome { outcome } => {
-				self.frame_pacer.request_runtime_update();
-				if state.as_ref().is_some_and(|s| !s.geometry_pending) {
+				if let Some(ready) = state.as_ref().filter(|s| !s.geometry_pending) {
 					#[cfg(feature = "interaction-bench")]
 					let start = Instant::now();
-					let result = self.desktop_wrapper.ipc_document_snapshot().map(|snap| {
-						let mut out = outcome.clone();
-						if let Some(obj) = out.as_object_mut() {
-							obj.insert("documentId".into(), serde_json::Value::String(snap.document_id));
-							obj.insert("revision".into(), serde_json::Value::String(snap.revision));
-							obj.insert("geometryPending".into(), serde_json::Value::Bool(snap.geometry_pending));
-						}
-						out
-					});
+					let result = self.desktop_wrapper.ipc_write_result(ready, outcome.take());
 					#[cfg(feature = "interaction-bench")]
 					benchmark::elapsed("write_result", start);
 					self.finish_tracked_mcp(pending.track.take(), &result, state.as_ref());
@@ -1264,6 +1255,7 @@ impl App {
 				} else {
 					#[cfg(feature = "interaction-bench")]
 					benchmark::record("write_wait", 1);
+					self.frame_pacer.request_runtime_update();
 					self.active_mcp_ipc = Some(pending);
 				}
 			}
