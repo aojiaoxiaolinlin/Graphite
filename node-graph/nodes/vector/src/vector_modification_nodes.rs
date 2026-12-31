@@ -1,10 +1,10 @@
-use core_types::list::{ATTR_GEOMETRY_CACHE, Item, NodeIdPath};
+use core_types::list::{ATTR_GEOMETRY_CACHE, ATTR_REGION_FILLS, Item, NodeIdPath};
 use core_types::transform::BakeTransform;
 use core_types::{ATTR_EDITOR_CLICK_TARGET, ATTR_EDITOR_LAYER_PATH, ATTR_TRANSFORM, Ctx};
 use glam::{DAffine2, DVec2};
 use graphic_types::Vector;
 use vector_types::kurbo::BezPath;
-use vector_types::vector::{GeometryCache, VectorModification, edit_item_geometry, ensure_paths_attribute, shared_paths_from_item_attributes};
+use vector_types::vector::{GeometryCache, RegionFills, VectorModification, edit_item_geometry, ensure_paths_attribute, shared_paths_from_item_attributes};
 
 /// Holds the edits made with the Pen and Path tools, applying them to the incoming shape.
 #[node_macro::node(category("Vector", "Shape", 2, 1), keywords("Geometry", "Edit Vector"), icon("NodePath"), memoize, version(2))]
@@ -42,6 +42,12 @@ fn path(
 				element.normalize_winding_directions(paths);
 			}
 		});
+	}
+
+	if !modification.region_fills().is_empty() {
+		let mut region_fills = vector.attribute_cloned_or_default::<RegionFills>(ATTR_REGION_FILLS);
+		modification.apply_region_fills(&mut region_fills);
+		vector.set_attribute(ATTR_REGION_FILLS, region_fills);
 	}
 
 	// Drop the stale click-target override so hit testing uses the geometry the user is now editing

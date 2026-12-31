@@ -2,6 +2,7 @@ use super::*;
 use crate::vector::flatten::WorkingVector;
 use crate::vector::misc::{BezierHandles, HandleId, HandleType};
 use crate::vector::path::{CurveType, Path, curve_types_of};
+use core_types::Color;
 use core_types::list::{ATTR_ID, List};
 use dyn_any::DynAny;
 use glam::DVec2;
@@ -547,6 +548,12 @@ pub struct VectorModification {
 	// TODO: Stop always writing this as a marker when switching to the new document format and Ctrl-C node serialization format
 	#[cfg_attr(feature = "serde", serde(serialize_with = "serialize_hashset_as_some"))]
 	path_breaks: HashSet<SegmentId>,
+	/// Per-face solid color fill overrides keyed by stable topological [`FaceId`].
+	#[cfg_attr(
+		feature = "serde",
+		serde(default, skip_serializing_if = "HashMap::is_empty", serialize_with = "serialize_hashmap", deserialize_with = "deserialize_hashmap")
+	)]
+	region_fills: HashMap<FaceId, Color>,
 	/// The added segments turned around when this modification was loaded as a soup, which other modifications naming them by side follow.
 	// TODO: Eventually remove this document upgrade code
 	#[cfg_attr(feature = "serde", serde(skip))]
@@ -568,6 +575,8 @@ impl<'de> serde::Deserialize<'de> for VectorModification {
 			remove_smooth_pairs: HashSet<[HandleId; 2]>,
 			#[serde(default)]
 			path_breaks: Option<HashSet<SegmentId>>,
+			#[serde(default, deserialize_with = "deserialize_hashmap")]
+			region_fills: HashMap<FaceId, Color>,
 		}
 
 		let stored = StoredVectorModification::deserialize(deserializer)?;
@@ -578,6 +587,7 @@ impl<'de> serde::Deserialize<'de> for VectorModification {
 			add_smooth_pairs: stored.add_smooth_pairs,
 			remove_smooth_pairs: stored.remove_smooth_pairs,
 			path_breaks: stored.path_breaks.unwrap_or_default(),
+			region_fills: stored.region_fills,
 			turned_on_load: HashSet::new(),
 		};
 		if legacy {
@@ -641,6 +651,13 @@ pub enum VectorModificationType {
 		point: PointId,
 		delta: DVec2,
 	},
+	/// Assigns or clears an independent solid fill color for a specific topological face region.
+	SetRegionFill {
+		region: FaceId,
+		color: Option<Color>,
+	},
+	/// Removes all per-region fill overrides.
+	ClearRegionFills,
 }
 
 impl VectorModificationType {
@@ -649,7 +666,15 @@ impl VectorModificationType {
 		match self {
 			Self::InsertSegment { handles, .. } | Self::SetHandles { handles, .. } => handles.iter().flatten().all(|handle| handle.is_finite()),
 			Self::InsertPoint { position: value, .. } | Self::SetHandlePosition { relative_position: value, .. } | Self::ApplyPointDelta { delta: value, .. } => value.is_finite(),
-			Self::RemoveSegment { .. } | Self::RemovePoint { .. } | Self::SetSmoothPair { .. } | Self::SetEndpoint { .. } | Self::SetPathBreak { .. } | Self::ReversePathFlow { .. } => true,
+			Self::SetRegionFill { color: Some(c), .. } => c.r().is_finite() && c.g().is_finite() && c.b().is_finite() && c.a().is_finite(),
+			Self::RemoveSegment { .. }
+			| Self::RemovePoint { .. }
+			| Self::SetSmoothPair { .. }
+			| Self::SetEndpoint { .. }
+			| Self::SetPathBreak { .. }
+			| Self::ReversePathFlow { .. }
+			| Self::SetRegionFill { color: None, .. }
+			| Self::ClearRegionFills => true,
 		}
 	}
 }
@@ -748,7 +773,11 @@ impl VectorModification {
 
 	/// Whether this modification changes nothing at all.
 	pub fn is_empty(&self) -> bool {
-		self.points == PointModification::default() && self.segments == SegmentModification::default() && self.add_smooth_pairs.is_empty() && self.remove_smooth_pairs.is_empty()
+		self.points == PointModification::default()
+			&& self.segments == SegmentModification::default()
+			&& self.add_smooth_pairs.is_empty()
+			&& self.remove_smooth_pairs.is_empty()
+			&& self.region_fills.is_empty()
 	}
 
 	/// Whether this modification only moves existing points and handles, adding, removing, and reconnecting nothing.
@@ -765,6 +794,8 @@ impl VectorModification {
 			remove_smooth_pairs,
 			// Path beginnings only concern added segments, and any of those already rules this out
 			path_breaks: _,
+			// Per-region fills ride on the item attribute and do not alter point/path topology
+			region_fills: _,
 			turned_on_load: _,
 		} = self;
 		let SegmentModification {
@@ -904,6 +935,29 @@ impl VectorModification {
 			VectorModificationType::ApplyPointDelta { point, delta } => {
 				*self.points.delta.entry(*point).or_default() += *delta;
 			}
+			VectorModificationType::SetRegionFill { region, color } => match color {
+				Some(color) => {
+					self.region_fills.insert(*region, *color);
+				}
+				None => {
+					self.region_fills.remove(region);
+				}
+			},
+			VectorModificationType::ClearRegionFills => {
+				self.region_fills.clear();
+			}
+		}
+	}
+
+	/// Per-region solid fill overrides carried by this modification.
+	pub fn region_fills(&self) -> &HashMap<FaceId, Color> {
+		&self.region_fills
+	}
+
+	/// Applies this modification's per-region fills onto `target`.
+	pub fn apply_region_fills(&self, target: &mut RegionFills) {
+		for (&face_id, &color) in &self.region_fills {
+			target.insert(face_id, color);
 		}
 	}
 
@@ -917,6 +971,7 @@ impl VectorModification {
 			add_smooth_pairs: working.smooth_pairs.iter().copied().collect(),
 			remove_smooth_pairs: HashSet::new(),
 			path_breaks: begins_path.collect(),
+			region_fills: HashMap::new(),
 			turned_on_load: HashSet::new(),
 		}
 	}
@@ -1225,6 +1280,7 @@ impl graphene_hash::CacheHash for VectorModification {
 		sorted_set(&self.add_smooth_pairs).cache_hash(state);
 		sorted_set(&self.remove_smooth_pairs).cache_hash(state);
 		sorted_set(&self.path_breaks).cache_hash(state);
+		sorted_map(&self.region_fills).cache_hash(state);
 		sorted_set(&self.turned_on_load).cache_hash(state);
 	}
 }

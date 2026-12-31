@@ -104,8 +104,11 @@ pub fn filtered_segment_intersections(segment1: PathSeg, segment2: PathSeg, mini
 ///
 /// `minimum_separation` is the minimum difference between adjacent `t` values in sorted order
 pub(crate) fn filtered_all_segment_intersections(segment1: PathSeg, segment2: PathSeg, minimum_separation: Option<f64>) -> Vec<(f64, f64)> {
-	let mut intersection_t_values = segment_intersections(segment1, segment2);
-	intersection_t_values.sort_by(|a, b| (a.0 + a.1).partial_cmp(&(b.0 + b.1)).unwrap());
+	let mut intersection_t_values: Vec<(f64, f64)> = segment_intersections(segment1, segment2)
+		.into_iter()
+		.filter(|&(t1, t2)| t1.is_finite() && t2.is_finite())
+		.collect();
+	intersection_t_values.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
 
 	intersection_t_values.iter().fold(Vec::new(), |mut accumulator, t| {
 		if !accumulator.is_empty()
@@ -165,8 +168,11 @@ fn pathseg_self_intersection(segment: PathSeg) -> Vec<(f64, f64)> {
 /// If the difference between 2 adjacent `t` values is less than the minimum difference, the filtering takes the larger `t` value and discards the smaller `t` value.
 /// - `minimum_separation` - The minimum difference between adjacent `t` values in sorted order
 pub(crate) fn pathseg_self_intersections(segment: PathSeg, minimum_separation: Option<f64>) -> Vec<(f64, f64)> {
-	let mut intersection_t_values = pathseg_self_intersection(segment);
-	intersection_t_values.sort_by(|a, b| (a.0 + a.1).partial_cmp(&(b.0 + b.1)).unwrap());
+	let mut intersection_t_values: Vec<(f64, f64)> = pathseg_self_intersection(segment)
+		.into_iter()
+		.filter(|&(t1, t2)| t1.is_finite() && t2.is_finite())
+		.collect();
+	intersection_t_values.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
 
 	intersection_t_values.iter().fold(Vec::new(), |mut accumulator, t| {
 		if !accumulator.is_empty()

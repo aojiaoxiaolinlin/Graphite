@@ -41,7 +41,10 @@ pub mod vector {
 	pub use vector_types::vector::click_target;
 	pub use vector_types::vector::misc::HandleId;
 	pub use vector_types::vector::{CurveType, Path, VectorGeometry, WorkingVector, no_paths, paths_from_item_attributes, paths_from_list_row_attributes};
-	pub use vector_types::vector::{PointId, SegmentId};
+	pub use vector_types::vector::{
+		DEFAULT_TOPOLOGY_TOLERANCE, FaceId, FaceRegion, PointId, RegionFills, SegmentId, TopologySplitResult, max_shared_boundary_gap, shared_boundary_segments, split_at_intersections,
+		split_modification_from_vector,
+	};
 	pub use vector_types::vector::{curve_type_at, handle_point, segment_id_of, span_endpoints, spans};
 	pub use vector_types::vector::{deserialize_hashmap, serialize_hashmap, serialize_hashmap_as_sorted_object};
 

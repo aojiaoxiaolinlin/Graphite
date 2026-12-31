@@ -44,6 +44,8 @@ pub struct FreehandOptions {
 	smooth: bool,
 	/// Whether pen pressure generates a variable-width closed contour instead of a uniform-width stroked centerline.
 	pressure_width: bool,
+	/// Whether crossing/self-crossing strokes are automatically split at intersections into shared-boundary regions.
+	split_intersections: bool,
 }
 
 impl Default for FreehandOptions {
@@ -52,6 +54,7 @@ impl Default for FreehandOptions {
 			drawing: DrawingToolState::new(false),
 			smooth: true,
 			pressure_width: true,
+			split_intersections: true,
 		}
 	}
 }
@@ -95,6 +98,7 @@ pub enum FreehandOptionsUpdate {
 	StrokeEnabled(bool),
 	Smooth(bool),
 	PressureWidth(bool),
+	SplitIntersections(bool),
 	SwapFillAndStroke,
 	WorkingColorsChanged,
 }
@@ -247,6 +251,32 @@ impl LayoutHolder for FreehandTool {
 				.widget_instance(),
 		);
 
+		widgets.push(Separator::new(SeparatorStyle::Related).widget_instance());
+
+		let split_label = "Split Intersections";
+		let split_description = "Automatically splits crossing strokes at intersection points into shared-boundary planar regions that can be filled independently.";
+		let split_checkbox = CheckboxId::new();
+		widgets.push(
+			CheckboxInput::new(self.options.split_intersections)
+				.tooltip_label(split_label)
+				.tooltip_description(split_description)
+				.for_label(split_checkbox)
+				.on_update(|checkbox: &CheckboxInput| {
+					FreehandToolMessage::UpdateOptions {
+						options: FreehandOptionsUpdate::SplitIntersections(checkbox.checked),
+					}
+					.into()
+				})
+				.widget_instance(),
+		);
+		widgets.push(
+			TextLabel::new(split_label)
+				.tooltip_label(split_label)
+				.tooltip_description(split_description)
+				.for_checkbox(split_checkbox)
+				.widget_instance(),
+		);
+
 		Layout(vec![LayoutGroup::row(widgets)])
 	}
 }
@@ -292,6 +322,7 @@ impl<'a> MessageHandler<ToolMessage, &mut ToolActionMessageContext<'a>> for Free
 			}
 			FreehandOptionsUpdate::Smooth(smooth) => self.options.smooth = smooth,
 			FreehandOptionsUpdate::PressureWidth(pressure_width) => self.options.pressure_width = pressure_width,
+			FreehandOptionsUpdate::SplitIntersections(split_intersections) => self.options.split_intersections = split_intersections,
 			FreehandOptionsUpdate::SwapFillAndStroke => {
 				swap_fill_and_stroke(&mut self.options.drawing, context.document, responses);
 			}
@@ -739,6 +770,12 @@ impl Fsm for FreehandToolFsmState {
 						tool_data.finalize_pressure_contour(tool_options, document, global_tool_data, responses);
 					} else if tool_options.smooth {
 						tool_data.smooth_drawn(document, responses);
+					}
+					if tool_options.split_intersections
+						&& !tool_data.continued
+						&& let Some(layer) = tool_data.layer
+					{
+						responses.add(GraphOperationMessage::SplitVectorIntersections { layer });
 					}
 					responses.add(DocumentMessage::CommitTransaction);
 				} else if tool_data.pending.is_none() {
@@ -1807,5 +1844,197 @@ mod test_freehand {
 		let vector = document.network_interface.compute_modified_vector(layer).unwrap();
 		assert_eq!(vector.anchor_endpoints().count(), 2, "with pressure_width disabled, stroke should remain an open centerline");
 		assert!(get_stroke_width(layer, &document.network_interface).is_some(), "open fallback should keep its uniform stroke");
+	}
+
+	#[tokio::test]
+	async fn crossing_strokes_split_into_independent_filled_regions_with_seamless_shared_boundary_undo_and_round_trip() {
+		use crate::messages::portfolio::document::storage_tests::test_support::round_trip_through_gdd;
+		use graphene_std::color::SRGBA8;
+		use graphene_std::vector::{HandleId, VectorModificationType, max_shared_boundary_gap, shared_boundary_segments};
+
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.select_tool(ToolType::Freehand).await;
+		set_freehand_option(&mut editor, FreehandOptionsUpdate::Smooth(false)).await;
+		set_freehand_option(&mut editor, FreehandOptionsUpdate::SplitIntersections(true)).await;
+
+		// 1. Draw a closed square-like stroke (100,100) -> (300,100) -> (300,300) -> (100,300) -> (100,100)
+		let loop_points = [
+			DVec2::new(100., 100.),
+			DVec2::new(300., 100.),
+			DVec2::new(300., 300.),
+			DVec2::new(100., 300.),
+			DVec2::new(100., 100.),
+		];
+		editor.drag_path(&loop_points, ModifierKeys::empty()).await;
+		assert_eq!(layer_count(&editor), 1);
+
+		let layer = editor.active_document().metadata().all_layers().next().unwrap();
+		editor
+			.handle_message(NodeGraphMessage::SelectedNodesSet {
+				nodes: vec![layer.to_node()],
+			})
+			.await;
+
+		// Snapshot before crossing stroke (for undo check later)
+		let before_regions_count = {
+			let vector = editor.active_document().network_interface.compute_modified_vector(layer).unwrap();
+			vector.construct_face_regions().len()
+		};
+		assert_eq!(before_regions_count, 1, "closed loop alone should form 1 region");
+
+		// 2. Append a crossing vertical stroke with Shift: x=200 from y=80 to y=320
+		let chord_points = [DVec2::new(200., 80.), DVec2::new(200., 320.)];
+		editor.drag_path(&chord_points, ModifierKeys::SHIFT).await;
+		assert_eq!(layer_count(&editor), 1, "Shift-append keeps everything on one vector layer");
+
+		// Verify automatic intersection splitting created 2 adjacent regions sharing an interior boundary
+		let (regions, shared_seg, shared_anchor, to_viewport) = {
+			let document = editor.active_document();
+			let vector = document.network_interface.compute_modified_vector(layer).unwrap();
+			let regions = vector.construct_face_regions();
+			assert_eq!(regions.len(), 2, "crossing stroke should split square into 2 adjacent regions");
+			let shared = shared_boundary_segments(&regions[0], &regions[1]);
+			assert_eq!(shared.len(), 1, "the two regions must share a single interior boundary segment");
+			let shared_seg = shared[0];
+			let (shared_anchor, _, _) = vector.segment_points_from_id(shared_seg).unwrap();
+			assert!(
+				max_shared_boundary_gap(&vector.vector, &vector.paths) < 1e-12,
+				"initial shared boundary must have zero gap"
+			);
+			let to_viewport = document.metadata().transform_to_viewport(layer);
+			(regions, shared_seg, shared_anchor, to_viewport)
+		};
+
+		let face_a = regions[0].id;
+		let face_b = regions[1].id;
+		let click_a = to_viewport.transform_point2(regions[0].interior_point);
+		let click_b = to_viewport.transform_point2(regions[1].interior_point);
+
+		// 3. Fill each adjacent region independently with FillTool
+		editor.select_primary_color(Color::RED).await;
+		editor.click_tool(ToolType::Fill, MouseKeys::LEFT, click_a, ModifierKeys::empty()).await;
+		editor.select_primary_color(Color::BLUE).await;
+		editor.click_tool(ToolType::Fill, MouseKeys::LEFT, click_b, ModifierKeys::empty()).await;
+
+		let check_fills = |ni: &crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface, expected_a: Option<Color>, expected_b: Option<Color>| {
+			let (_, modification) = ni.layer_path_node(layer).expect("path node");
+			let fills = modification.expect("vector modification").region_fills();
+			assert_eq!(fills.get(&face_a).copied().map(SRGBA8::from), expected_a.map(SRGBA8::from), "Face A fill mismatch");
+			assert_eq!(fills.get(&face_b).copied().map(SRGBA8::from), expected_b.map(SRGBA8::from), "Face B fill mismatch");
+		};
+		check_fills(&editor.active_document().network_interface, Some(Color::RED), Some(Color::BLUE));
+
+		// 4. Drag shared boundary anchor AND bend shared handle -> verify 0 gap and stable independent fills
+		editor.handle_message(DocumentMessage::StartTransaction).await;
+		editor
+			.handle_message(GraphOperationMessage::VectorEdits {
+				layer,
+				modification_types: vec![
+					VectorModificationType::ApplyPointDelta {
+						point: shared_anchor,
+						delta: DVec2::new(20.0, 0.0),
+					},
+					VectorModificationType::SetHandlePosition {
+						handle: HandleId::primary(shared_seg),
+						relative_position: DVec2::new(35.0, 40.0),
+					},
+					VectorModificationType::SetHandlePosition {
+						handle: HandleId::end(shared_seg),
+						relative_position: DVec2::new(-30.0, -35.0),
+					},
+				],
+			})
+			.await;
+		editor.handle_message(DocumentMessage::CommitTransaction).await;
+
+		{
+			let vector = editor.active_document().network_interface.compute_modified_vector(layer).unwrap();
+			let edited_regions = vector.construct_face_regions();
+			assert_eq!(edited_regions.len(), 2, "both adjacent regions stay closed after dragging shared boundary");
+			assert!(edited_regions.iter().any(|r| r.id == face_a), "Face A ID preserved after drag");
+			assert!(edited_regions.iter().any(|r| r.id == face_b), "Face B ID preserved after drag");
+			assert!(
+				max_shared_boundary_gap(&vector.vector, &vector.paths) < 1e-12,
+				"shared curved boundary must remain strictly seamless with zero gap"
+			);
+		}
+		check_fills(&editor.active_document().network_interface, Some(Color::RED), Some(Color::BLUE));
+
+		// Verify graph evaluation succeeds and exposes per-region fills on the evaluated vector item
+		editor.eval_graph_until_finished().await.expect("graph evaluation with region fills should succeed");
+		{
+			let item = editor.active_document().metadata().layer_vector_data.get(&layer).expect("evaluated vector item");
+			let region_fills = item
+				.attribute::<graphene_std::vector::RegionFills>(graphene_std::list::ATTR_REGION_FILLS)
+				.expect("evaluated vector should carry ATTR_REGION_FILLS");
+			assert_eq!(region_fills.get(face_a).map(SRGBA8::from), Some(SRGBA8::from(Color::RED)));
+			assert_eq!(region_fills.get(face_b).map(SRGBA8::from), Some(SRGBA8::from(Color::BLUE)));
+		}
+
+		// 5. Round-trip persistence: both GDD and legacy JSON preserve topology, region fills, and point editability
+		let verify_reopened_interface = |ni: &crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface, label: &str| {
+			check_fills(ni, Some(Color::RED), Some(Color::BLUE));
+			let (_, reopened_mod) = ni.layer_path_node(layer).unwrap_or_else(|| panic!("{label}: path node missing"));
+			let mut reopened_mod = reopened_mod.unwrap_or_else(|| panic!("{label}: modification missing")).clone();
+			let mut reopened_vec = graphene_std::vector::Vector::default();
+			let mut reopened_paths = graphene_std::list::List::new();
+			reopened_mod.apply(&mut reopened_vec, &mut reopened_paths);
+			let reopened_regions = reopened_vec.construct_face_regions(&reopened_paths);
+			assert_eq!(reopened_regions.len(), 2, "{label}: expected 2 preserved face regions");
+			assert!(reopened_regions.iter().any(|r| r.id == face_a), "{label}: Face A ID preserved");
+			assert!(reopened_regions.iter().any(|r| r.id == face_b), "{label}: Face B ID preserved");
+			assert!(max_shared_boundary_gap(&reopened_vec, &reopened_paths) < 1e-12, "{label}: zero gap on reopen");
+			assert!(reopened_vec.index_of_point_id(shared_anchor).is_some(), "{label}: shared anchor editable");
+
+			// Confirm point-by-point editing continues to work seamlessly after reopen
+			reopened_mod.modify(&VectorModificationType::ApplyPointDelta {
+				point: shared_anchor,
+				delta: DVec2::new(-5.0, 7.0),
+			});
+			let mut post_edit_vec = graphene_std::vector::Vector::default();
+			let mut post_edit_paths = graphene_std::list::List::new();
+			reopened_mod.apply(&mut post_edit_vec, &mut post_edit_paths);
+			assert_eq!(post_edit_vec.construct_face_regions(&post_edit_paths).len(), 2, "{label}: post-reopen edit keeps both faces");
+			assert!(max_shared_boundary_gap(&post_edit_vec, &post_edit_paths) < 1e-12, "{label}: post-reopen edit keeps zero gap");
+		};
+
+		let gdd_reopened = round_trip_through_gdd(editor.active_document()).await.rebuilt;
+		verify_reopened_interface(&gdd_reopened, "GDD");
+
+		let legacy_json = editor.active_document().serialize_document();
+		let legacy_doc = DocumentMessageHandler::deserialize_document(&legacy_json).expect("deserialize legacy JSON");
+		verify_reopened_interface(&legacy_doc.network_interface, "legacy JSON");
+
+		// 6. Single-step Undo & Redo: undo boundary drag, undo Face B fill, undo Face A fill, undo crossing split
+		editor.handle_message(DocumentMessage::Undo).await; // undo boundary drag
+		check_fills(&editor.active_document().network_interface, Some(Color::RED), Some(Color::BLUE));
+
+		editor.handle_message(DocumentMessage::Undo).await; // undo Face B fill
+		check_fills(&editor.active_document().network_interface, Some(Color::RED), None);
+
+		editor.handle_message(DocumentMessage::Undo).await; // undo Face A fill
+		check_fills(&editor.active_document().network_interface, None, None);
+
+		editor.handle_message(DocumentMessage::Undo).await; // undo crossing stroke + intersection split in one step
+		{
+			let vector = editor.active_document().network_interface.compute_modified_vector(layer).unwrap();
+			assert_eq!(
+				vector.construct_face_regions().len(),
+				1,
+				"single undo of crossing stroke must restore pre-split single-region contour"
+			);
+		}
+
+		// Redo back through split, Face A fill, Face B fill, and shared boundary edit
+		for _ in 0..4 {
+			editor.handle_message(DocumentMessage::Redo).await;
+		}
+		check_fills(&editor.active_document().network_interface, Some(Color::RED), Some(Color::BLUE));
+		{
+			let vector = editor.active_document().network_interface.compute_modified_vector(layer).unwrap();
+			assert_eq!(vector.construct_face_regions().len(), 2, "redo must restore split regions");
+			assert!(max_shared_boundary_gap(&vector.vector, &vector.paths) < 1e-12);
+		}
 	}
 }

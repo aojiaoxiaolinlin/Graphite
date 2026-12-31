@@ -120,6 +120,9 @@ pub const ATTR_FLOW: &str = "flow";
 /// `List<Path>` of connected strokes woven through the point pool, on the item holding a `Vector`.
 /// Absent means the pool is a point cloud.
 pub const ATTR_PATHS: &str = "paths";
+/// Per-face solid fill overrides (`RegionFills`), on the item holding a `Vector`.
+/// Absent means all faces fall back to the layer's `ATTR_APPEARANCE` fill.
+pub const ATTR_REGION_FILLS: &str = "region_fills";
 /// Path's `CurveType` naming the stride its point references weave in, on the `List<Path>` item
 /// holding the path (implicit default `Linear`).
 pub const ATTR_CURVE_TYPE: &str = "curve_type";

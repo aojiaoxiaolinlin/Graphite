@@ -129,6 +129,11 @@ pub enum GraphOperationMessage {
 		layer: LayerNodeIdentifier,
 		modification_types: Vec<VectorModificationType>,
 	},
+	/// Splits all geometric intersections and self-intersections in the layer's vector path into
+	/// shared vertices and shared edges, preserving existing per-region fills where possible.
+	SplitVectorIntersections {
+		layer: LayerNodeIdentifier,
+	},
 	NewBrushGroupLayer {
 		id: NodeId,
 		strokes_node_id: NodeId,
