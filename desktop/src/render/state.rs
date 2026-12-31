@@ -215,6 +215,8 @@ impl RenderState {
 		}
 
 		// Apply resize once per presented frame.
+		#[cfg(feature = "interaction-bench")]
+		let start = std::time::Instant::now();
 		if self.desired_width > 0 && self.desired_height > 0 && (self.config.width != self.desired_width || self.config.height != self.desired_height) {
 			self.config.width = self.desired_width;
 			self.config.height = self.desired_height;
@@ -242,6 +244,8 @@ impl RenderState {
 			WgpuCurrentSurfaceTexture::Timeout => return Err(RenderError::SurfaceTimeout),
 			WgpuCurrentSurfaceTexture::Validation => return Err(RenderError::SurfaceValidation),
 		};
+		#[cfg(feature = "interaction-bench")]
+		graphite_desktop_ui_egui::benchmark::elapsed("acquire", start);
 
 		let window_size = [self.config.width as f64, self.config.height as f64];
 		let viewport = self.viewport_placement.shown();
@@ -290,6 +294,8 @@ impl RenderState {
 		surface_texture.queue.submit(std::iter::once(encoder.finish()));
 		window.pre_present_notify();
 		surface_texture.present();
+		#[cfg(feature = "interaction-bench")]
+		graphite_desktop_ui_egui::benchmark::elapsed("present", start);
 
 		if suboptimal {
 			self.surface.configure(&self.executor.context().device, &self.config);

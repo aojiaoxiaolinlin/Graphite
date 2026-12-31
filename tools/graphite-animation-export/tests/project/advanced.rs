@@ -70,7 +70,8 @@ fn run_and_swing_on_shared_rig() {
 		let swing = author(&mut studio).await;
 		let project = studio.save().await;
 		studio.reopen(project).await;
-		let bytes = export_binary(&studio.save().await);
+		let project = studio.save().await;
+		let bytes = export_binary(&project);
 		let player = Player::compile(Binary::decode(&bytes).unwrap()).unwrap();
 		public_ids(&studio, &player, &swing);
 		// Invalid host inputs must be rejected before touching the playhead or the authored rig.
@@ -132,6 +133,7 @@ fn run_and_swing_on_shared_rig() {
 			}
 		}
 		if let Some(dir) = std::env::var_os("GRAPHITE_SWING_DIR").map(PathBuf::from) {
+			fs::write(dir.join("run-swing.graphite"), project).unwrap();
 			fs::write(dir.join("run-swing.g2da"), bytes).unwrap();
 			fs::write(dir.join("run-swing.json"), serde_json::to_vec(&samples).unwrap()).unwrap();
 		}
