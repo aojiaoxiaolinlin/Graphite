@@ -29,7 +29,10 @@ impl RenderState {
 		let surface = window.create_surface(&context.instance);
 
 		let surface_caps = surface.get_capabilities(&context.adapter);
-		let surface_format = surface_caps.formats.iter().find(|f| f.is_srgb()).copied().unwrap_or(surface_caps.formats[0]);
+		// The compositor blends gamma-encoded inputs. Write those bytes directly when
+		// the surface offers the matching UNORM format, avoiding a full-screen round trip.
+		let srgb_format = surface_caps.formats.iter().find(|f| f.is_srgb()).copied().unwrap_or(surface_caps.formats[0]);
+		let surface_format = surface_caps.formats.iter().find(|&&f| f == srgb_format.remove_srgb_suffix()).copied().unwrap_or(srgb_format);
 		let present_mode = default_present_mode(&surface_caps.present_modes);
 
 		let config = wgpu::SurfaceConfiguration {
@@ -130,7 +133,10 @@ impl RenderState {
 					blend: Some(wgpu::BlendState::REPLACE),
 					write_mask: wgpu::ColorWrites::ALL,
 				})],
-				compilation_options: Default::default(),
+				compilation_options: wgpu::PipelineCompilationOptions {
+					constants: &[("SRGB_TARGET", f64::from(config.format.is_srgb()))],
+					..Default::default()
+				},
 			}),
 			primitive: wgpu::PrimitiveState {
 				topology: wgpu::PrimitiveTopology::TriangleList,
@@ -180,6 +186,10 @@ impl RenderState {
 
 	pub(crate) fn surface_outdated(&self) -> bool {
 		self.surface_outdated
+	}
+
+	pub(crate) fn frame_in_flight(&self) -> bool {
+		self.surface.frame_in_flight(&self.executor.context().device)
 	}
 
 	pub(crate) fn bind_viewport_texture(&mut self, viewport_texture: Texture) {
@@ -293,7 +303,7 @@ impl RenderState {
 		}
 		surface_texture.queue.submit(std::iter::once(encoder.finish()));
 		window.pre_present_notify();
-		surface_texture.present();
+		surface_texture.present_tracked();
 		#[cfg(feature = "interaction-bench")]
 		graphite_desktop_ui_egui::benchmark::elapsed("present", start);
 

@@ -34,7 +34,7 @@ impl FramePacer {
 
 	pub(super) fn begin_frame(&mut self, tick: FrameTick) {
 		let draw_pending = matches!(self.phase, FramePhase::Drawing);
-		self.frame_starts_runtime = !self.runtime_running && !draw_pending;
+		self.frame_starts_runtime = !self.runtime_running && !self.runtime_frame_undrawn && !draw_pending;
 		self.runtime_update_requested = true;
 		if !self.draws_on_arrival() {
 			self.phase = FramePhase::Gathering {
@@ -71,8 +71,8 @@ impl FramePacer {
 		false
 	}
 
-	pub(super) fn runtime_update_due(&mut self) -> bool {
-		let due = !self.runtime_running && self.runtime_update_requested && (self.frame_starts_runtime || !self.runtime_frame_undrawn);
+	pub(super) fn runtime_update_due(&mut self, wait_for_present: bool) -> bool {
+		let due = !self.runtime_running && self.runtime_update_requested && (!wait_for_present || !self.runtime_frame_undrawn);
 		if due {
 			self.runtime_update_requested = false;
 			self.runtime_running = true;
@@ -99,5 +99,43 @@ impl FramePacer {
 
 	fn draws_on_arrival(&self) -> bool {
 		!self.redraws_paced && !matches!(self.present_mode, PresentMode::Fifo | PresentMode::FifoRelaxed)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::time::Duration;
+
+	#[test]
+	fn updates_coalesce_until_the_previous_texture_is_drawn() {
+		let mut pacer = FramePacer::default();
+		pacer.request_runtime_update();
+		assert!(pacer.runtime_update_due(true));
+		pacer.request_runtime_update();
+		assert!(!pacer.runtime_update_due(true));
+		pacer.runtime_answered(true, true);
+		for _ in 0..3 {
+			pacer.begin_frame(FrameTick {
+				time: Instant::now(),
+				interval: Duration::from_millis(16),
+			});
+			assert!(!pacer.runtime_update_due(true));
+		}
+		pacer.drawn();
+		assert!(pacer.runtime_update_due(true));
+		pacer.runtime_answered(true, false);
+		assert!(!pacer.runtime_update_due(true));
+	}
+
+	#[test]
+	fn geometry_waiter_can_drain_without_a_presentation() {
+		let mut pacer = FramePacer::default();
+		pacer.runtime_answered(true, true);
+		pacer.request_runtime_update();
+		assert!(!pacer.runtime_update_due(true));
+		assert!(pacer.runtime_update_due(false));
+		pacer.request_runtime_update();
+		assert!(!pacer.runtime_update_due(false));
 	}
 }

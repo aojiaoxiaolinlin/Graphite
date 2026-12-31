@@ -12,6 +12,7 @@ pub struct OverlaysMessageContext<'a> {
 pub struct OverlaysMessageHandler {
 	/// In the order they were added, which is the order they draw in.
 	pub overlay_providers: Vec<OverlayProvider>,
+	pub(super) onion_cache: std::sync::Arc<std::sync::Mutex<super::animation_overlays::OnionCache>>,
 }
 
 #[message_handler_data]

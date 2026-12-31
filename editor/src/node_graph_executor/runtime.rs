@@ -91,8 +91,6 @@ pub struct NodeRuntime {
 	/// Whether the overlays or the artwork changed since the overlays were last rendered.
 	overlays_stale: bool,
 	overlays_canvas: VelloCanvas,
-	overlays_texture: Option<Texture>,
-	overlays_redrawn: bool,
 
 	graph_ui_scene: GraphUiScene,
 	graph_ui_stale: bool,
@@ -256,8 +254,6 @@ impl NodeRuntime {
 			overlays: None,
 			overlays_stale: false,
 			overlays_canvas: VelloCanvas::default(),
-			overlays_texture: None,
-			overlays_redrawn: false,
 
 			graph_ui_scene: GraphUiScene::default(),
 			graph_ui_stale: false,
@@ -421,7 +417,6 @@ impl NodeRuntime {
 		}
 
 		if let Some(request) = self.pending.clone() {
-			self.draw_overlays(&request);
 			self.draw_graph_ui(&request);
 		}
 
@@ -462,23 +457,6 @@ impl NodeRuntime {
 
 		self.overlays_stale = true;
 		self.graph_ui_stale = true;
-	}
-
-	fn draw_overlays(&mut self, request: &ExecutionRequest) {
-		if !std::mem::take(&mut self.overlays_stale) {
-			return;
-		}
-		self.overlays_redrawn = true;
-		if request.graph_ui_config.is_some() {
-			self.overlays_texture = None;
-			return;
-		}
-
-		let Some(overlays) = &self.overlays else { return };
-		let executor = self.editor_api.application_io.as_ref().and_then(|application_io| application_io.gpu_executor());
-		if let Some(executor) = executor {
-			self.overlays_texture = Some(executor.render_vello_scene_on_canvas(&mut self.overlays_canvas, overlays.render(&self.rendered_layers)));
-		}
 	}
 
 	fn draw_graph_ui(&mut self, request: &ExecutionRequest) {
@@ -535,37 +513,39 @@ impl NodeRuntime {
 	}
 
 	fn composite_viewport_frame(&mut self) -> Option<Texture> {
+		let request = self.pending.as_ref()?;
 		let graph_ui_redrawn = std::mem::take(&mut self.graph_ui_redrawn);
-		let overlays_redrawn = std::mem::take(&mut self.overlays_redrawn);
-		if !graph_ui_redrawn && !overlays_redrawn {
-			return None;
-		}
-		if self.viewport_artwork.is_none() && self.graph_ui_texture.is_none() {
+		let overlays_stale = std::mem::take(&mut self.overlays_stale);
+		if !graph_ui_redrawn && !overlays_stale {
 			return None;
 		}
 		let executor = self.editor_api.application_io.as_ref().and_then(|application_io| application_io.gpu_executor())?;
-
 		let artwork = self.viewport_artwork.as_ref().map(|artwork| &artwork.displayed);
-		let frame = match (artwork, self.graph_ui_texture.as_ref(), self.overlays_texture.as_ref()) {
-			(None, None, None) => return None,
-			(Some(frame), None, None) | (None, Some(frame), None) | (None, None, Some(frame)) => frame.clone(),
-			(artwork, graph_ui, overlays) => {
-				// The node graph is drawn at the viewport's size, which artwork from before a resize doesn't have
-				let base = graph_ui.or(artwork).or(overlays)?;
-				let (width, height) = (base.width(), base.height());
-				let max_texture_size = executor.context().device.limits().max_texture_dimension_2d;
-
-				let mut scene = VelloSceneBuilder::new(width as u16, height as u16, kurbo::Affine::IDENTITY, max_texture_size);
-				for layer in [artwork, graph_ui].into_iter().flatten() {
-					scene.draw_texture(layer.clone(), ImageSampler::new(), kurbo::Affine::IDENTITY);
-				}
-				if let Some(overlays) = overlays {
-					let overlays_to_frame = kurbo::Affine::scale_non_uniform(width as f64 / overlays.width() as f64, height as f64 / overlays.height() as f64);
-					scene.draw_texture(overlays.clone(), ImageSampler::new(), overlays_to_frame);
-				}
-
-				executor.render_vello_scene_on_canvas(&mut self.overlays_canvas, scene)
+		let graph_ui = self.graph_ui_texture.as_ref();
+		let overlays = self.overlays.as_ref().filter(|context| request.graph_ui_config.is_none() && !context.is_empty());
+		let base = graph_ui.or(artwork)?;
+		let frame = if overlays.is_none() && (graph_ui.is_none() || artwork.is_none()) {
+			base.clone()
+		} else {
+			// Replay the overlay commands on the artwork in one pass. This avoids a second
+			// viewport-sized render, alpha conversion and queue submission on every pointer move.
+			let (width, height) = (base.width(), base.height());
+			let max_texture_size = executor.context().device.limits().max_texture_dimension_2d;
+			let mut scene = VelloSceneBuilder::new(width as u16, height as u16, kurbo::Affine::IDENTITY, max_texture_size);
+			for layer in [artwork, graph_ui].into_iter().flatten() {
+				scene.draw_texture(layer.clone(), ImageSampler::new(), kurbo::Affine::IDENTITY);
 			}
+			if let Some(overlays) = overlays {
+				if overlays.physical_size() == (scene.width(), scene.height()) {
+					scene = overlays.render_into(&self.rendered_layers, scene);
+				} else {
+					// During resize the latest artwork can still have the previous resolution.
+					let texture = executor.render_vello_scene_on_canvas(&mut self.overlays_canvas, overlays.render(&self.rendered_layers));
+					let scale = kurbo::Affine::scale_non_uniform(width as f64 / texture.width() as f64, height as f64 / texture.height() as f64);
+					scene.draw_texture(texture, ImageSampler::new(), scale);
+				}
+			}
+			executor.render_vello_scene_on_canvas(&mut self.overlays_canvas, scene)
 		};
 
 		#[cfg(all(target_family = "wasm", feature = "wasm"))]

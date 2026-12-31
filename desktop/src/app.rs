@@ -30,12 +30,12 @@ use crate::spawner::TokioSpawner;
 use crate::ui::{InputEvent, Ui, UiBackend, UiCommand};
 use crate::window::Window;
 use crate::wrapper::mcp_ipc::{IpcDispatchOutcome, IpcError};
-use crate::wrapper::messages::{DataTransfer, DesktopFrontendMessage, DesktopWrapperMessage, FrontendMessage, IngestAction, InputMessage, SaveFileDialogContext};
+use crate::wrapper::messages::{DataTransfer, DesktopFrontendMessage, DesktopWrapperMessage, DocumentId, FrontendMessage, IngestAction, InputMessage, SaveFileDialogContext};
 use crate::wrapper::{DesktopWrapper, FolderStore, MmapResourceStorage, WgpuContext, WgpuExecutor, WgpuFeatures};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use glam::{DVec2, UVec2};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use tokio::sync::oneshot;
 
@@ -77,6 +77,8 @@ pub(crate) struct App {
 	ui_initialized: bool,
 	ui_frame_received: bool,
 	ui_startup_buffer: Vec<Vec<FrontendMessage>>,
+	pending_playheads: BTreeMap<DocumentId, u64>,
+	animation_frame_pending: bool,
 	preferences: preferences::DesktopPreferences,
 	launch_documents: Option<Vec<PathBuf>>,
 	async_runtime_handle: tokio::runtime::Handle,
@@ -100,7 +102,7 @@ struct PendingMcpIpc {
 
 enum PendingMcpKind {
 	WaitOpen {
-		previous: Option<crate::wrapper::messages::DocumentId>,
+		previous: Option<DocumentId>,
 	},
 	WaitSnapshot,
 	WaitOutcome {
@@ -247,6 +249,8 @@ impl App {
 			ticks_since_wait: 0,
 			ui_initialized: false,
 			ui_startup_buffer: Vec::new(),
+			pending_playheads: BTreeMap::new(),
+			animation_frame_pending: false,
 			preferences,
 			launch_documents: Some(launch_documents),
 			async_runtime_handle,
@@ -288,6 +292,7 @@ impl App {
 			return;
 		}
 		self.ui_initialized = false;
+		self.pending_playheads.clear();
 		let held = self.press_hold.reset();
 		self.dispatch_input(held);
 
@@ -406,21 +411,49 @@ impl App {
 			self.process_input(&event);
 		}
 
-		if self.ui_initialized {
-			let timestamp = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
-			self.dispatch_desktop_wrapper_message(DesktopWrapperMessage::AnimationFrame { timestamp });
+		self.animation_frame_pending = self.ui_initialized;
+		self.advance_animation();
+		// If the previous composite is still executing and another texture is already
+		// waiting, let the presentation consume it before overwriting the UI target.
+		if self.render_state.as_ref().is_some_and(|state| state.surface_outdated() && state.frame_in_flight()) {
+			return;
+		}
+		if self.ui_initialized && !self.pending_playheads.is_empty() {
+			let deltas = std::mem::take(&mut self.pending_playheads)
+				.into_iter()
+				.map(|(document_id, tick)| FrontendMessage::UpdateAnimationPlayhead { document_id, tick })
+				.collect();
+			self.send_ui_batch(deltas);
 		}
 		self.ui.send(UiCommand::BeginFrame);
 	}
 
+	fn advance_animation(&mut self) {
+		// Playback submits new geometry. While a document write is waiting for its own
+		// geometry, coalesce clock ticks and dispatch the latest time as soon as it settles.
+		if !self.animation_frame_pending || self.active_mcp_ipc.as_ref().is_some_and(|pending| matches!(pending.kind, PendingMcpKind::WaitOutcome { .. })) {
+			return;
+		}
+		self.animation_frame_pending = false;
+		let timestamp = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
+		self.dispatch_desktop_wrapper_message(DesktopWrapperMessage::AnimationFrame { timestamp });
+	}
+
 	fn advance_frame(&mut self) {
-		let damaged = self.render_state.as_ref().is_some_and(RenderState::surface_outdated) && self.window.as_ref().is_some_and(Window::can_render);
+		let can_present = self.window.as_ref().is_some_and(Window::can_render);
+		let damaged = can_present && self.render_state.as_ref().is_some_and(RenderState::surface_outdated);
 		if self.frame_pacer.draw_due(Instant::now(), damaged)
 			&& let Some(window) = &self.window
 		{
 			window.request_redraw();
 		}
-		if self.frame_pacer.runtime_update_due() {
+		// A write or snapshot needs the latest geometry before it can reply. Waiting for
+		// the swapchain here lets the next playback tick continually overtake that fence.
+		let needs_geometry = self
+			.active_mcp_ipc
+			.as_ref()
+			.is_some_and(|pending| matches!(pending.kind, PendingMcpKind::WaitSnapshot | PendingMcpKind::WaitOutcome { .. } | PendingMcpKind::WaitPresented { .. }));
+		if self.frame_pacer.runtime_update_due(can_present && !needs_geometry) {
 			let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
 		}
 	}
@@ -783,7 +816,7 @@ impl App {
 				},
 				reply: req.reply,
 			});
-			self.kick_desktop_render();
+			self.frame_pacer.request_runtime_update();
 			self.poll_active_mcp_ipc();
 			return;
 		}
@@ -804,7 +837,6 @@ impl App {
 					kind: PendingMcpKind::WaitOpen { previous },
 					reply: req.reply,
 				});
-				self.kick_desktop_render();
 				self.poll_active_mcp_ipc();
 			}
 			Ok(IpcDispatchOutcome::WaitSnapshot) => {
@@ -812,7 +844,6 @@ impl App {
 					kind: PendingMcpKind::WaitSnapshot,
 					reply: req.reply,
 				});
-				self.kick_desktop_render();
 				self.poll_active_mcp_ipc();
 			}
 			Ok(IpcDispatchOutcome::WaitOutcome(outcome)) => {
@@ -827,7 +858,6 @@ impl App {
 					kind: PendingMcpKind::WaitOutcome { outcome: outcome_val },
 					reply: req.reply,
 				});
-				self.kick_desktop_render();
 				self.poll_active_mcp_ipc();
 			}
 			Ok(IpcDispatchOutcome::WaitSave { path }) => {
@@ -842,20 +872,11 @@ impl App {
 					kind: PendingMcpKind::WaitExportPng { path, png_bytes: None },
 					reply: req.reply,
 				});
-				let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
 				self.poll_active_mcp_ipc();
 			}
 			Err(err) => {
 				let _ = req.reply.send(Err(err));
 			}
-		}
-	}
-
-	fn kick_desktop_render(&mut self) {
-		self.frame_pacer.request_runtime_update();
-		let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
-		if let Some(window) = &self.window {
-			window.request_redraw();
 		}
 	}
 
@@ -868,31 +889,30 @@ impl App {
 		let state = self.desktop_wrapper.active_document_state();
 		match &mut pending.kind {
 			PendingMcpKind::WaitOpen { previous } => {
+				self.frame_pacer.request_runtime_update();
 				if state.as_ref().is_some_and(|s| Some(s.document_id) != *previous && s.storage_ready) {
 					pending.kind = PendingMcpKind::WaitSnapshot;
 					self.active_mcp_ipc = Some(pending);
-					self.kick_desktop_render();
 					self.poll_active_mcp_ipc();
 					return;
 				}
-				let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
 				self.active_mcp_ipc = Some(pending);
 			}
 			PendingMcpKind::WaitSnapshot => {
+				self.frame_pacer.request_runtime_update();
 				if state.as_ref().is_some_and(|s| !s.geometry_pending) {
 					let result = self
 						.desktop_wrapper
 						.ipc_document_snapshot()
 						.and_then(|snap| serde_json::to_value(snap).map_err(|e| IpcError::new("InternalError", e.to_string())));
 					let _ = pending.reply.send(result);
-					self.kick_desktop_render();
 					self.drain_mcp_ipc_queue();
 				} else {
-					let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
 					self.active_mcp_ipc = Some(pending);
 				}
 			}
 			PendingMcpKind::WaitOutcome { outcome } => {
+				self.frame_pacer.request_runtime_update();
 				if state.as_ref().is_some_and(|s| !s.geometry_pending) {
 					let result = self.desktop_wrapper.ipc_document_snapshot().map(|snap| {
 						let mut out = outcome.clone();
@@ -904,10 +924,9 @@ impl App {
 						out
 					});
 					let _ = pending.reply.send(result);
-					self.kick_desktop_render();
+					self.advance_animation();
 					self.drain_mcp_ipc_queue();
 				} else {
-					let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
 					self.active_mcp_ipc = Some(pending);
 				}
 			}
@@ -943,7 +962,7 @@ impl App {
 					let _ = pending.reply.send(result);
 					self.drain_mcp_ipc_queue();
 				} else {
-					let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
+					self.frame_pacer.request_runtime_update();
 					self.active_mcp_ipc = Some(pending);
 				}
 			}
@@ -985,7 +1004,7 @@ impl App {
 					self.drain_mcp_ipc_queue();
 				} else {
 					if !rev_ready || self.viewport_frames_bound < *min_viewport_frame {
-						let _ = self.runtime_command_sender.send(RuntimeCommand::Update);
+						self.frame_pacer.request_runtime_update();
 					}
 					if let Some(window) = &self.window {
 						window.request_redraw();
@@ -1029,7 +1048,14 @@ impl App {
 		}))
 	}
 
-	fn send_or_queue_ui_message(&mut self, message: Vec<FrontendMessage>) {
+	fn send_or_queue_ui_message(&mut self, mut messages: Vec<FrontendMessage>) {
+		coalesce_playheads(&mut messages, &mut self.pending_playheads);
+		if !messages.is_empty() {
+			self.send_ui_batch(messages);
+		}
+	}
+
+	fn send_ui_batch(&mut self, message: Vec<FrontendMessage>) {
 		if self.mcp_ipc_handle.is_some() {
 			if message.iter().any(|item| matches!(item, FrontendMessage::UpdateAnimationView { .. })) {
 				self.animation_views_sent += 1;
@@ -1521,4 +1547,48 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 	let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
 	let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
 	Some((width, height))
+}
+
+fn coalesce_playheads(messages: &mut Vec<FrontendMessage>, pending: &mut BTreeMap<DocumentId, u64>) {
+	// The editor has processed every edit. Only tick notifications are replaceable,
+	// and a later full view already includes its own tick.
+	messages.retain(|message| match message {
+		FrontendMessage::UpdateAnimationPlayhead { document_id, tick } => {
+			pending.insert(*document_id, *tick);
+			false
+		}
+		FrontendMessage::UpdateAnimationView { view } => {
+			pending.remove(&view.document_id);
+			true
+		}
+		FrontendMessage::UpdateOpenDocumentsList { open_documents, .. } => {
+			pending.retain(|id, _| open_documents.iter().any(|document| document.id == *id));
+			true
+		}
+		_ => true,
+	});
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn latest_tick_per_open_document_survives_across_batches() {
+		let mut pending = BTreeMap::new();
+		let tick = |id, tick| FrontendMessage::UpdateAnimationPlayhead { document_id: DocumentId(id), tick };
+		let mut first = vec![tick(1, 200), FrontendMessage::UpdateActiveDocument { document_id: DocumentId(2) }, tick(2, 300)];
+		coalesce_playheads(&mut first, &mut pending);
+		assert!(matches!(first.as_slice(), [FrontendMessage::UpdateActiveDocument { document_id: DocumentId(2) }]));
+		let mut next = vec![tick(1, 500), tick(1, 100)];
+		coalesce_playheads(&mut next, &mut pending);
+		assert!(next.is_empty());
+		assert_eq!(pending, BTreeMap::from([(DocumentId(1), 100), (DocumentId(2), 300)]));
+		let mut closed = vec![FrontendMessage::UpdateOpenDocumentsList {
+			open_documents: Vec::new(),
+			loading_documents: Vec::new(),
+		}];
+		coalesce_playheads(&mut closed, &mut pending);
+		assert!(pending.is_empty());
+	}
 }
