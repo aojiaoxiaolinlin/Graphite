@@ -65,7 +65,7 @@ Or in project-level `.mcp.json`:
 
 ## Available MCP Tools
 
-The server advertises 22 tools and their input schemas through `tools/list`. Each row lists the top-level arguments for one tool. A trailing `?` marks an optional argument. [Tool definitions](src/schema.rs) · [Discovery and editing tests](tests/e2e_mcp.py)
+The server advertises 29 tools and their input schemas through `tools/list`. Each row lists the top-level arguments for one tool. A trailing `?` marks an optional argument. [Tool definitions](src/schema.rs) · [Discovery and editing tests](tests/e2e_mcp.py)
 
 ### Session Lifecycle
 
@@ -102,6 +102,26 @@ The following tools check `documentId` and `revision` before editing. Supply a `
 | `duplicate_layers` | `documentId`, `revision`, `items`, `requestId?` | Each item takes `layerId` and optional `name`, document-space `offset` and `clientId`. |
 | `move_layers` | `documentId`, `revision`, `layerIds`, `parentId?`, `insertIndex?`, `preserveVisualTransform?`, `requestId?` | Reorder or reparent layers. Use `null` for the document root. Visual transform compensation defaults to `true`. |
 | `apply_document_batch` | `documentId`, `revision`, `operations`, `requestId?` | Execute multiple ops (`createShapes`, `editLayers`, `editLayerParameters`, `addProceduralModifier`, `groupLayers`, `booleanLayers`, `deleteLayers`, `duplicateLayers`, `moveLayers`) in a single atomic transaction & single undo step, with `clientId` / `$ref` in-batch references and automatic rollback on failure. |
+
+### Animation and single-frame editing
+
+Both backends use the active project. Symbol operations use decimal string IDs. Timeline operations use native unsigned integer IDs, so preserve all 64 bits when forwarding an edit. The last three tools require `documentId` and `revision` and accept a per-operation `requestId`.
+
+| Tool | Additional arguments | Result |
+| --- | --- | --- |
+| `read_symbols` | None | Versioned definitions and placements |
+| `read_timeline` | None | Versioned animation including rigs, key samplers, exposures and nested clips |
+| `sample_timeline` | `instanceId`, `tick?`, `looping?`, `parameters?`, `clocks?` | Visible poses in breadth-first order. Omit the tick to sample the live playhead. |
+| `export_g2da` | `path` | Validated G2DA v1 file from the live snapshot, byte length and source revision |
+| `edit_symbols` | `operation` | Create or edit a definition, place or edit an instance |
+| `edit_timeline` | `operations` | Commit a batch of `setRig`, `putClip`, `bindInstance`, `setOverrides` and `redrawFrame` operations in one undo step |
+| `propose_inbetween` | `clipId`, `slot`, `startTick`, `tick`, `endTick` | Comparison PNG, sampled slot poses and an `accept` object ready for `edit_timeline` |
+
+For [swing.graphite](../../editor/src/messages/portfolio/document/storage_tests/fixtures/swing.graphite), read the timeline and pass its version with `{"clipId":101,"slot":"armArt","startTick":11000,"tick":12000,"endTick":13000}` to `propose_inbetween`. Save the second content block's base64 `data` as PNG (direct IPC returns `pngBase64`). The four panels show the start, original frame, candidate and end. Preview leaves history and the playhead untouched.
+
+The proposal samples clip-local ticks with definition defaults. Matching vector contours interpolate evaluated points and Bézier handles, binding the result to a new attachment with a morph. Incompatible topology returns `InvalidReference`. Logical drawings such as the swing fixture show the joint axis and use the nearer endpoint's attachment, choosing the earlier key on a tie.
+
+To accept, send the returned `accept` object to `edit_timeline` with a fresh `requestId`. Keep the returned revision. A concurrent commit yields `StaleDocument` and calls for a fresh proposal. To redraw manually, send `{"op":"redrawFrame","clipId":101,"slot":"armArt","tick":12000,"attachment":"redrawn"}` in the operations array with the latest document version. Both edits replace only the selected exposure's intersection with the target frame.
 
 ### History, Visual Preview & Interaction Helpers
 
@@ -197,7 +217,7 @@ Or in an MCP client config:
 
 ### Desktop IPC acceptance tests
 
-Run the automated 4-step desktop egui IPC acceptance test against [animation_sword_sample.graphite](examples/animation_sword_sample.graphite):
+Run the desktop egui IPC suite against the [layered sword](examples/animation_sword_sample.graphite), swing clip and editable vector drawings. Add `--output <directory>` to keep the comparison PNGs and G2DA assets.
 
 ```sh
 CARGO_TARGET_DIR=/home/linlin/.cache/graphite-target \
@@ -210,3 +230,5 @@ python3 tools/graphite-mcp/tests/e2e_desktop_ipc.py
 2. Send an `edit_layers` request to recolor `hilt_core` over IPC during the drag. Expect `Busy`. Release the pointer to commit the drag, then send the edit with the original revision and a fresh request ID. Expect `StaleDocument`. Verify the two rejected requests left the fill intact and added zero undo steps.
 3. Read the new revision and selection, wait for `geometryPending` to clear and record the moved tip with `read_paths`. Apply the color change using the new revision and a fresh `requestId`. Wait for the desktop window to present that revision. An unobstructed interior pixel of `hilt_core` should show the requested color. Verify the tip position and selected layer IDs still match the post-drag snapshot.
 4. Replay the successful request with its original `requestId`. Verify `replayed: true` and that one desktop undo restores the post-drag picture and revision. Redo through MCP and verify the color change appears again in the same window.
+5. Read swing keyframes, preview, accept and redraw a frame. Check the animation view update, window presentation, replay, export and single-step undo.
+6. Compare the proposed and accepted cubic contours and undo both the rig and exposure changes together.

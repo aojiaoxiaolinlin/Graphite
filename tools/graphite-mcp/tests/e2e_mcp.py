@@ -517,6 +517,24 @@ def run_e2e(binary: Path, output: Path):
         reopened_repeat = next(n for n in reopened_params[0]["nodes"] if "repeat" in n["reference"].lower() or n["name"] == "Repeat Array")
         assert next(p for p in reopened_repeat["parameters"] if p["name"].lower() == "count")["value"] == 8
 
+        # Exercise the in-process backend as well as the live IPC suite.
+        swing = Path(__file__).resolve().parents[3] / "editor/src/messages/portfolio/document/storage_tests/fixtures/swing.graphite"
+        client.call_tool("open_document", {"path": str(swing)})
+        timeline, _ = client.call_tool("read_timeline")
+        proposal, content = client.call_tool("propose_inbetween", {
+            **version(timeline), "clipId": 101, "slot": "armArt", "startTick": 11000, "tick": 12000, "endTick": 13000,
+        })
+        assert content[1]["mimeType"] == "image/png"
+        assert client.call_tool("read_timeline")[0] == timeline
+        accepted, _ = client.call_tool("edit_timeline", proposal["accept"])
+        pose, _ = client.call_tool("sample_timeline", {"instanceId": 10, "tick": 12000})
+        assert pose[0]["slots"][0]["attachment"] == "sleeve"
+        asset, _ = client.call_tool("export_g2da", {"path": str(output / "swing.g2da")})
+        assert version(asset) == version(accepted) and (output / "swing.g2da").read_bytes().startswith(b"G2DA")
+        client.call_tool("undo")
+        assert client.call_tool("read_timeline")[0] == timeline
+        print("Headless swing preview, acceptance, G2DA export and undo verified")
+
         elapsed = perf_counter() - t0
         print(
             f"PASS: graphite-mcp E2E verified in {elapsed:.2f}s "
