@@ -2,9 +2,11 @@
 
 use super::tool_prelude::*;
 use crate::consts::*;
+use crate::messages::animation::contract::{EditTransactionHeader, RigGizmoCommit, RigGizmoDelta, RigGizmoHandle, RigGizmoMessage, RigGizmoPreview};
 use crate::messages::input_mapper::utility_types::pointer::ViewportPosition;
 use crate::messages::portfolio::document::graph_operation::utility_types::TransformIn;
 use crate::messages::portfolio::document::guides::utility_types::GuideFocus;
+use crate::messages::portfolio::document::overlays::animation_overlays::{RigGizmoHit, hit_test_rig_gizmo};
 use crate::messages::portfolio::document::overlays::document_view::DocumentView;
 use crate::messages::portfolio::document::overlays::utility_types::OverlayContext;
 use crate::messages::portfolio::document::utility_types::document_metadata::{DocumentMetadata, LayerNodeIdentifier};
@@ -564,6 +566,73 @@ enum SelectToolFsmState {
 	},
 	RotatingBounds,
 	DraggingPivot,
+	DraggingRigGizmo,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveRigGizmoDrag {
+	hit: RigGizmoHit,
+	grab_offset_document: DVec2,
+	start_angle_parent: Option<f64>,
+	baseline_revision: String,
+	last_delta: Option<RigGizmoDelta>,
+}
+
+impl ActiveRigGizmoDrag {
+	fn begin(hit: RigGizmoHit, pointer_document: DVec2, baseline_revision: String) -> Self {
+		let grab_offset_document = hit.pivot_document - pointer_document;
+		let inv_parent = hit.parent_world.inverse();
+		let start_vec = inv_parent.transform_point2(pointer_document) - inv_parent.transform_point2(hit.pivot_document);
+		let start_angle_parent = (start_vec.length_squared() >= 1.0).then(|| start_vec.y.atan2(start_vec.x));
+		Self {
+			hit,
+			grab_offset_document,
+			start_angle_parent,
+			baseline_revision,
+			last_delta: None,
+		}
+	}
+
+	fn compute_delta(&self, pointer_document: DVec2) -> Option<RigGizmoDelta> {
+		match &self.hit.handle {
+			RigGizmoHandle::TwoBoneIkTarget { tip_joint_id } => {
+				let target_doc = pointer_document + self.grab_offset_document;
+				let target_local = self.hit.instance_world.inverse().transform_point2(target_doc);
+				if !target_local.is_finite() {
+					return None;
+				}
+				Some(RigGizmoDelta::TwoBoneIkTarget {
+					tip_joint_id: tip_joint_id.clone(),
+					target_local: [target_local.x, target_local.y],
+					weight: None,
+				})
+			}
+			RigGizmoHandle::JointRotation { joint_id } => {
+				let inv_parent = self.hit.parent_world.inverse();
+				let current_vec = inv_parent.transform_point2(pointer_document) - inv_parent.transform_point2(self.hit.pivot_document);
+				if current_vec.length_squared() < 1e-6 {
+					return None;
+				}
+				let current_angle = current_vec.y.atan2(current_vec.x);
+				let rotation_radians = if let Some(start_angle) = self.start_angle_parent {
+					let mut diff = current_angle - start_angle;
+					while diff > std::f64::consts::PI {
+						diff -= std::f64::consts::TAU;
+					}
+					while diff <= -std::f64::consts::PI {
+						diff += std::f64::consts::TAU;
+					}
+					self.hit.initial_rotation + diff
+				} else {
+					current_angle
+				};
+				rotation_radians.is_finite().then(|| RigGizmoDelta::JointRotation {
+					joint_id: joint_id.clone(),
+					rotation_radians,
+				})
+			}
+		}
+	}
 }
 
 impl Default for SelectToolFsmState {
@@ -610,6 +679,7 @@ struct SelectToolData {
 	pivot_before_drag: Option<Pivot>,
 	pivot_gizmo_start: Option<DVec2>,
 	pivot_gizmo_shift: Option<DVec2>,
+	rig_gizmo_drag: Option<ActiveRigGizmoDrag>,
 	compass_rose: CompassRose,
 	line_center: DVec2,
 	skew_edge: EdgeBool,
@@ -1001,6 +1071,7 @@ impl Fsm for SelectToolFsmState {
 		let ToolActionMessageContext {
 			document,
 			document_id,
+			animation,
 			input,
 			viewport,
 			fonts,
@@ -1463,6 +1534,25 @@ impl Fsm for SelectToolFsmState {
 				tool_data.drag_current = input.mouse.position;
 				tool_data.selection_mode = None;
 
+				// Interactive rig joint / 2-bone IK target gizmo drag takes priority when the rig overlay is visible.
+				if let Some(hit) = hit_test_rig_gizmo(document, *document_id, animation, viewport, input.mouse.position) {
+					let pointer_doc = DocumentView::of(document, viewport).document_to_viewport.inverse().transform_point2(input.mouse.position);
+					let baseline_revision = document.current_hash().to_string();
+					responses.add(AnimationMessage::RigGizmo {
+						message: RigGizmoMessage::BeginDrag {
+							document_id: *document_id,
+							instance_path: hit.instance_path.clone(),
+							clip_id: hit.clip_id,
+							tick: hit.tick,
+							handle: hit.handle.clone(),
+						},
+					});
+					tool_data.rig_gizmo_drag = Some(ActiveRigGizmoDrag::begin(hit, pointer_doc, baseline_revision));
+					tool_data.cursor = MouseCursorIcon::Move;
+					responses.add(FrontendMessage::UpdateMouseCursor { cursor: MouseCursorIcon::Move });
+					return SelectToolFsmState::DraggingRigGizmo;
+				}
+
 				let mut selected: Vec<_> = document.network_interface.selected_nodes().selected_visible_and_unlocked_layers(&document.network_interface).collect();
 				let intersection_list = document.click_list(input, viewport).collect::<Vec<_>>();
 				let intersection = document.find_deepest(&intersection_list);
@@ -1789,6 +1879,58 @@ impl Fsm for SelectToolFsmState {
 
 				SelectToolFsmState::Drawing { selection_shape, has_drawn: true }
 			}
+			(SelectToolFsmState::DraggingRigGizmo, SelectToolMessage::PointerMove { .. }) => {
+				if let Some(drag) = tool_data.rig_gizmo_drag.as_mut() {
+					let pointer_doc = DocumentView::of(document, viewport).document_to_viewport.inverse().transform_point2(input.mouse.position);
+					if let Some(delta) = drag.compute_delta(pointer_doc) {
+						drag.last_delta = Some(delta.clone());
+						responses.add(AnimationMessage::RigGizmo {
+							message: RigGizmoMessage::UpdatePreview(RigGizmoPreview {
+								document_id: *document_id,
+								instance_path: drag.hit.instance_path.clone(),
+								clip_id: drag.hit.clip_id,
+								tick: drag.hit.tick,
+								delta,
+							}),
+						});
+					}
+				}
+				SelectToolFsmState::DraggingRigGizmo
+			}
+			(SelectToolFsmState::DraggingRigGizmo, SelectToolMessage::DragStop { .. } | SelectToolMessage::Enter) => {
+				if let Some(drag) = tool_data.rig_gizmo_drag.take() {
+					if let Some(delta) = drag.last_delta {
+						responses.add(AnimationMessage::RigGizmo {
+							message: RigGizmoMessage::Commit(RigGizmoCommit {
+								transaction: EditTransactionHeader {
+									document_id: document_id.0.to_string(),
+									revision: drag.baseline_revision,
+									request_id: None,
+								},
+								instance_path: drag.hit.instance_path,
+								clip_id: drag.hit.clip_id,
+								tick: drag.hit.tick,
+								delta,
+								record_keyframe: true,
+							}),
+						});
+					} else {
+						responses.add(AnimationMessage::RigGizmo {
+							message: RigGizmoMessage::CancelDrag { document_id: *document_id },
+						});
+					}
+				}
+				let selection = tool_data.nested_selection_behavior;
+				SelectToolFsmState::Ready { selection }
+			}
+			(SelectToolFsmState::DraggingRigGizmo, SelectToolMessage::Abort) => {
+				tool_data.rig_gizmo_drag = None;
+				responses.add(AnimationMessage::RigGizmo {
+					message: RigGizmoMessage::CancelDrag { document_id: *document_id },
+				});
+				let selection = tool_data.nested_selection_behavior;
+				SelectToolFsmState::Ready { selection }
+			}
 			(SelectToolFsmState::Ready { .. }, SelectToolMessage::PointerMove { .. }) => {
 				let dragging_bounds = tool_data
 					.bounding_box_manager
@@ -1805,6 +1947,16 @@ impl Fsm for SelectToolFsmState {
 				if tool_data.state_from_pivot_gizmo(input.mouse.position).is_some() {
 					cursor = MouseCursorIcon::Move;
 				}
+
+				// Interactive rig joint / 2-bone IK target hover highlight
+				let hovered_rig = hit_test_rig_gizmo(document, *document_id, animation, viewport, input.mouse.position);
+				if hovered_rig.is_some() {
+					cursor = MouseCursorIcon::Move;
+				}
+				responses.add(AnimationMessage::SetRigGizmoHover {
+					document_id: *document_id,
+					target: hovered_rig.map(|hit| (hit.instance_path, hit.handle)),
+				});
 
 				// Generate the hover outline
 				responses.add(OverlaysMessage::Draw);
@@ -2277,6 +2429,13 @@ impl Fsm for SelectToolFsmState {
 					HintGroup(vec![HintInfo::mouse(MouseMotion::Rmb, ""), HintInfo::keys([Key::Escape], "Cancel").prepend_slash()]),
 					snapping_hints(),
 				]);
+				hint_data.send_layout(responses);
+			}
+			SelectToolFsmState::DraggingRigGizmo => {
+				let hint_data = HintData(vec![HintGroup(vec![
+					HintInfo::mouse(MouseMotion::Rmb, ""),
+					HintInfo::keys([Key::Escape], "Cancel Rig Pose").prepend_slash(),
+				])]);
 				hint_data.send_layout(responses);
 			}
 		}

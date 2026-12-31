@@ -139,3 +139,156 @@ fn run_and_swing_on_shared_rig() {
 		}
 	});
 }
+
+#[test]
+fn rig_gizmo_ik_drag_on_run_swing_writes_keyframe_undo_redo_and_matches_player() {
+	use document_format::animation::{InstanceId, ParameterValue, Property, Source, Target};
+	use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPointerState, MouseKeys};
+	use graphite_editor::messages::prelude::{AnimationMessage, DocumentMessage, InputPreprocessorMessage, ToolMessage, ViewportMessage};
+	use graphite_editor::messages::tool::utility_types::ToolType;
+	use graphite_editor::selection::timeline::{EditTimeline, SampleTimeline};
+	use std::collections::BTreeMap;
+
+	run_editor_test(|| async {
+		let mut studio = Studio::new().await;
+		let swing = author(&mut studio).await;
+		let actor = swing.actors[0];
+		let actor_id = InstanceId(actor);
+
+		// Configure an 800x600 viewport (center at (400, 300) with default PTZ),
+		// position playhead at tick 12_000, and activate the Select tool.
+		studio.editor.handle_message(ViewportMessage::Update {
+			x: 0.,
+			y: 0.,
+			width: 800.,
+			height: 600.,
+			scale: 1.,
+			inset: Default::default(),
+		});
+		studio.editor.handle_message(AnimationMessage::SetTick { tick: 12_000 });
+		studio.editor.handle_message(ToolMessage::ActivateTool { tool_type: ToolType::Select });
+
+		let sample_actor = |studio: &Studio| {
+			studio
+				.editor
+				.sample_timeline(&SampleTimeline {
+					instance_id: actor_id,
+					tick: Some(12_000),
+					looping: false,
+					parameters: BTreeMap::new(),
+					clocks: BTreeMap::new(),
+					rigs: BTreeMap::new(),
+				})
+				.unwrap()
+		};
+		let before_poses = sample_actor(&studio);
+		let before_wrist = before_poses[0].joints["wrist"].world.translation;
+		let before_tip = before_poses[2].joints["tip"].world.translation;
+
+		// With default PTZ (pan=0, zoom=1, tilt=0, flip=false), document_to_viewport translates by viewport center (400, 300).
+		let viewport_center = DVec2::new(400.0, 300.0);
+		let aim_doc = before_poses[0].world.transform_point2(DVec2::new(6.0, 5.0));
+		let aim_vp = aim_doc + viewport_center;
+
+		// Drag the 2-bone IK target to a new swing pose (aim = [8.5, -3.5] in definition-local space).
+		let new_aim_local = DVec2::new(8.5, -3.5);
+		let new_aim_doc = before_poses[0].world.transform_point2(new_aim_local);
+		let new_aim_vp = new_aim_doc + viewport_center;
+
+		let press = EditorPointerState::from_keys_and_editor_position(MouseKeys::LEFT.bits(), aim_vp);
+		studio.editor.handle_message(InputPreprocessorMessage::PointerDown {
+			editor_mouse_state: press,
+			modifier_keys: Default::default(),
+		});
+
+		// Concurrent MCP timeline edits must be rejected with Busy while dragging the IK gizmo.
+		let snap = studio.editor.read_timeline().unwrap();
+		let busy_req: EditTimeline = serde_json::from_value(json!({
+			"documentId": snap.document_id,
+			"revision": snap.revision,
+			"operations": [{"op": "bindInstance", "instanceId": actor, "clipId": 101}]
+		}))
+		.unwrap();
+		assert_eq!(studio.editor.edit_timeline(&busy_req).unwrap_err().code(), "Busy");
+
+		let drag_state = EditorPointerState::from_keys_and_editor_position(MouseKeys::LEFT.bits(), new_aim_vp);
+		studio.editor.handle_message(InputPreprocessorMessage::PointerMove {
+			editor_mouse_state: drag_state,
+			modifier_keys: Default::default(),
+			earlier: Vec::new(),
+		});
+		let preview_poses = sample_actor(&studio);
+		assert!(preview_poses[0].joints["wrist"].world.translation.distance(new_aim_doc) < 1e-6);
+
+		// Release commits keyframes at tick 12_000 as a single undo step.
+		let release = EditorPointerState::from_keys_and_editor_position(0, new_aim_vp);
+		studio.editor.handle_message(InputPreprocessorMessage::PointerUp {
+			editor_mouse_state: release,
+			modifier_keys: Default::default(),
+		});
+
+		let after_poses = sample_actor(&studio);
+		let after_wrist = after_poses[0].joints["wrist"].world.translation;
+		let after_tip = after_poses[2].joints["tip"].world.translation;
+		assert!(after_wrist.distance(new_aim_doc) < 1e-6);
+		assert!(after_tip.distance(before_tip) > 1.0, "sword tip should move to the new swing pose");
+
+		// Verify aimX/aimY overrides and arm/elbow rotation keyframes at tick 12_000 were written.
+		let anim = &studio.editor.read_timeline().unwrap().animation;
+		let overrides = &anim.instances[&actor_id].overrides.parameters;
+		assert_eq!(overrides.get("aimX"), Some(&ParameterValue::Scalar(new_aim_local.x)));
+		assert_eq!(overrides.get("aimY"), Some(&ParameterValue::Scalar(new_aim_local.y)));
+		let clip = &anim.clips[&ClipId(101)];
+		for joint in ["arm", "elbow"] {
+			let ch = clip
+				.timeline
+				.channels
+				.iter()
+				.find(|ch| ch.target == Target::Joint { joint: joint.into(), property: Property::Rotation })
+				.unwrap_or_else(|| panic!("expected keyframed rotation channel for {joint}"));
+			let Source::Sampler(idx) = ch.source else { panic!("expected sampler for {joint}") };
+			assert!(clip.timeline.samplers[idx].keys.contains(&12_000));
+		}
+
+		// Single Undo restores original pose; single Redo restores the new pose.
+		studio.editor.handle_message(DocumentMessage::Undo);
+		let undone_poses = sample_actor(&studio);
+		assert!(undone_poses[0].joints["wrist"].world.translation.distance(before_wrist) < 1e-9);
+		assert!(undone_poses[2].joints["tip"].world.translation.distance(before_tip) < 1e-9);
+
+		studio.editor.handle_message(DocumentMessage::Redo);
+		let redone_poses = sample_actor(&studio);
+		assert!(redone_poses[0].joints["wrist"].world.translation.distance(after_wrist) < 1e-9);
+		assert!(redone_poses[2].joints["tip"].world.translation.distance(after_tip) < 1e-9);
+
+		// Export G2DA binary and verify animation-player matches the posed editor viewport within < 0.5 px.
+		let project = studio.save().await;
+		let bytes = export_binary(&project);
+		let player = Player::compile(Binary::decode(&bytes).unwrap()).unwrap();
+		let host = player.instance();
+		let frame = host.sample(&format!("{actor}/101"), 12_000.into()).unwrap();
+
+		let player_wrist = pose(&frame, actor, &[]).transform("wrist").unwrap().world.translation;
+		let wrist_err_px = player_wrist.distance(redone_poses[0].joints["wrist"].world.translation) * SCALE;
+		assert!(wrist_err_px < 0.5, "wrist error {wrist_err_px:.6} px >= 0.5 px");
+
+		let player_tip = pose(&frame, actor, &swing.path[..2]).transform("tip").unwrap().world.translation;
+		let tip_err_px = player_tip.distance(redone_poses[2].joints["tip"].world.translation) * SCALE;
+		assert!(tip_err_px < 0.5, "sword tip error {tip_err_px:.6} px >= 0.5 px");
+
+		let player_cloth = pose(&frame, actor, &[]).slot("armArt").unwrap();
+		let mut max_contour_err_px = 0.0_f64;
+		for point in &redone_poses[0].slots[1].points {
+			let err = player_cloth
+				.points
+				.iter()
+				.map(|p| p.distance(*point) * SCALE)
+				.fold(f64::INFINITY, f64::min);
+			max_contour_err_px = max_contour_err_px.max(err);
+		}
+		assert!(max_contour_err_px < 0.5, "armArt contour error {max_contour_err_px:.6} px >= 0.5 px");
+		println!(
+			"rig_gizmo_ik_drag_on_run_swing: wrist_err={wrist_err_px:.6}px, tip_err={tip_err_px:.6}px, max_contour_err={max_contour_err_px:.6}px"
+		);
+	});
+}

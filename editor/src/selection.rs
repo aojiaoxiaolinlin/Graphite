@@ -774,6 +774,7 @@ impl Editor {
 		if document.network_interface.transaction_status() != TransactionStatus::Finished
 			|| document.previewed_history_step().is_some()
 			|| self.dispatcher.message_handlers.animation_message_handler.is_scrubbing(Some(id))
+			|| self.dispatcher.message_handlers.animation_message_handler.is_rig_dragging(Some(id))
 		{
 			return Err(SelectionError::Busy);
 		}
@@ -796,6 +797,7 @@ impl Editor {
 		if document.network_interface.transaction_status() != TransactionStatus::Finished
 			|| document.previewed_history_step().is_some()
 			|| self.dispatcher.message_handlers.animation_message_handler.is_scrubbing(Some(id))
+			|| self.dispatcher.message_handlers.animation_message_handler.is_rig_dragging(Some(id))
 		{
 			return Err(SelectionError::Busy);
 		}

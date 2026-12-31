@@ -6,9 +6,10 @@ use document_format::animation::{Tick, TimeError, Timebase};
 use crate::messages::prelude::*;
 
 use super::TimingInformation;
-use super::contract::CurveEditorMessage;
+use super::contract::{CurveEditorMessage, RigGizmoDelta, RigGizmoHandle, RigGizmoMessage};
 use super::panel::AnimationPanelState;
 use super::view::{AnimationView, AnimationViewOptions};
+use document_format::animation::{ClipId, InstanceId};
 use graph_craft::document::NodeId;
 
 #[derive(PartialEq, Eq, Clone, Copy, Default, Debug, serde::Serialize, serde::Deserialize)]
@@ -148,6 +149,17 @@ pub struct AnimationMessageContext<'a> {
 	pub portfolio: &'a PortfolioMessageHandler,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ActiveRigDrag {
+	document_id: DocumentId,
+	baseline_revision: String,
+	baseline_animation: document_format::animation::Animation,
+	instance_path: Vec<InstanceId>,
+	clip_id: ClipId,
+	tick: Tick,
+	handle: RigGizmoHandle,
+}
+
 #[derive(Default, Debug, Clone, PartialEq, ExtractField)]
 pub struct AnimationMessageHandler {
 	timestamp: f64,
@@ -162,6 +174,10 @@ pub struct AnimationMessageHandler {
 	last_panel: Option<AnimationPanelState>,
 	/// Pre-preview `(document_id, committed_revision, baseline_animation)` held while dragging a curve handle/keyframe.
 	curve_preview_baseline: Option<(DocumentId, String, document_format::animation::Animation)>,
+	/// Active viewport rig/IK gizmo drag session (blocks concurrent MCP writes with `Busy` and holds baseline for preview/commit/cancel).
+	rig_drag: Option<ActiveRigDrag>,
+	/// View-only hovered rig/IK gizmo handle for viewport overlay emphasis.
+	rig_gizmo_hover: Option<(DocumentId, Vec<InstanceId>, RigGizmoHandle)>,
 }
 impl AnimationMessageHandler {
 	fn refresh_view(&mut self, portfolio: &PortfolioMessageHandler, responses: &mut VecDeque<Message>) {
@@ -175,16 +191,21 @@ impl AnimationMessageHandler {
 			self.last_panel = None;
 			self.scrubbing.clear();
 			self.curve_preview_baseline = None;
+			self.rig_drag = None;
+			self.rig_gizmo_hover = None;
 			return;
 		};
 		if self.last_view.as_ref().is_some_and(|prev| prev.document_id != id) {
 			self.scrubbing.clear();
 			self.curve_preview_baseline = None;
+			self.rig_drag = None;
+			self.rig_gizmo_hover = None;
 		}
 		let document = &portfolio.documents[&id];
 		let animation = &document.animation;
-		let document_revision = match &self.curve_preview_baseline {
-			Some((preview_doc, baseline_rev, _)) if *preview_doc == id => baseline_rev.clone(),
+		let document_revision = match (&self.curve_preview_baseline, &self.rig_drag) {
+			(Some((preview_doc, baseline_rev, _)), _) if *preview_doc == id => baseline_rev.clone(),
+			(_, Some(drag)) if drag.document_id == id => drag.baseline_revision.clone(),
 			_ => document.current_hash().to_string(),
 		};
 		let tick = self.playback_position(Some(id), animation.timebase).tick;
@@ -297,6 +318,152 @@ impl AnimationMessageHandler {
 		}
 	}
 
+	fn handle_rig_gizmo(&mut self, portfolio: &PortfolioMessageHandler, message: RigGizmoMessage, responses: &mut VecDeque<Message>) {
+		if let Err(error) = message.validate() {
+			responses.add(DialogMessage::DisplayDialogError {
+				title: "Rig Gizmo Edit Failed".into(),
+				description: error,
+			});
+			return;
+		}
+		let Some(active_id) = portfolio.active_document_id.filter(|id| portfolio.documents.contains_key(id)) else {
+			return;
+		};
+		let document = &portfolio.documents[&active_id];
+
+		match message {
+			RigGizmoMessage::BeginDrag {
+				document_id,
+				instance_path,
+				clip_id,
+				tick,
+				handle,
+			} => {
+				if document_id != active_id {
+					return;
+				}
+				self.rig_drag = Some(ActiveRigDrag {
+					document_id,
+					baseline_revision: document.current_hash().to_string(),
+					baseline_animation: document.animation.clone(),
+					instance_path,
+					clip_id,
+					tick,
+					handle,
+				});
+				responses.add(OverlaysMessage::Draw);
+			}
+			RigGizmoMessage::UpdatePreview(preview) => {
+				if preview.document_id != active_id {
+					return;
+				}
+				let handle = match &preview.delta {
+					RigGizmoDelta::JointRotation { joint_id, .. } => RigGizmoHandle::JointRotation { joint_id: joint_id.clone() },
+					RigGizmoDelta::TwoBoneIkTarget { tip_joint_id, .. } => RigGizmoHandle::TwoBoneIkTarget { tip_joint_id: tip_joint_id.clone() },
+				};
+				if self.rig_drag.as_ref().is_none_or(|drag| drag.document_id != active_id) {
+					self.rig_drag = Some(ActiveRigDrag {
+						document_id: active_id,
+						baseline_revision: document.current_hash().to_string(),
+						baseline_animation: document.animation.clone(),
+						instance_path: preview.instance_path.clone(),
+						clip_id: preview.clip_id,
+						tick: preview.tick,
+						handle,
+					});
+				}
+				let Some(drag) = self.rig_drag.as_ref() else { return };
+				let mut next = drag.baseline_animation.clone();
+				if crate::selection::timeline::apply_rig_gizmo_delta(
+					&mut next,
+					&document.network_interface,
+					&preview.instance_path,
+					preview.clip_id,
+					preview.tick,
+					&preview.delta,
+					true,
+				)
+				.is_ok() && next.attribute_delta().is_ok()
+				{
+					responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(next) });
+				}
+			}
+			RigGizmoMessage::CancelDrag { document_id } => {
+				if self.rig_drag.as_ref().is_some_and(|drag| drag.document_id == document_id)
+					&& let Some(drag) = self.rig_drag.take()
+				{
+					responses.add(DocumentMessage::SetAnimationPreview {
+						animation: Box::new(drag.baseline_animation),
+					});
+					responses.add(OverlaysMessage::Draw);
+				}
+			}
+			RigGizmoMessage::Commit(commit) => {
+				if commit.transaction.document_id != active_id.0.to_string() {
+					return;
+				}
+				let (baseline_rev, baseline, had_preview) = match self.rig_drag.take() {
+					Some(drag) if drag.document_id == active_id => (drag.baseline_revision, drag.baseline_animation, true),
+					_ => (document.current_hash().to_string(), document.animation.clone(), false),
+				};
+				if commit.transaction.revision != baseline_rev {
+					if had_preview {
+						responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(baseline) });
+					}
+					responses.add(DialogMessage::DisplayDialogError {
+						title: "Rig Gizmo Edit Failed".into(),
+						description: "StaleDocument: animation changed before rig gizmo commit".into(),
+					});
+					return;
+				}
+				let mut next = baseline.clone();
+				if let Err(error) = crate::selection::timeline::apply_rig_gizmo_delta(
+					&mut next,
+					&document.network_interface,
+					&commit.instance_path,
+					commit.clip_id,
+					commit.tick,
+					&commit.delta,
+					commit.record_keyframe,
+				) {
+					if had_preview {
+						responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(baseline) });
+					}
+					responses.add(DialogMessage::DisplayDialogError {
+						title: "Rig Gizmo Edit Failed".into(),
+						description: error.to_string(),
+					});
+					return;
+				}
+				match crate::selection::timeline::prepare_animation_delta_from(document, &baseline, &next) {
+					Ok(Some(delta)) => {
+						responses.add(DocumentMessage::CommitDocumentAttributes {
+							deltas: vec![delta],
+							action: "Pose Rig Gizmo".into(),
+						});
+						responses.add(PortfolioMessage::SubmitActiveGraphRender);
+						responses.add(OverlaysMessage::Draw);
+					}
+					Ok(None) => {
+						if had_preview && document.animation != baseline {
+							responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(baseline) });
+						}
+						responses.add(OverlaysMessage::Draw);
+					}
+					Err(error) => {
+						if had_preview {
+							responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(baseline) });
+						}
+						responses.add(DialogMessage::DisplayDialogError {
+							title: "Rig Gizmo Edit Failed".into(),
+							description: error.to_string(),
+						});
+					}
+				}
+			}
+		}
+	}
+
 	fn commit_animation_edit(
 		&self,
 		portfolio: &PortfolioMessageHandler,
@@ -363,6 +530,24 @@ impl AnimationMessageHandler {
 
 	pub fn is_scrubbing(&self, document_id: Option<DocumentId>) -> bool {
 		document_id.is_some_and(|id| self.scrubbing.contains(&id))
+	}
+
+	pub fn is_rig_dragging(&self, document_id: Option<DocumentId>) -> bool {
+		document_id.is_some_and(|id| self.rig_drag.as_ref().is_some_and(|drag| drag.document_id == id))
+	}
+
+	pub(crate) fn rig_gizmo_active(&self, document_id: DocumentId) -> Option<(&[InstanceId], &RigGizmoHandle)> {
+		self.rig_drag
+			.as_ref()
+			.filter(|drag| drag.document_id == document_id)
+			.map(|drag| (drag.instance_path.as_slice(), &drag.handle))
+	}
+
+	pub(crate) fn rig_gizmo_hovered(&self, document_id: DocumentId) -> Option<(&[InstanceId], &RigGizmoHandle)> {
+		self.rig_gizmo_hover
+			.as_ref()
+			.filter(|(doc_id, _, _)| *doc_id == document_id)
+			.map(|(_, path, handle)| (path.as_slice(), handle))
 	}
 
 	pub fn animation_time_mode(&self) -> AnimationTimeMode {
@@ -492,6 +677,19 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 			}
 			AnimationMessage::CurveEdit { message } => {
 				self.handle_curve_edit(portfolio, message, responses);
+			}
+			AnimationMessage::RigGizmo { message } => {
+				self.handle_rig_gizmo(portfolio, message, responses);
+			}
+			AnimationMessage::SetRigGizmoHover { document_id, target } => {
+				if portfolio.active_document_id != Some(document_id) {
+					return;
+				}
+				let next = target.map(|(path, handle)| (document_id, path, handle));
+				if self.rig_gizmo_hover != next {
+					self.rig_gizmo_hover = next;
+					responses.add(OverlaysMessage::Draw);
+				}
 			}
 			AnimationMessage::ToggleLivePreview => match self.playback(portfolio.active_document_id).animation_state {
 				AnimationState::Stopped => responses.add(AnimationMessage::EnableLivePreview),

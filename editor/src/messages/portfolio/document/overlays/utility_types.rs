@@ -48,6 +48,7 @@ pub enum AnimationOverlayElement {
 	OnionContour { frame_offset: i16, opacity: f32, path: Arc<BezPath> },
 	Joint { id: String, position: DVec2 },
 	Socket { id: String, position: DVec2 },
+	IkTarget { tip_joint_id: String, position: DVec2, effector_position: DVec2 },
 	ActiveSlot { id: String, corners: [DVec2; 4] },
 }
 
