@@ -70,4 +70,5 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+futures = { workspace = true }
 egui_kittest = { version = "0.37", default-features = false }

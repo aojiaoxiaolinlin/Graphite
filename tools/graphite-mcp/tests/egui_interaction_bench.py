@@ -389,6 +389,7 @@ def summarize(data):
         "stage_p50_p95_max_ms": {key: tails(values[key]) for key in ("ipc_editor", "write_result", "present", "viewport", "ui_submit") if values[key]},
         "runtime_updates": len(times["update"]), "write_waits": len(times["write_wait"]),
         "ai_previews": len(times["ai_preview"]), "deferred_ui": len(times["deferred_ui"]), "ui_reuses": len(times["ui_reuse"]),
+        "ui_patches": len(times["ui_patch"]),
         "mean_p95_p99_ms": {
             "client_to_dispatch": distribution(dispatch), "ui_queue": distribution(waits), "present_gap": distribution(gaps),
             **{key: distribution(values[key]) for key in ("clock_delay", "editor_per_present", "viewport", "layout", "timeline", "ui_frame", "ui_submit", "present", "acquire")},

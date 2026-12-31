@@ -1,4 +1,4 @@
-use egui::{Context, FullOutput};
+use egui::{Context, FullOutput, Rect};
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use epaint::{ClippedPrimitive, Primitive};
 
@@ -9,6 +9,7 @@ pub(crate) struct Renderer {
 	queue: wgpu_sync::Queue,
 	renderer: EguiRenderer,
 	target: Option<wgpu::Texture>,
+	patch: Option<wgpu::Texture>,
 	previous: Vec<ClippedPrimitive>,
 	previous_scale: f32,
 }
@@ -24,6 +25,7 @@ impl Renderer {
 			queue,
 			renderer: EguiRenderer::new(device, TARGET_FORMAT, options),
 			target: None,
+			patch: None,
 			previous: Vec::new(),
 			previous_scale: 0.,
 		}
@@ -31,20 +33,42 @@ impl Renderer {
 
 	pub(crate) fn render(&mut self, ctx: &Context, mut output: FullOutput, size: (u32, u32)) -> wgpu::Texture {
 		let pixels_per_point = output.pixels_per_point;
-		let primitives = ctx.tessellate(std::mem::take(&mut output.shapes), pixels_per_point);
-		// A viewport edit can wake egui without changing a single UI pixel. Keep running
-		// layout and delivering events, but don't compete with the canvas for the queue.
+		let mut primitives = ctx.tessellate(std::mem::take(&mut output.shapes), pixels_per_point);
+		let window = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32));
+		let mut repaint = window;
 		if let Some(target) = &self.target
 			&& (target.width(), target.height()) == size
 			&& self.previous_scale == pixels_per_point
 			&& output.textures_delta.is_empty()
-			&& same_meshes(&self.previous, &primitives)
 		{
-			#[cfg(feature = "interaction-bench")]
-			crate::benchmark::record("ui_reuse", 1);
-			return target.clone();
+			let bounds = damage(&self.previous, &primitives);
+			if bounds == Rect::NOTHING {
+				#[cfg(feature = "interaction-bench")]
+				crate::benchmark::record("ui_reuse", 1);
+				return target.clone();
+			}
+			// Round outwards and keep a physical pixel for rasterization at the boundary.
+			let pixels = Rect::from_min_max((bounds.min * pixels_per_point).floor(), (bounds.max * pixels_per_point).ceil())
+				.expand(1.)
+				.intersect(window);
+			if pixels.is_positive() && pixels.area() < window.area() * 0.5 {
+				repaint = pixels;
+			}
 		}
 		let target = target_texture(&self.device, &mut self.target, size, "ui_egui_target");
+		// Replay every intersecting layer over transparency. Copy the patch only after
+		// rendering, so moved and translucent shapes never blend over their old pixels.
+		let mut clips = Vec::new();
+		let draw = if repaint != window {
+			let clip = Rect::from_min_max(repaint.min / pixels_per_point, repaint.max / pixels_per_point);
+			for primitive in &mut primitives {
+				clips.push(primitive.clip_rect);
+				primitive.clip_rect = primitive.clip_rect.intersect(clip);
+			}
+			target_texture(&self.device, &mut self.patch, size, "ui_egui_patch")
+		} else {
+			target.clone()
+		};
 		let screen = ScreenDescriptor {
 			size_in_pixels: [size.0, size.1],
 			pixels_per_point,
@@ -62,7 +86,7 @@ impl Renderer {
 			debug_assert!(buffers.is_empty(), "nothing draws through paint callbacks");
 		}
 
-		let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+		let view = draw.create_view(&wgpu::TextureViewDescriptor::default());
 		{
 			let mut pass = encoder
 				.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -84,6 +108,28 @@ impl Renderer {
 				.forget_lifetime();
 			self.renderer.render(&mut pass, &primitives, &screen);
 		}
+		if repaint != window {
+			let origin = wgpu::Origin3d {
+				x: repaint.min.x as u32,
+				y: repaint.min.y as u32,
+				z: 0,
+			};
+			let extent = wgpu::Extent3d {
+				width: repaint.width() as u32,
+				height: repaint.height() as u32,
+				depth_or_array_layers: 1,
+			};
+			encoder.copy_texture_to_texture(
+				wgpu::TexelCopyTextureInfo { origin, ..draw.as_image_copy() },
+				wgpu::TexelCopyTextureInfo { origin, ..target.as_image_copy() },
+				extent,
+			);
+			for (primitive, clip) in primitives.iter_mut().zip(clips) {
+				primitive.clip_rect = clip;
+			}
+			#[cfg(feature = "interaction-bench")]
+			crate::benchmark::record("ui_patch", u64::from(extent.width) * u64::from(extent.height));
+		}
 		#[cfg(feature = "interaction-bench")]
 		let submit_start = std::time::Instant::now();
 		self.queue.submit([encoder.finish()]);
@@ -101,12 +147,25 @@ impl Renderer {
 	}
 }
 
-fn same_meshes(previous: &[ClippedPrimitive], next: &[ClippedPrimitive]) -> bool {
-	previous.len() == next.len()
-		&& previous.iter().zip(next).all(|(a, b)| {
-			// External textures and paint callbacks can change outside egui's texture deltas.
-			a.clip_rect == b.clip_rect && matches!((&a.primitive, &b.primitive), (Primitive::Mesh(a), Primitive::Mesh(b)) if matches!(a.texture_id, epaint::TextureId::Managed(_)) && a == b)
-		})
+/// Both the old and new footprint matter, including changes in clipping and draw order.
+fn damage(previous: &[ClippedPrimitive], next: &[ClippedPrimitive]) -> Rect {
+	if previous.len() != next.len() {
+		return Rect::EVERYTHING;
+	}
+	let mut bounds = Rect::NOTHING;
+	for (old, new) in previous.iter().zip(next) {
+		// External textures and paint callbacks can change outside egui's texture deltas.
+		let (Primitive::Mesh(a), Primitive::Mesh(b)) = (&old.primitive, &new.primitive) else {
+			return Rect::EVERYTHING;
+		};
+		if !matches!((a.texture_id, b.texture_id), (epaint::TextureId::Managed(_), epaint::TextureId::Managed(_))) {
+			return Rect::EVERYTHING;
+		}
+		if old.clip_rect != new.clip_rect || a != b {
+			bounds = bounds.union(a.calc_bounds().intersect(old.clip_rect)).union(b.calc_bounds().intersect(new.clip_rect));
+		}
+	}
+	bounds
 }
 
 fn target_texture(device: &wgpu::Device, cached: &mut Option<wgpu::Texture>, size: (u32, u32), label: &str) -> wgpu::Texture {
@@ -126,7 +185,7 @@ fn target_texture(device: &wgpu::Device, cached: &mut Option<wgpu::Texture>, siz
 		sample_count: 1,
 		dimension: wgpu::TextureDimension::D2,
 		format: TARGET_FORMAT,
-		usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+		usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
 		view_formats: &[],
 	});
 	*cached = Some(target.clone());
@@ -134,31 +193,4 @@ fn target_texture(device: &wgpu::Device, cached: &mut Option<wgpu::Texture>, siz
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use epaint::{Mesh, TextureId};
-
-	#[test]
-	fn reuse_requires_identical_clipping_geometry_and_managed_textures() {
-		let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(40., 20.));
-		let mut mesh = Mesh::default();
-		mesh.add_colored_rect(rect, egui::Color32::RED);
-		let frame = [ClippedPrimitive {
-			clip_rect: rect,
-			primitive: Primitive::Mesh(mesh),
-		}];
-		assert!(same_meshes(&frame, &frame.clone()));
-		assert!(!same_meshes(&frame, &[]));
-		let mut next = frame.clone();
-		next[0].clip_rect = rect.shrink(1.);
-		assert!(!same_meshes(&frame, &next));
-		let mut next = frame.clone();
-		let Primitive::Mesh(mesh) = &mut next[0].primitive else { unreachable!() };
-		mesh.vertices[0].pos.x += 1.;
-		assert!(!same_meshes(&frame, &next));
-		let mut next = frame.clone();
-		let Primitive::Mesh(mesh) = &mut next[0].primitive else { unreachable!() };
-		mesh.texture_id = TextureId::User(1);
-		assert!(!same_meshes(&next, &next));
-	}
-}
+mod tests;
