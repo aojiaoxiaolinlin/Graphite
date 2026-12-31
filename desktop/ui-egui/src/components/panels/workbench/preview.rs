@@ -1,4 +1,4 @@
-//! Local schematic for checking the active definition. No document mutation or graph run.
+//! Editable rig drafts and mesh diagnostics. The scene sampler supplies the final placement transforms.
 use super::{Parameters, tokens};
 use egui::{Stroke, Ui, vec2};
 use graph_craft::document::value::{DAffine2, DVec2};
@@ -152,8 +152,8 @@ impl<'a> Pose<'a> {
 				.collect();
 			samples.push((binding, points));
 		}
-		let mut min = DVec2::ZERO;
-		let mut max = DVec2::ZERO;
+		let mut min = DVec2::splat(f64::INFINITY);
+		let mut max = DVec2::splat(f64::NEG_INFINITY);
 		for p in self.world.values().map(|m| m.translation).chain(samples.iter().flat_map(|(_, points)| points.iter().map(|p| p.0))) {
 			min = min.min(p);
 			max = max.max(p);
@@ -184,7 +184,8 @@ impl<'a> Pose<'a> {
 			}
 		}
 		for joint in &clip.rig.joints {
-			let end = project(self.world[&joint.id].translation);
+			let Some(transform) = self.world.get(&joint.id) else { continue };
+			let end = project(transform.translation);
 			let color = if joint.id == selected { tokens::KEYFRAME } else { tokens::ACCENT_PRIMARY };
 			if let Some(parent) = joint.parent.as_ref().and_then(|p| self.world.get(p)) {
 				painter.line_segment([project(parent.translation), end], Stroke::new(2., color));

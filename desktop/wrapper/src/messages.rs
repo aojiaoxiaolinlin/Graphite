@@ -12,7 +12,7 @@ pub use graphite_editor::messages::portfolio::ingest::utility_types::{DataTransf
 pub use graphite_editor::messages::prelude::DocumentId;
 pub use graphite_editor::messages::prelude::InputPreprocessorMessage as InputMessage;
 pub use graphite_editor::messages::prelude::PreferencesMessageHandler as Preferences;
-pub use graphite_mcp::animation::{SequenceExportJob, SequenceExportOptions, SequenceFormat};
+pub use graphite_mcp::animation::{PreviewReply, SceneSnapshot, SequenceExportJob, SequenceExportOptions, SequenceFormat};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequenceExportConfig {
@@ -23,6 +23,8 @@ pub struct SequenceExportConfig {
 	pub scale: f32,
 	pub transparent_background: bool,
 	pub fps: u32,
+	pub fps_denominator: u32,
+	pub step: u32,
 	pub width: u32,
 	pub height: u32,
 }
@@ -39,6 +41,8 @@ impl SequenceExportConfig {
 			width: self.width,
 			height: self.height,
 			fps: self.fps,
+			fps_denominator: self.fps_denominator,
+			step: self.step,
 			..SequenceExportOptions::new(self.clip_name.clone(), self.format, self.start_frame, self.end_frame)
 		}
 	}
@@ -47,6 +51,10 @@ impl SequenceExportConfig {
 pub enum DesktopFrontendMessage {
 	ToUi(Vec<FrontendMessage>),
 	OpenLaunchDocuments,
+	PreviewScene {
+		snapshot: Result<Box<SceneSnapshot>, String>,
+		reply: PreviewReply,
+	},
 	ExportG2da(Box<graphite_mcp::animation::ExportJob>),
 	ExportSequence(Box<graphite_mcp::animation::SequenceExportJob>),
 	OpenFileDialog {
@@ -116,6 +124,7 @@ pub enum DesktopWrapperMessage {
 	FromUi(Box<EditorMessage>),
 	Wake,
 	AnimationFrame { timestamp: u64 },
+	PreviewScene { document_id: DocumentId, revision: String, reply: PreviewReply },
 	ExportG2da { document_id: DocumentId },
 	ExportG2daFailed { description: String },
 	ExportSequence { document_id: DocumentId, config: SequenceExportConfig },

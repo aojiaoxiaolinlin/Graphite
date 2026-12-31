@@ -201,6 +201,9 @@ pub const DEFAULT_CATALOG: StaticCatalog = StaticCatalog::new(&[
 	entry!("rig.slots", "Slots and sockets", "插槽与挂点"),
 	entry!("export.title", "Export settings", "导出设置"),
 	entry!("export.clip", "Clip", "片段"),
+	entry!("scene.loading", "Preparing scene preview…", "正在准备场景预览…"),
+	entry!("scene.order", "Visible slots · back to front", "可见插槽 · 从后到前"),
+	entry!("scene.loop", "Loop layer", "循环图层"),
 	entry!("export.preview", "Runtime preview", "运行时预览"),
 	entry!("export.reset", "Reset preview", "重置预览"),
 	entry!("export.skin", "Skin", "换装"),
@@ -220,12 +223,6 @@ pub const DEFAULT_CATALOG: StaticCatalog = StaticCatalog::new(&[
 	entry!("export.files", "Output numbers", "输出编号"),
 	entry!("export.root", "Select a clip assigned to a scene root instance.", "请选用已绑定场景根实例的片段。"),
 	entry!("export.asset_scope", "G2DA includes the entire document and all clips.", "G2DA 将包含整个文档和全部片段。"),
-	entry!(
-		"export.bad_rate",
-		"Sequence output needs a whole-number frame rate after stepping.",
-		"序列导出要求按步长采样后的帧率为整数。"
-	),
-	entry!("export.bad_start", "The start frame must be a multiple of the step.", "起始帧须为步长的整数倍。"),
 	entry!("export.ready", "Settings valid. The exporter will validate the artwork.", "设置有效。导出时将继续校验画稿。"),
 	entry!("workspace.edit_definition", "Edit shared definition", "编辑共享定义"),
 	entry!("workspace.inherited", "Inherited", "继承默认值"),

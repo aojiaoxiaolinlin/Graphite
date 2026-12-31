@@ -213,6 +213,16 @@ Or in an MCP client config:
 - **Thread & render safety**: the desktop tokio listener pushes incoming requests onto an `mpsc` channel and wakes the `winit` event loop via `EventLoopProxy::send_event`. Every `Editor` mutation runs strictly on the desktop owning thread and triggers normal `egui` / `wgpu` canvas redraws with zero changes to `editor/`.
 - **Error preservation**: `SelectionError::Busy` (returned with `code: "Busy"` while an interactive drag/transaction is active) and `SelectionError::StaleDocument` (returned with `code: "StaleDocument"` after a conflicting commit) are preserved end-to-end so MCP clients can wait for the artist's drag to finish, re-read the new revision, and retry cleanly.
 
+### Desktop frame sequences
+
+The desktop IPC method `desktop_export_sequence` takes inclusive, zero-based source frame numbers. Set `fps` to the source rate numerator and `fpsDenominator` to its denominator. Both `fpsDenominator` and `step` default to 1. The output rate is `fps / (fpsDenominator × step)`. PNG and SVG files retain the source frame number.
+
+```json
+{"outputDir":"frames","clip":"scene","format":"svg","width":512,"height":512,"startFrame":3,"endFrame":22,"step":5,"fps":24000,"fpsDenominator":1001}
+```
+
+For a document with 24,000 ticks per second, this writes frames 3, 8, 13 and 18 at ticks 3003, 8008, 13013 and 18018. The next sample would exceed the requested end. The Rigging and Export inspectors use the compiled project at the current playhead. Temporary controls in the inspector affect only its preview. Exports use the project's saved and unsaved edits.
+
 ### Desktop IPC acceptance tests
 
 After building both binaries, run the suite in a Linux graphical session. It starts its own egui window with the [layered sword](examples/animation_sword_sample.graphite), swing clip and editable vector drawings. Use `--desktop-bin` and `--mcp-bin` to select custom binaries or `--output <directory>` to keep the comparison PNGs and G2DA assets.

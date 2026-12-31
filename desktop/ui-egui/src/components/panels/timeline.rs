@@ -34,6 +34,7 @@ struct SequenceDialogState {
 	format: SequenceExportFormat,
 	start_frame: u32,
 	end_frame: u32,
+	step: u32,
 	scale: f32,
 	transparent_background: bool,
 	width: u32,
@@ -47,6 +48,7 @@ impl Default for SequenceDialogState {
 			format: SequenceExportFormat::Png,
 			start_frame: 0,
 			end_frame: 0,
+			step: 1,
 			scale: 1.0,
 			transparent_background: true,
 			width: 512,
@@ -441,7 +443,7 @@ fn show_toolbar(
 				.clicked()
 			{
 				let ticks_per_frame = view.timebase.ticks_per_frame().max(1);
-				let max_frame = panel.active_clip.as_ref().map_or(0, |clip| (clip.duration / ticks_per_frame).saturating_sub(1));
+				let max_frame = panel.active_clip.as_ref().map_or(0, |clip| clip.duration.saturating_sub(1) / ticks_per_frame);
 				state.sequence_dialog.start_frame = 0;
 				state.sequence_dialog.end_frame = max_frame;
 				state.sequence_dialog.open = true;
@@ -472,11 +474,8 @@ fn show_sequence_export_dialog(
 	ticks_per_frame: u32,
 	dialog: &mut SequenceDialogState,
 ) {
-	let max_frame = clip.duration / ticks_per_frame.max(1);
-	let fps = {
-		let rate = view.timebase.fps();
-		(rate.p / rate.q.max(1)).max(1)
-	};
+	let max_frame = clip.duration.saturating_sub(1) / ticks_per_frame.max(1);
+	let rate = view.timebase.fps();
 	let mut open = dialog.open;
 	let title = format!("{} — {}", i18n::tr_key(ctx, "timeline.seq_dialog_title"), clip.name);
 
@@ -508,6 +507,11 @@ fn show_sequence_export_dialog(
 					ui.label("–");
 					ui.add(egui::DragValue::new(&mut dialog.end_frame).prefix("F").range(0..=max_frame));
 				});
+				ui.end_row();
+
+				let step_label = i18n::tr_key(ctx, "export.step");
+				ui.label(step_label);
+				ui.add(egui::DragValue::new(&mut dialog.step).range(1..=u32::MAX)).accessible_name(step_label);
 				ui.end_row();
 
 				ui.label(i18n::tr_key(ctx, "timeline.seq_scale"));
@@ -573,7 +577,9 @@ fn show_sequence_export_dialog(
 						end_frame: dialog.end_frame,
 						scale: dialog.scale,
 						transparent_background: dialog.transparent_background,
-						fps,
+						fps: rate.p,
+						fps_denominator: rate.q,
+						step: dialog.step,
 						width: dialog.width,
 						height: dialog.height,
 					});

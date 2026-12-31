@@ -932,6 +932,13 @@ impl DesktopWrapper {
 					height: u32,
 					#[serde(default)]
 					fps: u32,
+					#[serde(default = "one")]
+					fps_denominator: u32,
+					#[serde(default = "one")]
+					step: u32,
+				}
+				fn one() -> u32 {
+					1
 				}
 				fn default_scale() -> f32 {
 					1.0
@@ -951,6 +958,8 @@ impl DesktopWrapper {
 					width: args.width,
 					height: args.height,
 					fps: args.fps,
+					fps_denominator: args.fps_denominator,
+					step: args.step,
 					..SequenceExportOptions::new(args.clip, args.format, args.start_frame, args.end_frame)
 				};
 				let job = SequenceExportJob::snapshot(&self.editor, args.output_dir, options).map_err(|error| wrap_err(error.into()))?;

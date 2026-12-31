@@ -2,6 +2,7 @@
 mod export;
 mod preview;
 mod rig;
+mod scene;
 
 use crate::components::editor::Cx;
 use crate::i18n::{Locale, context_locale, translate};
@@ -21,6 +22,7 @@ struct Inspector<'a> {
 	id: Id,
 	locale: Locale,
 	panel: &'a AnimationPanelState,
+	player: Option<Result<&'a animation_player::Player, &'a str>>,
 	view: &'a AnimationView,
 	clip: &'a ClipPanelDetail,
 	path: Vec<InstanceId>,
@@ -94,6 +96,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 		}
 		return;
 	};
+	let player = portfolio.scene_preview.player(doc, &panel.document_revision);
 	let workspace = portfolio.panel_layout.desktop_workspace();
 	let id = Id::unique(("animation-inspector", workspace, doc, clip.clip_id));
 	controls::style_controls(ui);
@@ -131,6 +134,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 			id: id.with(&path),
 			locale,
 			panel,
+			player,
 			view,
 			clip,
 			path,

@@ -1294,6 +1294,26 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
             assert p_bytes != prev_png, f"Frame {fidx} PNG should differ from previous frame"
         prev_png = p_bytes
 
+    stepped = output / "seq_stepped"
+    stepped_report = desktop.call_ok(
+        "desktop_export_sequence",
+        {
+            "outputDir": str(stepped),
+            "clip": "scene",
+            "format": "svg",
+            "startFrame": 3,
+            "endFrame": 22,
+            "step": 5,
+            "width": 512,
+            "height": 512,
+            "fps": 24000,
+            "fpsDenominator": 1001,
+        },
+    )
+    frames = [3, 8, 13, 18]
+    assert stepped_report["frameCount"] == len(frames)
+    assert [Path(path).name for path in stepped_report["files"]] == [f"frame-{i:06d}.svg" for i in frames]
+
     ar_bin = resolve_animation_render_bin()
     if ar_bin is not None:
         ar_dir = output / "seq_animation_render"
@@ -1328,6 +1348,16 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
             seq_w, seq_h, seq_rgba = decode_png_rgba((png_dir / f"frame-{fidx:06d}.png").read_bytes())
             ar_w, ar_h, ar_rgba = decode_png_rgba((ar_dir / f"frame-{offset:06d}.png").read_bytes())
             assert (seq_w, seq_h) == (ar_w, ar_h) and seq_rgba == ar_rgba, f"PNG RGBA mismatch at frame {fidx}"
+        for frame in frames:
+            tick = frame * 1001
+            reference = output / f"ref_{tick}"
+            subprocess.run(
+                [str(ar_bin), str(seq_g2da), "scene", str(reference), "--start", str(tick), "--end", str(tick + 1), "--format", "svg"],
+                check=True,
+                capture_output=True,
+            )
+            assert (stepped / f"frame-{frame:06d}.svg").read_bytes() == (reference / "frame-000000.svg").read_bytes(), tick
+        print("[Step 8e] 24000/1001 fps, step 5 matched animation-render at ticks 3003, 8008, 13013, 18018")
         print(f"[Step 8e] Offline PNG/SVG sequence (frames 11..=14) matched animation-render ({ar_bin.name}) byte-for-byte SVG & bit-exact PNG RGBA")
     else:
         print("[Step 8e] Offline PNG/SVG sequence (frames 11..=14) exported & validated (animation-render binary not found for parity)")
