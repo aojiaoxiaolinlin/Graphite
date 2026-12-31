@@ -1,8 +1,8 @@
 # Graphite 近期开发路线
 
-**2027-01-01 · 集成基线 `develop@843d1347c`（PR #44）**。第五阶段中文动画工作台已完成。第六阶段已合入四工作区、默认 egui 构建和播放器采样优化。[PR #45](https://github.com/aojiaoxiaolinlin/Graphite/pull/45)（AOJIAO-42）补齐四工作区 IPC，已通过 WSL2/Linux 实窗与跨端验收。Windows 原生 IPC 和输入法仍待实机验证。
+**2027-01-01 · 集成基线 `develop@23a498061`（PR #46）**。四工作区和默认 egui 构建已通过 WSL2/Linux 实窗与跨端验收。第七阶段已合入嵌套场景预览和有理帧率序列导出。Windows 原生 IPC 和输入法仍待实机验证。
 
-[长期路线](ROADMAP.md) · [桌面工作台设计](DESKTOP-UI-DESIGN.md) · [实施记录与复现命令](PROGRESS.md#第六阶段回归) · [动画创作](node-graph/rfcs/2d-animation.md) · [G2DA 格式](node-graph/rfcs/2d-animation-format.md)
+[长期路线](ROADMAP.md) · [桌面工作台设计](DESKTOP-UI-DESIGN.md) · [实施记录与复现命令](PROGRESS.md#第七阶段) · [动画创作](node-graph/rfcs/2d-animation.md) · [G2DA 格式](node-graph/rfcs/2d-animation-format.md)
 
 ## 已交付的能力
 
@@ -13,6 +13,12 @@
 | 第六阶段 · PR #42 | 多角色共享一份 G2DA v1，独立控制时钟、风力、IK、换装和分层混合 | [播放器](animation-runtime/animation-player/tests/scratch.rs) 复用预热后的 `SampleScratch`，稳态采样 0 次堆分配。[Bevy](animation-bevy/tests/integration.rs) 覆盖 2 / 32 / 100 实体 |
 | 第六阶段 · PR #43 | 在绑定工作区检查关节、插槽和权重，在导出工作区选择片段、帧范围、尺寸与透明背景。四套布局独立保存 | [面板交互](desktop/ui-egui/src/components/panels/workbench/tests.rs) 与[工作区切换](desktop/ui-egui/src/components/window/main_window/workspace_bar/tests.rs)覆盖中英、窄窗口、高 DPI 和旧布局恢复 |
 | 第六阶段 · PR #44 | 首次准备资源后直接构建默认 egui 桌面。旧 `ui_egui` 命令可用，CEF 保留显式入口 | [桌面构建说明](desktop/README.md)。默认依赖树无 CEF，Web 继续使用 Svelte |
+| 第六阶段 · [PR #45](https://github.com/aojiaoxiaolinlin/Graphite/pull/45) | 通过 IPC 切换和读取四个工作区 | [桌面 IPC 第 8 步](PROGRESS.md#第六阶段回归)核对视点、播放头、选区、元件路径与撤销历史 |
+| 第七阶段 · [PR #46](https://github.com/aojiaoxiaolinlin/Graphite/pull/46) | 预览嵌套实例、分层混合、换装和遮挡，按任意起始帧、步长和有理帧率导出 PNG / SVG | [逐帧对照](PROGRESS.md#第七阶段)覆盖挂点、可见轮廓和 24000/1001 fps 序列 |
+
+## 第七阶段 · AOJIAO-48 同机复测
+
+[五项交互各三轮](PROGRESS.md#第七阶段)使用 WSL2 的 Vulkan 软件渲染。在静态底图上播放并发 MCP，等待几何的写入从 351/360 降到 0/360，超过 25 ms 的窗口间隔从 25/996 降到 5/1,041，360 个标记全部呈现。四联图展开时拖帧输入 P95 从 81.295 降到 65.437 ms，压感输入 P95 从 99.947 升到 103.737 ms。压感另测三轮，合并六轮 P95 从 99.917 降到 96.539 ms，最大值从 140.255 升到 174.385 ms。需继续关注重负载下的视口更新，Windows 的单次编辑器停顿仍待同机复查。
 
 ## 第六阶段待办 · Windows 节点上线后验收
 
@@ -33,9 +39,9 @@
 
 以下方向待排期，先用同一份双角色工程评估收益。
 
-1. **绑定与导出预览**。让检查器同时预览嵌套实例、分层混合与换装，逐帧对照导出的挂点和遮挡顺序。评估非整数帧率及未对齐步长的序列输出。
-2. **画师试用**。记录从定位第 12 帧、辨认共享范围到修帧导出的耗时、误改实例和撤销次数，优先改进最易误操作的入口。[试用方案](DESKTOP-UI-DESIGN.md)
-3. **播放与协作性能**。复查 PR #41 播放并发 MCP 的偶发长间隔，补测展开 AI 预览时的输入延迟。用 2 / 32 / 100 实体分别观察播放器采样、Bevy 网格更新和常驻内存。
+1. **画师试用**。记录从定位第 12 帧、辨认共享范围到修帧导出的耗时、误改实例和撤销次数，优先改进最易误操作的入口。[试用方案](DESKTOP-UI-DESIGN.md)
+2. **硬件呈现与协作**。Windows 原生 IPC 就绪后，使用[五组负载](tools/graphite-mcp/tests/egui_interaction_bench.py)复测 PR #41 的长间隔。区分编辑器执行、等待几何、回填结果和窗口呈现。保留每轮最大值、超过 25 ms 的间隔数和可见标记数。
+3. **多实例播放**。用 2 / 32 / 100 实体分别观察播放器采样、Bevy 网格更新和常驻内存。
 
 ## 分支与工作目录
 
