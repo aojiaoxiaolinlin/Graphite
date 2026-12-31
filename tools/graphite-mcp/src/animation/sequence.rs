@@ -14,7 +14,7 @@ pub fn is_sequence_tool(method: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Args {
 	output_dir: PathBuf,
 	#[serde(default)]
