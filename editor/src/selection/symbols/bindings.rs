@@ -25,7 +25,7 @@ pub(super) fn owner(sources: &Sources, network: &NodeNetworkInterface, child: La
 }
 
 impl DocumentMessageHandler {
-	pub(in crate::selection) fn validate_attachment_layers(&self, animation: &Animation) -> Result<(), TimelineError> {
+	pub(crate) fn validate_attachment_layers(&self, animation: &Animation) -> Result<(), TimelineError> {
 		let sources = sources(animation);
 		for (&id, definition) in &animation.definitions {
 			for drawing in attachment_layers(definition) {

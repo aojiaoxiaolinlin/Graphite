@@ -16,6 +16,19 @@ pub struct OnionSkin {
 	pub opacity: f32,
 }
 
+impl OnionSkin {
+	/// Neighboring `(frame_offset, tick)` pairs derived from the document timebase.
+	pub(crate) fn sample_ticks(self, tick: u64, timebase: Timebase) -> impl Iterator<Item = (i16, u64)> {
+		let step = i64::from(timebase.ticks_per_frame());
+		(-i16::from(self.before)..=i16::from(self.after)).filter_map(move |offset| {
+			if !self.enabled || offset == 0 {
+				return None;
+			}
+			Some((offset, tick.checked_add_signed(i64::from(offset) * step)?))
+		})
+	}
+}
+
 impl Default for OnionSkin {
 	fn default() -> Self {
 		Self {
@@ -39,7 +52,7 @@ pub struct SymbolEditPath {
 }
 
 impl SymbolEditPath {
-	fn valid(&self, animation: &Animation) -> bool {
+	pub(crate) fn valid(&self, animation: &Animation) -> bool {
 		let mut parent = None;
 		for id in &self.instance_path {
 			let Some(instance) = animation.instances.get(id) else { return false };
@@ -177,13 +190,6 @@ impl AnimationView {
 
 	/// Derive neighboring sample times locally, keeping relative frame offsets for overlay tinting.
 	pub fn onion_samples(&self) -> impl Iterator<Item = (i16, u64)> {
-		let skin = self.options.onion_skin;
-		let step = i64::from(self.timebase.ticks_per_frame());
-		(-i16::from(skin.before)..=i16::from(skin.after)).filter_map(move |offset| {
-			if !skin.enabled || offset == 0 {
-				return None;
-			}
-			Some((offset, self.tick.checked_add_signed(i64::from(offset) * step)?))
-		})
+		self.options.onion_skin.sample_ticks(self.tick, self.timebase)
 	}
 }

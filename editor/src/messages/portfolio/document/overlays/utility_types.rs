@@ -84,6 +84,7 @@ pub enum OverlaysType {
 	PathIndex,
 	PathDirection,
 	CurvatureComb,
+	AnimationRig,
 }
 
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
@@ -111,6 +112,7 @@ pub struct OverlaysVisibilitySettings {
 	pub curvature_comb: bool,
 	/// How far the curvature comb's teeth reach, as the curvature times this scale in square document pixels.
 	pub curvature_comb_scale: f64,
+	pub animation_rig: bool,
 }
 
 impl Default for OverlaysVisibilitySettings {
@@ -136,6 +138,7 @@ impl Default for OverlaysVisibilitySettings {
 			path_direction: false,
 			curvature_comb: false,
 			curvature_comb_scale: CURVATURE_COMB_DEFAULT_SCALE,
+			animation_rig: true,
 		}
 	}
 }
@@ -215,6 +218,10 @@ impl OverlaysVisibilitySettings {
 
 	pub fn curvature_comb(&self) -> bool {
 		self.all && self.anchors && self.curvature_comb
+	}
+
+	pub fn animation_rig(&self) -> bool {
+		self.all && self.animation_rig
 	}
 }
 
@@ -363,6 +370,11 @@ impl OverlayContext {
 			command(&mut overlays, rendered);
 		}
 		overlays.scene
+	}
+
+	#[cfg(test)]
+	pub(crate) fn command_count(&self) -> usize {
+		self.commands().len()
 	}
 
 	fn commands(&'_ self) -> MutexGuard<'_, Vec<OverlayCommand>> {

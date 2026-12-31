@@ -457,6 +457,10 @@ impl Evaluation<'_> {
 	}
 }
 
+pub(crate) fn evaluate_timeline(animation: &Animation, network: &NodeNetworkInterface, request: &SampleTimeline, position: PlaybackPosition) -> Result<Vec<Pose>, Error> {
+	Evaluation { animation, network, request }.sample(position)
+}
+
 impl Editor {
 	/// Visible placements in breadth-first order. No playhead or previous sample is mutated.
 	pub fn sample_timeline(&self, request: &SampleTimeline) -> Result<Vec<Pose>, Error> {
@@ -471,11 +475,6 @@ impl Editor {
 			}
 			None => self.dispatcher.message_handlers.animation_message_handler.playback_position(Some(id), animation.timebase),
 		};
-		Evaluation {
-			animation,
-			network: &document.network_interface,
-			request,
-		}
-		.sample(position)
+		evaluate_timeline(animation, &document.network_interface, request, position)
 	}
 }

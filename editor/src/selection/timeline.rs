@@ -5,6 +5,7 @@ mod inbetween;
 mod sample;
 mod skin;
 pub use inbetween::Inbetween;
+pub(crate) use sample::evaluate_timeline;
 pub use sample::{JointPose, LayerInput, Pose, RigInputs, SampleTimeline, SlotPose};
 pub use skin::ContourPose;
 
