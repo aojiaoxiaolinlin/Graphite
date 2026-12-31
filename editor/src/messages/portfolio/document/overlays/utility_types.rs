@@ -45,7 +45,7 @@ pub struct AnimationOverlay {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnimationOverlayElement {
-	OnionContour { frame_offset: i16, opacity: f32, path: BezPath },
+	OnionContour { frame_offset: i16, opacity: f32, path: Arc<BezPath> },
 	Joint { id: String, position: DVec2 },
 	Socket { id: String, position: DVec2 },
 	ActiveSlot { id: String, corners: [DVec2; 4] },
@@ -365,7 +365,22 @@ impl OverlayContext {
 
 	/// Draws the recorded overlays, resolving layers against `rendered`.
 	pub fn render(&self, rendered: &RenderedLayers) -> VelloSceneBuilder<'static> {
-		let mut overlays = OverlayContextInternal::new(self.viewport);
+		let (width, height) = self.physical_size();
+		// The WebGL2 minimum texture limit suffices for a standalone overlay's tiny pattern images.
+		self.render_into(rendered, VelloSceneBuilder::new(width, height, Affine::IDENTITY, 2048))
+	}
+
+	pub(crate) fn physical_size(&self) -> (u16, u16) {
+		let size = self.viewport.size().to_physical().into_dvec2().round().max(DVec2::ONE).min(DVec2::splat(u16::MAX as f64));
+		(size.x as u16, size.y as u16)
+	}
+
+	pub(crate) fn is_empty(&self) -> bool {
+		self.commands().is_empty()
+	}
+
+	pub(crate) fn render_into(&self, rendered: &RenderedLayers, scene: VelloSceneBuilder<'static>) -> VelloSceneBuilder<'static> {
+		let mut overlays = OverlayContextInternal { scene, viewport: self.viewport };
 		for command in self.commands().iter() {
 			command(&mut overlays, rendered);
 		}
@@ -611,7 +626,10 @@ impl OverlayContext {
 
 	/// Strokes the path with a 1px line, leaving any open subpaths open.
 	pub fn stroke_path(&mut self, bezpath: &BezPath, transform: DAffine2, color: &str) {
-		let (bezpath, color) = (bezpath.clone(), color.to_owned());
+		self.stroke_cached_path(Arc::new(bezpath.clone()), transform, color.to_owned());
+	}
+
+	pub(super) fn stroke_cached_path(&mut self, bezpath: Arc<BezPath>, transform: DAffine2, color: String) {
 		self.record(move |overlays| overlays.stroke_path(&bezpath, transform, &color));
 	}
 
@@ -656,15 +674,6 @@ pub enum DrawHandles {
 struct OverlayContextInternal {
 	scene: VelloSceneBuilder<'static>,
 	viewport: ViewportMessageHandler,
-}
-
-/// An empty scene covering the viewport's physical pixels, matching the resolution the viewport renders at.
-fn overlay_scene(viewport: &ViewportMessageHandler) -> VelloSceneBuilder<'static> {
-	// The smallest texture size limit WebGL2 guarantees, which only matters for the overlays' tiny pattern images
-	const MAX_TEXTURE_SIZE: u32 = 2048;
-
-	let size = viewport.size().to_physical().into_dvec2().round().max(DVec2::ONE).min(DVec2::splat(u16::MAX as f64));
-	VelloSceneBuilder::new(size.x as u16, size.y as u16, Affine::IDENTITY, MAX_TEXTURE_SIZE)
 }
 
 /// How closely the segments that [`pieces_in_view`] walks follow an overlay's curves, in logical pixels.
@@ -735,13 +744,6 @@ fn pieces_in_view(path: &BezPath, visible: kurbo::Rect) -> Vec<(f64, BezPath)> {
 }
 
 impl OverlayContextInternal {
-	fn new(viewport: ViewportMessageHandler) -> Self {
-		Self {
-			scene: overlay_scene(&viewport),
-			viewport,
-		}
-	}
-
 	fn parse_color(color: &str) -> peniko::Color {
 		let [r, g, b, a] = hex_to_rgba_u8(color);
 		peniko::Color::from_rgba8(r, g, b, a)

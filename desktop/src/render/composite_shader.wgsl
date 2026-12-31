@@ -47,15 +47,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 	let ui_coordinate = in.tex_coords * immediates.ui_scale;
 	if (ui_coordinate.x < 0.0 || ui_coordinate.x > 1.0 ||
 		ui_coordinate.y < 0.0 || ui_coordinate.y > 1.0) {
-		return srgb_to_linear(immediates.background_color);
+		return surface_color(immediates.background_color);
 	}
 
-	let ui_sample = textureSample(t_ui, s_diffuse, ui_coordinate);
+	// UI pixels are always 1:1, including the cropped frame during a resize.
+	let ui_pixel = min(vec2u(in.clip_position.xy), textureDimensions(t_ui) - vec2u(1u));
+	let ui_sample = textureLoad(t_ui, vec2i(ui_pixel), 0);
 	if (ui_sample.a >= 0.999) {
-		return srgb_to_linear(ui_sample);
+		return surface_color(ui_sample);
 	}
-
-	let ui_srgb = unpremultiply(ui_sample);
 
 	let viewport_coordinate = (in.tex_coords - immediates.viewport_offset) * immediates.viewport_scale;
 	let outside_viewport = viewport_coordinate.x < 0.0 || viewport_coordinate.x > 1.0 ||
@@ -69,11 +69,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 		viewport_srgb = blend(viewport_srgb, immediates.background_color);
 	}
 
-	if (ui_srgb.a < 0.001) {
-		return srgb_to_linear(viewport_srgb);
-	}
-
-	return srgb_to_linear(blend(ui_srgb, viewport_srgb));
+	// The UI is already premultiplied and the viewport has an opaque background.
+	return surface_color(vec4f(ui_sample.rgb + viewport_srgb.rgb * (1.0 - ui_sample.a), 1.0));
 }
 
 fn blend(fg: vec4<f32>, bg: vec4<f32>) -> vec4<f32> {
@@ -82,17 +79,14 @@ fn blend(fg: vec4<f32>, bg: vec4<f32>) -> vec4<f32> {
 	return vec4<f32>(rgb, a);
 }
 
-fn srgb_to_linear(in: vec4<f32>) -> vec4<f32> {
+override SRGB_TARGET: bool = true;
+
+fn surface_color(in: vec4<f32>) -> vec4<f32> {
+	if (!SRGB_TARGET) {
+		return in;
+	}
 	let cutoff = vec3<f32>(0.04045);
 	let lo = in.rgb / 12.92;
 	let hi = pow((in.rgb + 0.055) / 1.055, vec3<f32>(2.4));
 	return vec4<f32>(select(lo, hi, in.rgb > cutoff), in.a);
-}
-
-fn unpremultiply(in: vec4<f32>) -> vec4<f32> {
-	if (in.a > 0.0) {
-		return vec4<f32>((in.rgb / in.a), in.a);
-	} else {
-		return vec4<f32>(0.0);
-	}
 }

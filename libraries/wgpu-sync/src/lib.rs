@@ -15,6 +15,7 @@
 //! While holding a [`SurfaceTextureGuard`] reuse its [`QueueGuard`] via [`SurfaceTextureGuard::queue`] to avoid deadlock.
 
 use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Clone, Debug)]
@@ -49,6 +50,7 @@ impl Instance {
 		Ok(Surface {
 			raw: self.raw.create_surface(target)?,
 			lock: self.lock.clone(),
+			frames_in_flight: Arc::default(),
 		})
 	}
 
@@ -142,6 +144,7 @@ impl Deref for QueueGuard<'_> {
 pub struct Surface {
 	raw: wgpu::Surface<'static>,
 	lock: Lock,
+	frames_in_flight: Arc<AtomicUsize>,
 }
 
 impl Surface {
@@ -150,13 +153,30 @@ impl Surface {
 		self.raw.configure(device, config);
 	}
 
+	/// Whether the GPU still has a tracked frame to finish. Poll only on contention,
+	/// outside the configuration lock because polling may run user callbacks.
+	pub fn frame_in_flight(&self, device: &wgpu::Device) -> bool {
+		if self.frames_in_flight.load(Ordering::Relaxed) == 0 {
+			return false;
+		}
+		device.poll(wgpu::PollType::Poll).is_ok() && self.frames_in_flight.load(Ordering::Relaxed) != 0
+	}
+
 	pub fn get_current_texture<'a>(&self, queue: &'a Queue) -> CurrentSurfaceTexture<'a> {
 		debug_assert!(Arc::ptr_eq(&self.lock.0, &queue.lock.0), "queue must come from the same `Instance` as this surface");
 		let guard = queue.lock();
 		let raw = self.raw.get_current_texture();
 		match raw {
-			wgpu::CurrentSurfaceTexture::Success(raw) => CurrentSurfaceTexture::Success(SurfaceTextureGuard { raw, queue: guard }),
-			wgpu::CurrentSurfaceTexture::Suboptimal(raw) => CurrentSurfaceTexture::Suboptimal(SurfaceTextureGuard { raw, queue: guard }),
+			wgpu::CurrentSurfaceTexture::Success(raw) => CurrentSurfaceTexture::Success(SurfaceTextureGuard {
+				raw,
+				queue: guard,
+				frames_in_flight: self.frames_in_flight.clone(),
+			}),
+			wgpu::CurrentSurfaceTexture::Suboptimal(raw) => CurrentSurfaceTexture::Suboptimal(SurfaceTextureGuard {
+				raw,
+				queue: guard,
+				frames_in_flight: self.frames_in_flight.clone(),
+			}),
 			wgpu::CurrentSurfaceTexture::Occluded => CurrentSurfaceTexture::Occluded,
 			wgpu::CurrentSurfaceTexture::Lost => CurrentSurfaceTexture::Lost,
 			wgpu::CurrentSurfaceTexture::Outdated => CurrentSurfaceTexture::Outdated,
@@ -190,9 +210,20 @@ pub enum CurrentSurfaceTexture<'a> {
 pub struct SurfaceTextureGuard<'a> {
 	raw: wgpu::SurfaceTexture,
 	pub queue: QueueGuard<'a>,
+	frames_in_flight: Arc<AtomicUsize>,
 }
 
 impl SurfaceTextureGuard<'_> {
+	/// Track completion on the existing submission, with no extra submit or GPU wait.
+	pub fn present_tracked(self) {
+		let pending = self.frames_in_flight.clone();
+		pending.fetch_add(1, Ordering::Relaxed);
+		self.queue.on_submitted_work_done(move || {
+			pending.fetch_sub(1, Ordering::Relaxed);
+		});
+		self.present();
+	}
+
 	pub fn present(self) {
 		self.queue.present(self.raw);
 	}

@@ -1,9 +1,8 @@
 //! Viewport onion-skin and rig/socket/slot overlays.
 //!
-//! All [`AnimationOverlay`] geometry is sampled on demand in document space and transformed
-//! through the live [`DocumentView`] at draw time so frame scrubbing, zoom, pan, tilt, and flip
-//! stay strictly aligned with zero residual cache.
+//! Neighboring frames share document-space paths. Drawing always uses the live document view.
 
+use super::cache_contract::{OnionCacheSync, OnionContourCacheKey, OnionGeometryKey, ViewportTransformKey};
 use super::document_view::DocumentView;
 use super::grid_overlays::faded_color;
 use super::utility_types::{AnimationOverlay, AnimationOverlayElement, OverlayContext, Pivot};
@@ -18,11 +17,14 @@ use crate::selection::timeline::{Pose, SampleTimeline, SlotPose, evaluate_timeli
 use document_format::animation::{Animation, Definition, DefinitionId, InstanceId, Joint};
 use glam::{DAffine2, DVec2};
 use graph_craft::document::NodeId;
+use graphene_std::CacheHash;
 use graphene_std::math::quad::Quad;
 use graphene_std::vector::VectorGeometry;
 use graphene_std::vector::misc::dvec2_to_point;
 use kurbo::{Affine, BezPath, ParamCurve, Shape};
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 /// Cool tint for preceding onion-skin frames (`frame_offset < 0`).
 pub const ONION_SKIN_BEFORE_COLOR: &str = "#2f9bff";
@@ -278,6 +280,88 @@ fn root_clip_duration(animation: &Animation, root: InstanceId) -> Option<u64> {
 	Some(u64::from(clip.duration.get()))
 }
 
+type Contours = Vec<(Vec<InstanceId>, Arc<BezPath>)>;
+
+/// A root sample includes all nested placements. Keep only the last drawn window so
+/// playback at arbitrary ticks cannot grow the cache over time.
+#[derive(Debug, Default)]
+pub(super) struct OnionCache {
+	samples: BTreeMap<(InstanceId, u64), (OnionContourCacheKey, Contours)>,
+	#[cfg(test)]
+	misses: usize,
+}
+
+fn onion_geometry(document: &DocumentMessageHandler, document_id: DocumentId, editing: Option<&SymbolEditPath>) -> OnionGeometryKey {
+	let network = &document.network_interface;
+	let metadata = network.document_metadata();
+	let mut revision = DefaultHasher::new();
+	document.animation.hash_into(&mut revision);
+
+	// The sample has no external clocks or rig inputs. Placement visibility plus the
+	// animation revision and exact tick determine the pose, including IK and overrides.
+	let mut pose = DefaultHasher::new();
+	for instance in document.animation.instances.values() {
+		instance.overrides.hash(&mut pose);
+		if let Some(id) = instance.layer_id {
+			let layer = LayerNodeIdentifier::new_unchecked(NodeId(id));
+			for ancestor in layer.ancestors(metadata).take_while(|&id| id != LayerNodeIdentifier::ROOT_PARENT) {
+				(ancestor.to_node(), network.is_visible(&ancestor.to_node(), &[])).hash(&mut pose);
+			}
+		}
+	}
+
+	// Include evaluated inputs, which may arrive after the edit without another graph
+	// revision. Only attachment layers and their groups contribute, never unrelated ink.
+	let mut layers = DefaultHasher::new();
+	for definition in document.animation.definitions.values() {
+		for &id in definition.rig.slots.iter().flat_map(|slot| slot.attachments.values().flatten()) {
+			let source = LayerNodeIdentifier::new_unchecked(NodeId(id));
+			for layer in std::iter::once(source).chain(source.descendants(metadata)) {
+				layer.to_node().hash(&mut layers);
+				attachment_transform(layer, definition, network).to_cols_array().map(f64::to_bits).hash(&mut layers);
+				if let Some((node, _)) = network.layer_path_node(layer) {
+					node.hash(&mut layers);
+					if let Some(path) = network.document_network().nodes.get(&node) {
+						path.cache_hash(&mut layers);
+					}
+					if let Some(input) = metadata.vector_modify.get(&node) {
+						input.vector.cache_hash(&mut layers);
+						input.paths.cache_hash(&mut layers);
+					}
+				}
+				if let Some(item) = metadata.layer_vector_data.get(&layer) {
+					item.cache_hash(&mut layers);
+				}
+			}
+		}
+	}
+	OnionGeometryKey {
+		document_id,
+		document_revision: revision.finish(),
+		layer_versions_hash: layers.finish(),
+		instance_path: editing.map(|path| path.instance_path.clone()).unwrap_or_default(),
+		sample_tick: 0,
+		pose_fingerprint: pose.finish(),
+		editing_definition: editing.map(|path| path.definition_id),
+	}
+}
+
+fn sample_contours(document: &DocumentMessageHandler, root: InstanceId, tick: u64, editing: Option<&SymbolEditPath>) -> Option<Contours> {
+	let mut contours = Vec::new();
+	for pose in sample_root_at(document, root, tick)? {
+		if !pose_matches_editing(root, &pose, editing) {
+			continue;
+		}
+		let definition = document.animation.definitions.get(&pose.definition_id)?;
+		for slot in &pose.slots {
+			if let Some(path) = slot_contours_in_document_space(slot, definition, &document.network_interface) {
+				contours.push((full_instance_path(root, &pose.path), Arc::new(path)));
+			}
+		}
+	}
+	Some(contours)
+}
+
 /// Build all per-placement animation overlays in document space for `tick` and `options`.
 pub fn build_animation_overlays(document: &DocumentMessageHandler, tick: u64, options: &AnimationViewOptions) -> Vec<AnimationOverlay> {
 	build_animation_overlays_with_options(document, tick, options, true)
@@ -286,6 +370,17 @@ pub fn build_animation_overlays(document: &DocumentMessageHandler, tick: u64, op
 /// Build per-placement animation overlays in document space with independent control over
 /// rig/socket/slot visibility (`include_rig`) and onion-skin (`options.onion_skin.enabled`).
 pub fn build_animation_overlays_with_options(document: &DocumentMessageHandler, tick: u64, options: &AnimationViewOptions, include_rig: bool) -> Vec<AnimationOverlay> {
+	build_overlays(document, tick, options, include_rig, None)
+}
+
+fn build_overlays(
+	document: &DocumentMessageHandler,
+	tick: u64,
+	options: &AnimationViewOptions,
+	include_rig: bool,
+	mut cache: Option<(&mut OnionCache, DocumentId, ViewportTransformKey)>,
+) -> Vec<AnimationOverlay> {
+	let mut previous = cache.as_mut().map(|(cache, ..)| std::mem::take(&mut cache.samples)).unwrap_or_default();
 	let animation = &document.animation;
 	if animation.definitions.is_empty() || animation.instances.is_empty() {
 		return Vec::new();
@@ -308,6 +403,7 @@ pub fn build_animation_overlays_with_options(document: &DocumentMessageHandler, 
 
 	// 1. Sample neighboring frames for onion-skin contours (drawn beneath rig/slot overlays).
 	if onion_active {
+		let geometry = cache.as_ref().map(|(_, id, _)| onion_geometry(document, *id, editing));
 		for (frame_offset, sample_tick) in options.onion_skin.sample_ticks(tick, animation.timebase) {
 			let opacity = onion_contour_opacity(options.onion_skin, frame_offset);
 			if opacity <= 0. || u32::try_from(sample_tick).is_err() {
@@ -317,18 +413,32 @@ pub fn build_animation_overlays_with_options(document: &DocumentMessageHandler, 
 				if root_clip_duration(animation, root).is_some_and(|duration| sample_tick > duration) {
 					continue;
 				}
-				let Some(poses) = sample_root_at(document, root, sample_tick) else { continue };
-				for pose in &poses {
-					if !pose_matches_editing(root, pose, editing) {
-						continue;
+				let sample = || sample_contours(document, root, sample_tick, editing);
+				let contours = if let (Some((cache, _, view)), Some(mut geometry)) = (&mut cache, geometry.clone()) {
+					geometry.sample_tick = sample_tick;
+					if editing.is_none() {
+						geometry.instance_path.push(root);
 					}
-					let Some(definition) = animation.definitions.get(&pose.definition_id) else { continue };
-					let key = full_instance_path(root, &pose.path);
-					for slot in &pose.slots {
-						if let Some(path) = slot_contours_in_document_space(slot, definition, &document.network_interface) {
-							by_path.entry(key.clone()).or_default().push(AnimationOverlayElement::OnionContour { frame_offset, opacity, path });
+					let key = OnionContourCacheKey::new(geometry, frame_offset, opacity, *view);
+					let index = (root, sample_tick);
+					let contours = match previous.remove(&index) {
+						Some((old, contours)) if old.evaluate_sync(&key) != OnionCacheSync::Invalidate => contours,
+						_ => {
+							#[cfg(test)]
+							{
+								cache.misses += 1;
+							}
+							let Some(contours) = sample() else { continue };
+							contours
 						}
-					}
+					};
+					cache.samples.insert(index, (key, contours.clone()));
+					contours
+				} else {
+					sample().unwrap_or_default()
+				};
+				for (key, path) in contours {
+					by_path.entry(key).or_default().push(AnimationOverlayElement::OnionContour { frame_offset, opacity, path });
 				}
 			}
 		}
@@ -399,7 +509,7 @@ pub fn draw_animation_overlays(document: &DocumentMessageHandler, overlays: &[An
 	let to_viewport = view.document_to_viewport;
 
 	// Pass 1: Onion-skin contours underneath everything else, ordered from farthest to closest frame.
-	let mut onion_contours: Vec<(i16, f32, &BezPath)> = Vec::new();
+	let mut onion_contours = Vec::new();
 	for overlay in overlays {
 		for element in &overlay.elements {
 			if let AnimationOverlayElement::OnionContour { frame_offset, opacity, path } = element {
@@ -410,7 +520,7 @@ pub fn draw_animation_overlays(document: &DocumentMessageHandler, overlays: &[An
 	onion_contours.sort_by(|a, b| b.0.unsigned_abs().cmp(&a.0.unsigned_abs()).then_with(|| a.0.cmp(&b.0)));
 	for (frame_offset, opacity, path) in onion_contours {
 		let color = onion_tint_color(frame_offset, opacity);
-		overlay_context.stroke_path(path, to_viewport, &color);
+		overlay_context.stroke_cached_path(path.clone(), to_viewport, color);
 	}
 
 	// Pass 2: Active slot bounding boxes, bone connection lines, joints, and named sockets.
@@ -484,7 +594,10 @@ pub fn animation_overlay(document: &DocumentMessageHandler, document_id: Documen
 	let tick = animation.playback_position(Some(document_id), document.animation.timebase).tick;
 	let options = animation.view_options(document_id);
 	let include_rig = overlay_context.visibility_settings.animation_rig();
-	let overlays = build_animation_overlays_with_options(document, tick, &options, include_rig);
+	let view = ViewportTransformKey::from_ptz(&document.document_ptz, overlay_context.viewport.size().into());
+	let mut cache = document.overlays_message_handler.onion_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+	let overlays = build_overlays(document, tick, &options, include_rig, Some((&mut cache, document_id, view)));
+	drop(cache);
 	draw_animation_overlays(document, &overlays, overlay_context);
 }
 
@@ -692,6 +805,73 @@ mod tests {
 		assert!(warm_near[0] > warm_near[2], "following frames must use warm tint (R > B): {warm_near:?}");
 		assert!(cool_near[3] > cool_far[3], "farther previous frame must have lower alpha");
 		assert!(warm_near[3] > warm_far[3], "farther following frame must have lower alpha");
+	}
+
+	#[tokio::test]
+	async fn cached_onion_window_tracks_edits_and_reprojects_without_resampling() {
+		let (mut editor, _) = setup_swing_with_vector_attachments().await;
+		let id = active_doc_id(&editor);
+		let mut options = AnimationViewOptions {
+			onion_skin: OnionSkin {
+				enabled: true,
+				before: 2,
+				after: 2,
+				opacity: 0.45,
+			},
+			editing: Some(SymbolEditPath {
+				definition_id: DefinitionId(1),
+				instance_path: vec![InstanceId(10)],
+			}),
+			..Default::default()
+		};
+		let mut cache = OnionCache::default();
+		let draw = |editor: &EditorTestUtils, tick, options: &AnimationViewOptions, cache: &mut OnionCache| {
+			let document = editor.active_document();
+			let view = ViewportTransformKey::from_ptz(&document.document_ptz, DVec2::new(800., 600.));
+			let result = build_overlays(document, tick, options, false, Some((cache, id, view)));
+			assert_eq!(result, build_animation_overlays_with_options(document, tick, options, false));
+			result
+		};
+		let original = draw(&editor, 12_000, &options, &mut cache);
+		assert!(!original.is_empty());
+		assert_eq!(cache.misses, 4);
+		let repeated = draw(&editor, 12_000, &options, &mut cache);
+		assert_eq!(original, repeated);
+		let first_contour = |overlays: &[AnimationOverlay]| match &overlays[0].elements[0] {
+			AnimationOverlayElement::OnionContour { path, .. } => path.clone(),
+			_ => unreachable!(),
+		};
+		assert!(Arc::ptr_eq(&first_contour(&original), &first_contour(&repeated)));
+		editor.active_document_mut().document_ptz.set_zoom(2.);
+		options.onion_skin.opacity = 0.8;
+		assert_ne!(original, draw(&editor, 12_000, &options, &mut cache));
+		assert_eq!(cache.misses, 4);
+		let before_edit = draw(&editor, 13_000, &options, &mut cache);
+		assert_eq!(cache.misses, 6, "two ticks intersect the previous window");
+		assert_eq!(cache.samples.len(), 4);
+
+		let instance = editor.active_document_mut().animation.instances.get_mut(&InstanceId(10)).unwrap();
+		instance.transform.translation[0] += 20.;
+		let moved = draw(&editor, 13_000, &options, &mut cache);
+		assert_ne!(before_edit, moved);
+		assert_eq!(cache.misses, 10);
+
+		let definition = &editor.active_document().animation.definitions[&DefinitionId(1)];
+		let slot = definition.rig.slots.iter().find(|slot| slot.id == "armArt").unwrap();
+		let layer = LayerNodeIdentifier::new_unchecked(NodeId(slot.attachments["sleeve"].unwrap()));
+		let vector = vector_for_layer(&editor.active_document().network_interface, layer).unwrap();
+		let point = vector.anchors().next().unwrap().0;
+		editor.dispatch(DocumentMessage::StartTransaction);
+		editor.dispatch(GraphOperationMessage::Vector {
+			layer,
+			modification_type: graphene_std::vector::VectorModificationType::ApplyPointDelta { point, delta: DVec2::Y },
+		});
+		editor.dispatch(DocumentMessage::CommitTransaction);
+		assert_ne!(moved, draw(&editor, 13_000, &options, &mut cache));
+		assert_eq!(cache.misses, 14);
+		options.onion_skin.enabled = false;
+		assert!(draw(&editor, 13_000, &options, &mut cache).is_empty());
+		assert!(cache.samples.is_empty());
 	}
 
 	#[tokio::test]
