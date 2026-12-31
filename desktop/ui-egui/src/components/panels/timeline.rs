@@ -1,8 +1,11 @@
 mod curve_editor;
+mod menus;
+pub(crate) use menus::locate;
 
 use self::curve_editor::{CurveDragSession, draw_curve_channel};
 use crate::components::editor::Cx;
 use crate::components::layout::scrollbar::{self, Look};
+use crate::components::workflow;
 use crate::i18n;
 use crate::icons::WorkbenchIcon as Icon;
 use crate::theme::{controls, tokens, with_alpha};
@@ -60,6 +63,7 @@ impl Default for SequenceDialogState {
 #[derive(Clone, Default)]
 struct TimelineUiState {
 	expanded_children: HashSet<Vec<InstanceId>>,
+	scroll_to_selection: bool,
 	selection: Option<TrackSelection>,
 	draft_attachment: String,
 	draft_start_frame: u32,
@@ -73,8 +77,20 @@ struct TimelineUiState {
 
 #[derive(Clone)]
 enum TrackSelection {
+	Child { path: Vec<InstanceId> },
 	Slot { path: Vec<InstanceId>, clip_id: ClipId, name: String },
 	Curve { id: Id, clip_id: ClipId, target: Target },
+}
+
+fn child_track<'a>(clip: &'a ClipPanelDetail, path: &[InstanceId]) -> Option<&'a ChildTrackDetail> {
+	let mut children = &clip.children;
+	loop {
+		let child = children.iter().find(|child| path.starts_with(&child.path))?;
+		if child.path == path {
+			return Some(child);
+		}
+		children = &child.children;
+	}
 }
 
 impl TrackSelection {
@@ -185,6 +201,12 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 		return;
 	};
 
+	// Wide rulers already display the scope alongside the clip name.
+	let body = if body.width() < 550. || panel.active_clip.is_none() {
+		super::symbols::scope_badge(ui, &panel, body)
+	} else {
+		body
+	};
 	let id = id.with((document_id, panel.active_clip.as_ref().map(|clip| clip.clip_id), panel.editing.as_ref().map(|edit| &edit.instance_path)));
 	// Keep track selection and expansion with the clip when the timeline is re-docked
 	// or temporarily absent. A drag or modal must never resume after unmounting.
@@ -211,10 +233,13 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	};
 
 	if state.sequence_dialog.open {
+		crate::components::editor::frame(ui.ctx(), |frame| frame.menu_takes_keys = true);
 		show_sequence_export_dialog(ui.ctx(), cx, id.with("seq_export_dialog"), document_id, &view, clip, ticks_per_frame, &mut state.sequence_dialog);
 	}
 
+	menus::reveal(ui, &panel, &mut state);
 	let valid = match &state.selection {
+		Some(TrackSelection::Child { path }) => child_track(clip, path).is_some(),
 		Some(selection @ TrackSelection::Slot { .. }) => selection.slot_at(clip, current_tick, view.timebase).is_some(),
 		Some(TrackSelection::Curve { clip_id, target, .. }) => clip.find_curve(*clip_id, target).is_some(),
 		None => false,
@@ -259,6 +284,10 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 			let width = ui.max_rect().width();
 			let row_layout = TrackLayout::new(Rect::from_min_size(origin, vec2(width, ROW_HEIGHT)), clip.duration, ticks_per_frame);
 			let mut y = origin.y;
+			if state.scroll_to_selection && !matches!(state.selection, Some(TrackSelection::Child { .. })) {
+				ui.scroll_to_rect(Rect::from_min_size(origin, vec2(width, ROW_HEIGHT)), Some(egui::Align::Min));
+				state.scroll_to_selection = false;
+			}
 
 			if !clip.markers.is_empty() {
 				let row_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, ROW_HEIGHT));
@@ -363,29 +392,34 @@ fn show_toolbar(
 		let tr = |key| i18n::translate(locale, key);
 		ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
 		let step = u64::from(view.timebase.ticks_per_frame().max(1));
-		let max_tick = panel.active_clip.as_ref().map_or(u64::MAX, |clip| u64::from(clip.duration));
 		if controls::icon_button(ui, Icon::Start, tr("timeline.restart_tooltip"), false).clicked() {
 			cx.commands.push(AnimationMessage::RestartAnimation.into());
 		}
-		if controls::icon_button(ui, Icon::Previous, tr("timeline.prev_frame_tooltip"), false).clicked() {
-			cx.commands.push(
-				AnimationMessage::SetTick {
-					tick: current_tick.saturating_sub(step),
-				}
-				.into(),
-			);
-		}
 		let (icon, label) = if panel.playing { (Icon::Pause, "timeline.pause") } else { (Icon::Play, "timeline.play") };
-		if controls::icon_button(ui, icon, tr(label), panel.playing).clicked() {
-			cx.commands.push(AnimationMessage::ToggleLivePreview.into());
-		}
-		if controls::icon_button(ui, Icon::Next, tr("timeline.next_frame_tooltip"), false).clicked() {
-			cx.commands.push(
-				AnimationMessage::SetTick {
-					tick: current_tick.saturating_add(step).min(max_tick),
-				}
-				.into(),
-			);
+		for (icon, label, active, key) in [
+			(Icon::Previous, "timeline.prev_frame_tooltip", false, workflow::PREVIOUS),
+			(icon, label, panel.playing, workflow::PLAY),
+			(Icon::Next, "timeline.next_frame_tooltip", false, workflow::NEXT),
+		] {
+			let button = controls::icon_button(ui, icon, tr(label), active).on_hover_text(key.name());
+			if button.clicked() {
+				cx.commands.push(workflow::transport(key, panel, view).into());
+			}
+			if key == workflow::PLAY {
+				workflow::context_menu(&button, |ui| {
+					for (label, key) in [
+						(label, workflow::PLAY),
+						("timeline.prev_frame_tooltip", workflow::PREVIOUS),
+						("timeline.next_frame_tooltip", workflow::NEXT),
+						("workbench.onion", workflow::ONION),
+					] {
+						if ui.add(egui::Button::new(tr(label)).shortcut_text(key.name())).clicked() {
+							cx.commands.push(workflow::transport(key, panel, view).into());
+							ui.close();
+						}
+					}
+				});
+			}
 		}
 		ui.separator();
 		let duration = panel.active_clip.as_ref().map_or(current_tick, |clip| u64::from(clip.duration));
@@ -400,10 +434,12 @@ fn show_toolbar(
 			ui.add_space(tokens::SPACE_MD);
 			controls::readout(ui, &fps_text, &fps_text, tokens::FONT_MD, tokens::TEXT_MUTED);
 		}
-		if ui.available_width() > 100. && controls::icon_button(ui, Icon::Onion, tr("workbench.onion"), view.options.onion_skin.enabled).clicked() {
-			let mut options = view.options.clone();
-			options.onion_skin.enabled = !options.onion_skin.enabled;
-			cx.commands.push(AnimationMessage::SetView { document_id, options }.into());
+		if ui.available_width() > 100.
+			&& controls::icon_button(ui, Icon::Onion, tr("workbench.onion"), view.options.onion_skin.enabled)
+				.on_hover_text(workflow::ONION.name())
+				.clicked()
+		{
+			cx.commands.push(workflow::transport(workflow::ONION, panel, view).into());
 		}
 		let required = 245. + if panel.clips.len() > 1 { 120. } else { 0. } + if panel.editing.is_some() { 100. } else { 0. };
 		secondary_controls(ui, required, |ui| {
@@ -775,6 +811,7 @@ fn draw_slot_row(
 	let label = format!("{} · {active}", slot.slot);
 	track_header(ui, header, depth, Icon::Onion, &label, tokens::ACCENT_PRIMARY, None, None);
 	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
+	menus::exposure_menu(&response, cx, layout, slot, None, tick, path, clip_id, state);
 	if response.on_hover_text(&label).clicked() {
 		select_slot(state, path, clip_id, slot, tick.unwrap_or_default() as u32 / layout.ticks_per_frame);
 	}
@@ -783,7 +820,8 @@ fn draw_slot_row(
 		let end = layout.x_for_tick(u64::from(span.end));
 		let bar = Rect::from_min_max(pos2(start, rect.top() + 3.), pos2(end, rect.bottom() - 3.));
 		let active = tick.is_some_and(|t| t >= f64::from(span.start) && t < f64::from(span.end));
-		let resp = ui.interact(bar, id.with(("exp", idx)), Sense::click());
+		let resp = ui.interact(bar, id.with(("exp", idx, span.start, span.end, &span.attachment)), Sense::click());
+		menus::exposure_menu(&resp, cx, layout, slot, Some(span), tick, path, clip_id, state);
 		let border = if resp.hovered() {
 			tokens::TEXT_PRIMARY
 		} else if active {
@@ -835,7 +873,12 @@ fn draw_child_subtree(
 	let rect = row(y, ROW_HEIGHT);
 	let header = Rect::from_min_size(rect.min, vec2(parent_layout.header_width, ROW_HEIGHT));
 	let resp = ui.interact(rect, id.with("toggle"), Sense::click());
-	controls::list_row_bg(ui, rect, false, false, resp.hovered(), true);
+	let selected = matches!(&state.selection, Some(TrackSelection::Child { path }) if *path == child.path);
+	if selected && state.scroll_to_selection {
+		ui.scroll_to_rect(rect, Some(egui::Align::Center));
+		state.scroll_to_selection = false;
+	}
+	controls::list_row_bg(ui, rect, selected, false, resp.hovered(), true);
 	parent_layout.grid(ui, rect);
 	let instance_override = panel
 		.instances
@@ -873,6 +916,21 @@ fn draw_child_subtree(
 		i18n::tr_key(ui.ctx(), "symbols.offset"),
 		child.override_offset.unwrap_or(child.offset)
 	);
+	workflow::context_menu(&resp, |ui| {
+		let label = if expanded { "timeline.collapse" } else { "timeline.expand" };
+		if ui.button(i18n::tr_key(ui.ctx(), label)).clicked() {
+			if !state.expanded_children.remove(&child.path) {
+				state.expanded_children.insert(child.path.clone());
+			}
+			ui.close();
+		}
+		if !child.curves.is_empty() && ui.button(i18n::tr_key(ui.ctx(), "timeline.open_curve")).clicked() {
+			state.expanded_children.insert(child.path.clone());
+			state.expanded_curves.insert(id.with(("curve", &child.curves[0].target)));
+			ui.scroll_to_rect(rect, Some(egui::Align::Min));
+			ui.close();
+		}
+	});
 	if resp.on_hover_text(hint).clicked() && !state.expanded_children.remove(&child.path) {
 		state.expanded_children.insert(child.path.clone());
 	}
@@ -950,6 +1008,12 @@ fn show_exposure_editor_bar(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, clip: 
 		ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
 		let Some((target_clip_id, clip_duration, slot_local_tick, slot)) = state.selection.as_ref().and_then(|s| s.slot_at(clip, root_tick, timebase)) else {
 			show_history(ui, cx);
+			if let Some(TrackSelection::Child { path }) = &state.selection
+				&& let Some(child) = child_track(clip, path)
+			{
+				ui.separator();
+				ui.add(egui::Label::new(format!("{} #{} · {}", child.definition_name, child.instance_id.0, child.clip_name)).truncate());
+			}
 			if let Some(TrackSelection::Curve { clip_id, target, .. }) = &state.selection
 				&& let Some((_, curve)) = clip.find_curve(*clip_id, target)
 			{
@@ -1564,5 +1628,145 @@ mod tests {
 		let _ = h.get_by_label("缓动");
 		let _ = h.get_by_label("+ 关键帧");
 		let _ = h.get_by_label("重做");
+	}
+
+	#[test]
+	fn artist_workflow_context_split_extend_and_child_expansion_at_each_scale() {
+		let mut h = harness();
+		h.set_size(vec2(360., 540.));
+		for &locale in i18n::Locale::ALL {
+			i18n::set_context_locale(&h.ctx, locale);
+			let tr = |key| i18n::translate(locale, key);
+			for scale in [1., 1.25, 1.5, 2.] {
+				h.set_pixels_per_point(scale);
+				h.step();
+				h.run();
+				h.get_by_label("F12");
+				for (label, start, end) in [(format!("{} F13", tr("timeline.split")), 13000, 14000), (tr("timeline.extend").into(), 12000, 15000)] {
+					h.state_mut().commands.clear();
+					h.get_by_label("smear · [12000..14000) tick").click_secondary();
+					h.run();
+					let button = h.get_by_label(&label);
+					assert!(button.rect().right() <= 360.);
+					button.click();
+					h.run();
+					assert_eq!(
+						h.state().commands,
+						[Message::from(AnimationMessage::SetExposure {
+							clip_id: ClipId(101),
+							slot: "armArt".into(),
+							start,
+							end,
+							attachment: Some("smear".into()),
+						})]
+					);
+				}
+				let hand = format!("hand #20 · {}", tr("workbench.shared"));
+				for key in ["timeline.expand", "timeline.collapse"] {
+					h.get_by_label(&hand).click_secondary();
+					h.run();
+					h.get_by_label(tr(key)).click();
+					h.run();
+					assert_eq!(h.query_by_label(&format!("sword #30 · {}", tr("workbench.shared"))).is_some(), key == "timeline.expand");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn artist_workflow_slot_and_curve_menus_use_local_target_and_single_commit() {
+		let mut h = harness();
+		h.run();
+		h.get_by_label("armArt · smear").click_secondary();
+		h.run();
+		let button = h.get_by_label_contains("Redraw F12 ·");
+		button.click();
+		h.run();
+		assert!(matches!(&h.state().commands[..], [Message::Animation(AnimationMessage::RedrawFrame { clip_id: ClipId(101), slot, tick: 12000, .. })] if slot == "armArt"));
+		let operation = |h: &Harness<'_, TimelineHost>| {
+			let [
+				Message::Animation(AnimationMessage::CurveEdit {
+					message: CurveEditorMessage::Commit(commit),
+				}),
+			] = &h.state().commands[..]
+			else {
+				panic!("{:?}", h.state().commands)
+			};
+			assert_eq!(commit.clip_id, ClipId(101));
+			assert_eq!(commit.operations.len(), 1);
+			commit.operations[0].clone()
+		};
+		for (label, expected) in [
+			("Hold", CurveEditOperation::SetInterpolation { interpolation: Interpolation::Hold }),
+			(
+				"Cubic Bezier",
+				CurveEditOperation::SetInterpolation {
+					interpolation: Interpolation::CubicBezier,
+				},
+			),
+			("Insert keyframe", CurveEditOperation::InsertKeyframe { tick: 12000, value: 0. }),
+		] {
+			h.state_mut().commands.clear();
+			let rect = h.get_by_role_and_label(egui::Role::Button, "arm.rotation").rect();
+			right_click(&mut h, rect.left_center() + vec2(40., 0.));
+			h.get_by_label(label).click();
+			h.run();
+			assert_eq!(operation(&h), expected);
+		}
+		let rect = h.get_by_role_and_label(egui::Role::Button, "arm.rotation").rect();
+		right_click(&mut h, rect.left_center() + vec2(40., 0.));
+		h.get_by_label("Show curve").click();
+		h.run();
+		h.state_mut().commands.clear();
+		let layout = TrackLayout::new(PANEL, 24_000, 1_000);
+		let graph = Rect::from_min_size(
+			pos2(layout.lane_min_x, rect.bottom() + tokens::CURVE_CONTROL_HEIGHT),
+			vec2(layout.lane_width, tokens::CURVE_GRAPH_HEIGHT),
+		);
+		let transform = curve_editor::CurveGraphTransform::new(graph, layout, (-1.3, 1.3));
+		right_click(&mut h, transform.pos_for(0., -1.));
+		h.get_by_label("Delete keyframe").click();
+		h.run();
+		assert_eq!(operation(&h), CurveEditOperation::DeleteKeyframe { key_index: 0 });
+	}
+
+	fn right_click(h: &mut Harness<'_, TimelineHost>, pos: Pos2) {
+		for pressed in [true, false] {
+			h.input_mut().events.extend([
+				egui::Event::PointerMoved(pos),
+				egui::Event::PointerButton {
+					pos,
+					pressed,
+					button: egui::PointerButton::Secondary,
+					modifiers: egui::Modifiers::NONE,
+				},
+			]);
+			h.step();
+		}
+		h.run();
+	}
+
+	#[test]
+	fn artist_workflow_locate_opens_all_ancestors_for_one_actor() {
+		use graphite_editor::messages::animation::panel::DefinitionId;
+		use graphite_editor::messages::animation::view::SymbolEditPath;
+		let mut h = harness();
+		let owner = SymbolEditPath {
+			definition_id: DefinitionId(1),
+			instance_path: vec![InstanceId(11)],
+		};
+		let target = SymbolEditPath {
+			definition_id: DefinitionId(4),
+			instance_path: vec![InstanceId(11), InstanceId(20), InstanceId(30), InstanceId(40)],
+		};
+		locate(&h.ctx, DocumentId(1), &owner, &target);
+		h.run();
+		assert!(h.query_by_label("light · lit").is_none());
+		h.state_mut().stores.portfolio.animation_panels.get_mut(&DocumentId(1)).unwrap().editing = Some(owner);
+		h.step();
+		h.run();
+		h.get_by_label("light · lit");
+		h.get_by_label("glow #40 · glow");
+		assert!(h.state().commands.is_empty());
 	}
 }

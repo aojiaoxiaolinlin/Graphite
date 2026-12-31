@@ -108,6 +108,14 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, props: PanelProps) -> PanelOutput {
 	show_tab_bar(ui, cx, rect, tab_bar, id, &props, &styles, &mut output);
 
 	if let Some(panel) = active {
+		let portfolio = &cx.stores.portfolio;
+		let body = if panel == PanelType::Inspector
+			&& let Some(animation) = portfolio.documents.get(portfolio.active_document_index).and_then(|doc| portfolio.animation_panels.get(&doc.id))
+		{
+			symbols::scope_badge(ui, animation, body)
+		} else {
+			body
+		};
 		let mut body_ui = ui.new_child(UiBuilder::new().id_salt(id.with("body")).max_rect(body));
 		body_ui.shrink_clip_rect(body);
 		body_ui.spacing_mut().item_spacing = egui::Vec2::ZERO;

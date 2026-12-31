@@ -1,12 +1,15 @@
+mod actions;
 use crate::components::editor::Cx;
 use crate::components::layout::scrollbar::{self, Look};
 use crate::i18n::{self, Locale, translate};
 use crate::icons::WorkbenchIcon;
 use crate::theme::{controls, tokens, with_alpha};
+pub(crate) use actions::{override_dialog, restore_button, scope_badge, symbol_menu};
 use egui::{Color32, FontId, Id, Rect, Response, RichText, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
 use graphite_editor::messages::animation::AnimationMessage;
 use graphite_editor::messages::animation::panel::{AnimationPanelState, DefinitionId, InstanceId, ParameterValue, SymbolInstanceEntry};
 use graphite_editor::messages::animation::view::SymbolEditPath;
+use graphite_editor::messages::prelude::Message;
 use std::collections::BTreeMap;
 
 const HEADER_HEIGHT: f32 = tokens::TOOLBAR_HEIGHT;
@@ -15,7 +18,7 @@ const ROW_HEIGHT: f32 = tokens::LIST_ROW_HEIGHT;
 
 /// Each placement occurs once for every occurrence of its parent. Memoize counts up the
 /// definition DAG to avoid expanding every path through a shared subtree.
-pub(super) fn scene_counts(panel: &AnimationPanelState) -> BTreeMap<DefinitionId, usize> {
+pub(crate) fn scene_counts(panel: &AnimationPanelState) -> BTreeMap<DefinitionId, usize> {
 	fn count(definition: DefinitionId, parents: &BTreeMap<DefinitionId, Vec<Option<DefinitionId>>>, counts: &mut BTreeMap<DefinitionId, usize>) -> usize {
 		if let Some(&total) = counts.get(&definition) {
 			return total;
@@ -93,6 +96,15 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 				let badge = format!("{} × {}", tr("workbench.shared"), counts[&def.definition_id]);
 				let selected = editing_def == Some(def.definition_id);
 				let response = row(ui, id.with(("def", def.definition_id)), &def.name, 0, &badge, tokens::SHARED, selected, false);
+				symbol_menu(
+					&response,
+					cx.commands,
+					panel,
+					&SymbolEditPath {
+						definition_id: def.definition_id,
+						instance_path: Vec::new(),
+					},
+				);
 				if response.double_clicked() {
 					enter = Some(SymbolEditPath {
 						definition_id: def.definition_id,
@@ -112,7 +124,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 			ui.add_space(tokens::SPACE_SM);
 			section(ui, tr("symbols.instances"), counts.values().copied().fold(0, usize::saturating_add));
 			for root in panel.instances.iter().filter(|i| i.parent_definition_id.is_none()) {
-				if let Some(path) = instance_tree(ui, id, panel, root, root, &mut vec![root.instance_id], locale) {
+				if let Some(path) = instance_tree(ui, cx.commands, id, panel, root, root, &mut vec![root.instance_id], locale) {
 					enter = Some(path);
 				}
 			}
@@ -164,7 +176,17 @@ pub(super) fn has_local_override(instance: &SymbolInstanceEntry) -> bool {
 	!instance.parameter_overrides.is_empty() || instance.opacity.is_some()
 }
 
-fn instance_tree(ui: &mut Ui, id: Id, panel: &AnimationPanelState, root: &SymbolInstanceEntry, inst: &SymbolInstanceEntry, path: &mut Vec<InstanceId>, locale: Locale) -> Option<SymbolEditPath> {
+#[allow(clippy::too_many_arguments)]
+fn instance_tree(
+	ui: &mut Ui,
+	commands: &mut Vec<Message>,
+	id: Id,
+	panel: &AnimationPanelState,
+	root: &SymbolInstanceEntry,
+	inst: &SymbolInstanceEntry,
+	path: &mut Vec<InstanceId>,
+	locale: Locale,
+) -> Option<SymbolEditPath> {
 	let selected = panel.editing.as_ref().is_some_and(|e| e.instance_path == *path && e.definition_id == inst.definition_id);
 	let synced = !selected && panel.editing.as_ref().is_some_and(|e| e.definition_id == inst.definition_id);
 	// A root offset addresses the complete relative path, including explicit zero offsets.
@@ -178,10 +200,12 @@ fn instance_tree(ui: &mut Ui, id: Id, panel: &AnimationPanelState, root: &Symbol
 	};
 	let name = format!("{} #{}", inst.definition_name, inst.instance_id.0);
 	let response = row(ui, id.with(("instance", &path)), &name, path.len() - 1, translate(locale, label), color, selected, synced);
-	let mut enter = response.double_clicked().then(|| SymbolEditPath {
+	let target = SymbolEditPath {
 		definition_id: inst.definition_id,
 		instance_path: path.clone(),
-	});
+	};
+	symbol_menu(&response, commands, panel, &target);
+	let mut enter = response.double_clicked().then_some(target);
 	response.on_hover_ui(|ui| {
 		ui.label(inst.clip_name.as_ref().map_or(name.clone(), |clip| format!("{name} · {clip}")));
 		if let Some(binding) = offset {
@@ -196,7 +220,7 @@ fn instance_tree(ui: &mut Ui, id: Id, panel: &AnimationPanelState, root: &Symbol
 			continue;
 		}
 		path.push(child.instance_id);
-		if let Some(edit) = instance_tree(ui, id, panel, root, child, path, locale) {
+		if let Some(edit) = instance_tree(ui, commands, id, panel, root, child, path, locale) {
 			enter = Some(edit);
 		}
 		path.pop();
@@ -498,5 +522,26 @@ mod tests {
 		editing_harness.get_by_label("返回场景").click();
 		editing_harness.step();
 		assert!(editing_harness.state().commands.contains(&AnimationMessage::ExitSymbolEdit { document_id: DocumentId(1) }.into()));
+	}
+
+	#[test]
+	fn artist_workflow_library_names_the_shared_count_and_restores_only_one_root() {
+		use graphite_editor::messages::animation::view::InstanceEdit;
+		let mut h = build_harness(None);
+		h.set_size(vec2(320., 720.));
+		h.state_mut().stores.portfolio.animation_panels.insert(DocumentId(1), Box::new(super::super::timeline::swing_panel()));
+		h.step();
+		h.run();
+		h.get_by_label("sword · Shared definition × 2").click_secondary();
+		h.run();
+		h.get_by_label("Edit shared definition · Affects 2 instances").click();
+		h.run();
+		assert!(matches!(&h.state().commands[..], [Message::Animation(AnimationMessage::EnterSymbolEdit { path, .. })] if path.definition_id == DefinitionId(3) && path.instance_path.is_empty()));
+		h.state_mut().commands.clear();
+		h.get_by_label("character #11 · Instance override").click_secondary();
+		h.run();
+		h.get_by_label("Restore inheritance").click();
+		h.run();
+		assert!(matches!(&h.state().commands[..], [Message::Animation(AnimationMessage::EditInstance { path, edit: InstanceEdit::Restore, .. })] if path.instance_path == [InstanceId(11)]));
 	}
 }

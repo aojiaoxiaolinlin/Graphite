@@ -8,6 +8,11 @@ use graphite_editor::messages::animation::contract::{CubicBezierHandles, CurveEd
 use graphite_editor::messages::animation::panel::{ClipId, CurveTrackDetail, Interpolation, Target};
 use graphite_editor::messages::portfolio::document::utility_types::misc::DocumentId;
 
+const MODES: [(Interpolation, &str); 3] = [
+	(Interpolation::Hold, "timeline.curve_hold"),
+	(Interpolation::Linear, "timeline.curve_linear"),
+	(Interpolation::CubicBezier, "timeline.curve_cubic_bezier"),
+];
 const GRAPH_PAD_Y: f32 = 12.;
 const HANDLE_HIT_RADIUS: f32 = 8.;
 const KEY_HIT_RADIUS: f32 = 7.;
@@ -201,7 +206,18 @@ pub(super) fn draw_curve_channel(
 	track_header(ui, header, indent, Icon::Keyframe, &curve.label, tokens::CURVE_STROKE, Some(expanded), Some(badge));
 	layout.grid(ui, row);
 	playhead(ui, layout, row, current_tick, indent > 0);
-	let hit = draw_sparkline(ui, id, layout.lane(row).shrink2(vec2(0., 4.)), layout, display_curve, state.selected_curve_key.get(&id).copied());
+	let mut menu_key = None;
+	let hit = draw_sparkline(
+		ui,
+		id,
+		layout.lane(row).shrink2(vec2(0., 4.)),
+		layout,
+		display_curve,
+		state.selected_curve_key.get(&id).copied(),
+		&mut menu_key,
+	);
+	let (anchor, key) = menu_key.as_ref().map_or((&response, None), |(response, index)| (response, Some(*index)));
+	curve_menu(anchor, key, cx, id, layout, document_id, document_revision, clip_id, curve, current_tick, state);
 	if response.on_hover_text(format!("{} · {badge}", curve.label)).clicked() {
 		state.selection = Some(TrackSelection::Curve {
 			id,
@@ -297,7 +313,7 @@ fn curve_points(curve: &CurveTrackDetail, duration: u32, samples: u32, pos: impl
 	points
 }
 
-fn draw_sparkline(ui: &mut Ui, id: Id, rect: Rect, layout: &TrackLayout, curve: &CurveTrackDetail, selected: Option<usize>) -> Option<usize> {
+fn draw_sparkline(ui: &mut Ui, id: Id, rect: Rect, layout: &TrackLayout, curve: &CurveTrackDetail, selected: Option<usize>, menu_key: &mut Option<(egui::Response, usize)>) -> Option<usize> {
 	if curve.keys.is_empty() || !ui.is_rect_visible(rect) {
 		return None;
 	}
@@ -309,6 +325,9 @@ fn draw_sparkline(ui: &mut Ui, id: Id, rect: Rect, layout: &TrackLayout, curve: 
 	for (index, (&tick, &value)) in curve.keys.iter().zip(&curve.values).enumerate() {
 		let center = pos(f64::from(tick), value);
 		let resp = ui.interact(Rect::from_center_size(center, vec2(14., 14.)), id.with(("summary", index)), Sense::click());
+		if resp.secondary_clicked() || resp.context_menu_opened() {
+			*menu_key = Some((resp.clone(), index));
+		}
 		diamond(ui, center, if resp.hovered() { 6. } else { 4.5 }, selected == Some(index));
 		if resp.on_hover_text(format!("{tick} tick · {value:.3}")).clicked() {
 			hit = Some(index);
@@ -338,11 +357,7 @@ fn draw_curve_controls(
 			controls::readout(ui, &format!("{value:.3}"), "-000.000", tokens::FONT_MD, tokens::CURVE_STROKE);
 		}
 
-		for (mode, key) in [
-			(Interpolation::Hold, "timeline.curve_hold"),
-			(Interpolation::Linear, "timeline.curve_linear"),
-			(Interpolation::CubicBezier, "timeline.curve_cubic_bezier"),
-		] {
+		for (mode, key) in MODES {
 			let active = curve.interpolation == mode;
 			if controls::compact_button(ui, i18n::tr_key(ui.ctx(), key), active).clicked() && !active {
 				cx.commands.push(
@@ -654,10 +669,14 @@ fn draw_curve_canvas(
 	}
 
 	// Draggable keyframe diamonds
+	let mut menu_key = None;
 	for (key_idx, (&tick, &val)) in curve.keys.iter().zip(curve.values.iter()).enumerate() {
 		let pos = transform.pos_for(f64::from(tick), val);
 		let hit_rect = Rect::from_center_size(pos, vec2(KEY_HIT_RADIUS * 2., KEY_HIT_RADIUS * 2.));
 		let resp = graph_ui.interact(hit_rect, id.with(("key", key_idx)), Sense::click_and_drag());
+		if resp.secondary_clicked() || resp.context_menu_opened() {
+			menu_key = Some((resp.clone(), key_idx));
+		}
 		let is_selected = selected_key == Some(key_idx);
 		let drag_kind = CurveDragKind::Keyframe { key_index: key_idx };
 		let is_active = resp.hovered() || resp.dragged() || is_selected;
@@ -678,4 +697,85 @@ fn draw_curve_canvas(
 			}
 		});
 	}
+	if let Some((response, index)) = menu_key {
+		curve_menu(&response, Some(index), cx, id, layout, document_id, document_revision, clip_id, curve, current_tick, state);
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+fn curve_menu(
+	response: &egui::Response,
+	key: Option<usize>,
+	cx: &mut Cx,
+	id: Id,
+	layout: &TrackLayout,
+	document_id: DocumentId,
+	revision: &str,
+	clip_id: ClipId,
+	curve: &CurveTrackDetail,
+	current_tick: Option<f64>,
+	state: &mut TimelineUiState,
+) {
+	if state.active_curve_drag.is_some() || (!response.secondary_clicked() && !response.context_menu_opened()) {
+		return;
+	}
+	let tick = key.map(|index| curve.keys[index]).or_else(|| super::menus::menu_tick(response, layout, current_tick));
+	let index = tick.and_then(|tick| curve.keys.binary_search(&tick).ok());
+	if response.secondary_clicked() {
+		if let Some(index) = index {
+			select_key(state, id, clip_id, curve, index);
+		} else {
+			state.selection = Some(TrackSelection::Curve {
+				id,
+				clip_id,
+				target: curve.target.clone(),
+			});
+		}
+		response.ctx.data_mut(|data| data.insert_temp(response.id.with("revision"), revision.to_owned()));
+	}
+	super::workflow::context_menu(response, |ui| {
+		if ui.data(|data| data.get_temp::<String>(response.id.with("revision"))).as_deref() != Some(revision) {
+			ui.close();
+			return;
+		}
+		let locale = i18n::context_locale(ui.ctx());
+		let tr = |key| i18n::translate(locale, key);
+		let mut commit = |operation| cx.commands.push(make_commit(document_id, revision, clip_id, &curve.target, vec![operation]).into());
+		if let Some(tick) = tick.filter(|&tick| tick <= layout.duration) {
+			ui.label(format!("{} · {tick} tick", curve.label));
+			if ui.add_enabled(index.is_none(), egui::Button::new(tr("timeline.insert"))).clicked() {
+				commit(CurveEditOperation::InsertKeyframe {
+					tick,
+					value: curve.evaluate(f64::from(tick)),
+				});
+				ui.close();
+			}
+			if ui.add_enabled(index.is_some() && curve.keys.len() > 1, egui::Button::new(tr("timeline.delete"))).clicked()
+				&& let Some(key_index) = index
+			{
+				commit(CurveEditOperation::DeleteKeyframe { key_index });
+				state.selected_curve_key.remove(&id);
+				state.selected_curve_segment.remove(&id);
+				ui.close();
+			}
+			ui.separator();
+		}
+		for (mode, label) in MODES {
+			if ui.selectable_label(mode == curve.interpolation, tr(label)).clicked() {
+				if mode != curve.interpolation {
+					commit(CurveEditOperation::SetInterpolation { interpolation: mode });
+				}
+				ui.close();
+			}
+		}
+		ui.separator();
+		let expanded = state.expanded_curves.contains(&id);
+		if ui.button(tr(if expanded { "timeline.close_curve" } else { "timeline.open_curve" })).clicked() {
+			if !state.expanded_curves.remove(&id) {
+				state.expanded_curves.insert(id);
+				response.scroll_to_me(Some(egui::Align::Min));
+			}
+			ui.close();
+		}
+	});
 }

@@ -909,3 +909,29 @@ for trial in base-1 fixed-1 fixed-2 base-2 base-3 fixed-3; do
     --output "$out" > "$out/summary.jsonl" || exit 1
 done
 ```
+
+### AOJIAO-49 · 画师快捷键、右键菜单与共享范围
+
+在 `develop@d2c0fc42f` 的默认 egui 工作台上，右键工作区按钮或播放按钮可查看对应的快捷键。保留 F2 图层重命名和空格平移。文本框、画布文字、IME 预编辑与提交、弹窗及指针拖动期间暂停工作台快捷键。
+
+| 按键 | 操作 |
+| --- | --- |
+| F5 | 播放或暂停 |
+| F6 / F7 | 按文档时间基后退或前进一帧 |
+| F8 | 开关洋葱皮，保留前后帧数和透明度 |
+| F9 | 返回父级。恢复进入前的视点、选区和片段 |
+| Shift + F5 / F6 / F7 / F8 | 依次切换绘制、动画、绑定、导出工作区 |
+
+**试用步骤**。打开双角色 `swing.graphite`，将播放头移到 F12。右键 `armArt` 可重画当前帧。右键 `smear` 块的 F13 可拆成两段，延展一帧时不会越过片段末尾或覆盖相邻曝光。右键子片段展开嵌套轨道，在曲线行或关键帧菱形上右键选择插值、增删关键帧或切换曲线视图。每次编辑后撤销一次，核对原曝光区间和曲线。
+
+**范围核对**。右键元件库或面包屑中的元件。共享编辑显示场景中的实际实例数，包括父元件复用带来的重复放置。选择“仅编辑当前实例覆盖”打开独立窗口，根实例可设置不透明度，嵌套实例可设置局部时间偏移。对 `10 / 20 / 30 / 40` 将偏移设为 0，F12 左右剑光的局部 tick 应分别为 4000 和 5000。恢复继承后均为 5000。根实例恢复自身不透明度和参数，子级恢复指定路径的偏移，两者互不清除。“在时间轴中定位”从对应角色展开到目标轨道。
+
+**自动化复现**。按[桌面构建说明](desktop/README.md)准备资源后运行以下命令。界面测试覆盖中英文、窄窗口和 100% / 125% / 150% / 200% 缩放。编辑器测试验证实际取样、共享图层、不透明度、父级导航和单步撤销。真人寻找入口的耗时、误改次数及 Windows 原生 IME 仍需单独试用。
+
+```sh
+cargo test --locked -p graphite-desktop-ui-egui --lib artist_workflow
+cargo test --locked -p graphite-editor artist_workflow
+cargo test --locked -p graphite-editor timeline_panel_scrub_redraw_undo_and_shared_symbol_sync
+```
+
+**WSL2 回归**。默认 egui 构建通过 2,044 项测试，其中 `graphite-desktop` 37、`graphite-desktop-ui-egui --lib` 653、`graphite-editor` 1,322、`graphite-desktop-wrapper` 4、`graphite-mcp` 6、`graphite-animation-export` 22。零失败、零编译警告，编辑器原有 2 项单元测试和 5 项文档测试按仓库配置忽略。桌面 IPC 第 1–8 步用时 12.34 秒。F11–14 的 PNG RGBA 与 SVG 字节均与独立 `animation-render` 一致，24000/1001 fps、步长 5 的四个采样点也一致。

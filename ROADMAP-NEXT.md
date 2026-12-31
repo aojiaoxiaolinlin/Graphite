@@ -1,6 +1,6 @@
 # Graphite 近期开发路线
 
-**2027-01-01 · 集成基线 `develop@23a498061`（PR #46）**。四工作区和默认 egui 构建已通过 WSL2/Linux 实窗与跨端验收。第七阶段已合入嵌套场景预览和有理帧率序列导出。Windows 原生 IPC 和输入法仍待实机验证。
+**2027-01-01 · 集成基线 `develop@d2c0fc42f`（PR #47）**。四工作区和默认 egui 构建已通过 WSL2/Linux 实窗与跨端验收。第七阶段已合入嵌套场景预览和有理帧率序列导出。Windows 原生 IPC 和输入法仍待实机验证。
 
 [长期路线](ROADMAP.md) · [桌面工作台设计](DESKTOP-UI-DESIGN.md) · [实施记录与复现命令](PROGRESS.md#第七阶段) · [动画创作](node-graph/rfcs/2d-animation.md) · [G2DA 格式](node-graph/rfcs/2d-animation-format.md)
 
@@ -39,7 +39,7 @@
 
 以下方向待排期，先用同一份双角色工程评估收益。
 
-1. **画师试用**。记录从定位第 12 帧、辨认共享范围到修帧导出的耗时、误改实例和撤销次数，优先改进最易误操作的入口。[试用方案](DESKTOP-UI-DESIGN.md)
+1. **画师试用**。使用 [AOJIAO-49 的快捷键、右键菜单与共享范围核对步骤](PROGRESS.md#aojiao-49--画师快捷键右键菜单与共享范围)，记录从定位第 12 帧、辨认共享范围到修帧导出的耗时、误改实例和撤销次数，优先改进最易误操作的入口。[试用方案](DESKTOP-UI-DESIGN.md)
 2. **硬件呈现与协作**。Windows 原生 IPC 就绪后，使用[五组负载](tools/graphite-mcp/tests/egui_interaction_bench.py)复测 PR #41 的长间隔。区分编辑器执行、等待几何、回填结果和窗口呈现。保留每轮最大值、超过 25 ms 的间隔数和可见标记数。
 3. **多实例播放**。用 2 / 32 / 100 实体分别观察播放器采样、Bevy 网格更新和常驻内存。
 
