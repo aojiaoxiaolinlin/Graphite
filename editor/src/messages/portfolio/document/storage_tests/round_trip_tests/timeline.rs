@@ -380,3 +380,110 @@ async fn timeline_panel_scrub_redraw_undo_and_shared_symbol_sync() {
 	assert_eq!(after_bounds[0], [before_bounds[0][0], before_bounds[0][1] - 20.]);
 	assert_eq!(after_bounds[1], [before_bounds[1][0], before_bounds[1][1] - 20.]);
 }
+
+#[tokio::test]
+async fn curve_editor_bezier_preview_commit_subtick_undo_redo_and_gdd_round_trip() {
+	use crate::messages::animation::contract::{CubicBezierHandles, CurveEditCommit, CurveEditOperation, CurveEditPreview, CurveEditorMessage, EditTransactionHeader};
+	use crate::messages::animation::panel::AnimationPanelState;
+	use document_format::animation::{Interpolation, Property, Target};
+
+	let mut editor = open_project(SWING.to_vec());
+	let panel_from = |messages: Vec<FrontendMessage>| {
+		messages
+			.into_iter()
+			.rev()
+			.find_map(|message| match message {
+				FrontendMessage::UpdateAnimationPanel { state } => Some(*state),
+				_ => None,
+			})
+	};
+
+	let initial_panel: AnimationPanelState = panel_from(editor.dispatch(AnimationMessage::SubscribeView)).expect("subscribed panel state");
+	let doc_id = initial_panel.document_id;
+	let clip = initial_panel.active_clip.as_ref().expect("swing active clip");
+	let arm_target = Target::Joint {
+		joint: "arm".into(),
+		property: Property::Rotation,
+	};
+	let arm_curve = clip.find_curve(ClipId(101), &arm_target).expect("arm.rotation curve").1;
+	assert_eq!(arm_curve.interpolation, Interpolation::Linear);
+	assert_eq!(arm_curve.keys, vec![0, 24_000]);
+	assert_eq!(arm_curve.values, vec![-1., 1.]);
+
+	let sample_arm = |ed: &EditorTestUtils, tick: u64| sample(ed, 10, Some(tick))[0].joints["arm"].local.rotation;
+	// Linear at tick 6,000 (25% of [0, 24,000]) is -0.5.
+	assert!((sample_arm(&editor, 6_000) - (-0.5)).abs() < 1e-12);
+
+	let before_animation = editor.active_document().animation.clone();
+	let handles = CubicBezierHandles {
+		out_tangent: [0.15, 0.85],
+		in_tangent: [0.85, 0.15],
+	};
+
+	// 1. Live Preview updates viewport/sampling immediately without polluting undo history; CancelPreview restores baseline.
+	editor.dispatch(AnimationMessage::CurveEdit {
+		message: CurveEditorMessage::Preview(CurveEditPreview {
+			document_id: doc_id,
+			clip_id: ClipId(101),
+			target: arm_target.clone(),
+			operation: CurveEditOperation::SetSegmentHandles { segment_index: 0, handles },
+		}),
+	});
+	let preview_rot = sample_arm(&editor, 6_000);
+	assert!(preview_rot > -0.2, "Bezier preview at tick 6000 should rise well above linear -0.5, got {preview_rot}");
+
+	editor.dispatch(AnimationMessage::CurveEdit {
+		message: CurveEditorMessage::CancelPreview { document_id: doc_id },
+	});
+	assert_eq!(editor.active_document().animation, before_animation);
+	assert!((sample_arm(&editor, 6_000) - (-0.5)).abs() < 1e-12);
+
+	// 2. Preview followed by Commit applies as a single undoable GDD transaction.
+	editor.dispatch(AnimationMessage::CurveEdit {
+		message: CurveEditorMessage::Preview(CurveEditPreview {
+			document_id: doc_id,
+			clip_id: ClipId(101),
+			target: arm_target.clone(),
+			operation: CurveEditOperation::SetSegmentHandles { segment_index: 0, handles },
+		}),
+	});
+	let commit_msgs = editor.dispatch(AnimationMessage::CurveEdit {
+		message: CurveEditorMessage::Commit(CurveEditCommit {
+			transaction: EditTransactionHeader {
+				document_id: doc_id.0.to_string(),
+				revision: initial_panel.document_revision.clone(),
+				request_id: None,
+			},
+			clip_id: ClipId(101),
+			target: arm_target.clone(),
+			operations: vec![CurveEditOperation::SetSegmentHandles { segment_index: 0, handles }],
+		}),
+	});
+	let committed_panel = panel_from(commit_msgs).expect("panel refreshes after curve commit");
+	let committed_curve = committed_panel.active_clip.as_ref().unwrap().find_curve(ClipId(101), &arm_target).unwrap().1;
+	assert_eq!(committed_curve.interpolation, Interpolation::CubicBezier);
+	assert_eq!(committed_curve.handles, vec![handles.to_sampler_pair()]);
+
+	// Sub-tick sampling at live playhead (e.g. tick 6000.5 via SetFrameIndex) matches CurveTrackDetail::evaluate.
+	editor.dispatch(AnimationMessage::SetFrameIndex { frame: 6.5 });
+	let sub_tick_rot = sample(&editor, 10, None)[0].joints["arm"].local.rotation;
+	assert!((sub_tick_rot - committed_curve.evaluate(6_500.)).abs() < 1e-12);
+	let committed_animation = editor.active_document().animation.clone();
+
+	// 3. Single Undo restores linear baseline; single Redo restores Bezier curve.
+	editor.handle_message(DocumentMessage::Undo).await;
+	assert_eq!(editor.active_document().animation, before_animation);
+	assert!((sample_arm(&editor, 6_000) - (-0.5)).abs() < 1e-12);
+
+	editor.handle_message(DocumentMessage::Redo).await;
+	assert_eq!(editor.active_document().animation, committed_animation);
+	assert!((sample_arm(&editor, 6_000) - preview_rot).abs() < 1e-12);
+
+	// 4. Save GDD archive and reopen: curve handles & sub-tick sampling match identically.
+	let saved = save_project(&mut editor);
+	let mut reopened = open_project(saved);
+	assert_eq!(reopened.active_document().animation, committed_animation);
+	reopened.dispatch(AnimationMessage::SetFrameIndex { frame: 6.5 });
+	let reopened_sub_tick = sample(&reopened, 10, None)[0].joints["arm"].local.rotation;
+	assert!((reopened_sub_tick - sub_tick_rot).abs() < 1e-12);
+}

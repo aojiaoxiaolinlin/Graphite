@@ -989,6 +989,14 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				responses.add(PortfolioMessage::SubmitActiveGraphRender);
 				responses.add(PortfolioMessage::UpdateDocumentWidgets);
 			}
+			DocumentMessage::SetAnimationPreview { animation } => {
+				if self.animation != *animation {
+					self.animation = *animation;
+					responses.add(AnimationMessage::RefreshView);
+					responses.add(PortfolioMessage::SubmitActiveGraphRender);
+					responses.add(OverlaysMessage::Draw);
+				}
+			}
 			DocumentMessage::SetRulerOrigin { origin } => {
 				if self.ruler_origin != origin {
 					self.ruler_origin = origin;

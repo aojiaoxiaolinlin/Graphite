@@ -219,6 +219,7 @@ mod tests {
 		for id in [1, 2] {
 			let state = AnimationPanelState {
 				document_id: DocumentId(id),
+				document_revision: String::new(),
 				playing: id == 2,
 				timebase: Default::default(),
 				active_clip: None,

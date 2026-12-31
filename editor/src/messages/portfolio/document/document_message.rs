@@ -314,6 +314,10 @@ pub enum DocumentMessage {
 	SetAnimationTimebase {
 		timebase: document_format::animation::Timebase,
 	},
+	/// Applies a transient animation preview (never enters GDD storage or undo history).
+	SetAnimationPreview {
+		animation: Box<document_format::animation::Animation>,
+	},
 	CancelTransaction,
 	AbortTransaction,
 	RepeatedAbortTransaction {

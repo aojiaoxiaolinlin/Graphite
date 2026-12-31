@@ -1,19 +1,16 @@
 use crate::components::editor::Cx;
 use crate::components::layout::scrollbar::{self, Look};
 use crate::i18n;
-use crate::theme::{self, *};
-use egui::{Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
+use crate::theme::{controls, tokens};
+use egui::{Align2, FontId, Id, Pos2, Rect, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
 use graphite_editor::messages::animation::AnimationMessage;
 use graphite_editor::messages::animation::panel::{AnimationPanelState, DefinitionId, InstanceId, ParameterValue, SymbolDefinitionEntry, SymbolInstanceEntry};
 use graphite_editor::messages::animation::view::SymbolEditPath;
 use graphite_editor::messages::portfolio::document::utility_types::misc::DocumentId;
 
-const HEADER_HEIGHT: f32 = 28.;
-const SECTION_HEADER_HEIGHT: f32 = 22.;
-const ROW_HEIGHT: f32 = 26.;
-const OVERRIDE_BADGE_BG: Color32 = Color32::from_rgb(0x6b, 0x52, 0x24);
-const EDITING_HIGHLIGHT: Color32 = Color32::from_rgb(0x28, 0x4b, 0x6b);
-const SYNCED_INSTANCE_HIGHLIGHT: Color32 = Color32::from_rgb(0x26, 0x3b, 0x4d);
+const HEADER_HEIGHT: f32 = tokens::TOOLBAR_HEIGHT;
+const SECTION_HEADER_HEIGHT: f32 = tokens::SECTION_HEADER_HEIGHT;
+const ROW_HEIGHT: f32 = tokens::LIST_ROW_HEIGHT;
 
 pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	let body = ui.max_rect();
@@ -95,13 +92,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 }
 
 fn show_header(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id: DocumentId, panel: &AnimationPanelState) {
-	ui.painter().rect_filled(rect, CornerRadius::ZERO, COLOR_2_MILDBLACK);
-	ui.painter()
-		.line_segment([pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.max.y)], Stroke::new(1., COLOR_1_NEARBLACK));
-
-	let mut bar = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect.shrink2(vec2(6., 3.))));
-	bar.horizontal_centered(|ui| {
-		ui.spacing_mut().item_spacing.x = 6.;
+	controls::panel_toolbar(ui, id, rect, false, |ui| {
 		if let Some(editing) = &panel.editing {
 			let def_name = panel
 				.definitions
@@ -109,10 +100,10 @@ fn show_header(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id: Docume
 				.find(|d| d.definition_id == editing.definition_id)
 				.map_or(i18n::tr_key(ui.ctx(), "symbols.symbol_fallback"), |d| d.name.as_str());
 			ui.colored_label(
-				COLOR_OVERLAY_BLUE,
+				tokens::ACCENT_PRIMARY,
 				format!("{}: {def_name} (#{})", i18n::tr_key(ui.ctx(), "timeline.editing_prefix"), editing.definition_id.0),
 			);
-			if ui.button(i18n::tr_key(ui.ctx(), "symbols.back_to_scene")).clicked() {
+			if controls::compact_button(ui, i18n::tr_key(ui.ctx(), "symbols.back_to_scene"), false).clicked() {
 				cx.commands.push(AnimationMessage::ExitSymbolEdit { document_id }.into());
 			}
 		} else {
@@ -129,28 +120,12 @@ fn show_header(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id: Docume
 
 fn draw_section_header(ui: &mut Ui, origin: Pos2, width: f32, title: &str) {
 	let rect = Rect::from_min_size(origin, vec2(width, SECTION_HEADER_HEIGHT));
-	ui.painter().rect_filled(rect, CornerRadius::ZERO, COLOR_2_MILDBLACK);
-	ui.painter().text(
-		pos2(rect.min.x + 8., rect.center().y),
-		Align2::LEFT_CENTER,
-		title,
-		FontId::proportional(11.),
-		COLOR_A_SOFTGRAY,
-	);
+	controls::section_header(ui, rect, title);
 }
 
 fn draw_definition_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id: DocumentId, def: &SymbolDefinitionEntry, is_editing: bool) {
 	let resp = ui.interact(rect, id, Sense::click());
-	let bg = if is_editing {
-		EDITING_HIGHLIGHT
-	} else if resp.hovered() {
-		COLOR_4_DIMGRAY
-	} else {
-		COLOR_3_DARKGRAY
-	};
-	ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
-	ui.painter()
-		.line_segment([pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.max.y)], Stroke::new(1., COLOR_2_MILDBLACK));
+	controls::list_row_bg(ui, rect, is_editing, false, resp.hovered(), false);
 
 	let shared_hint = if def.instance_count > 1 {
 		format!(" · {} x{}", i18n::tr_key(ui.ctx(), "symbols.shared"), def.instance_count)
@@ -161,8 +136,8 @@ fn draw_definition_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id
 		pos2(rect.min.x + 10., rect.center().y),
 		Align2::LEFT_CENTER,
 		format!("{} (#{}){shared_hint}", def.name, def.definition_id.0),
-		FontId::proportional(12.),
-		COLOR_F_WHITE,
+		FontId::proportional(tokens::FONT_MD),
+		tokens::TEXT_PRIMARY,
 	);
 
 	let meta = format!(
@@ -176,8 +151,8 @@ fn draw_definition_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id
 		pos2(rect.max.x - 10., rect.center().y),
 		Align2::RIGHT_CENTER,
 		meta,
-		FontId::proportional(10.),
-		COLOR_A_SOFTGRAY,
+		FontId::proportional(tokens::FONT_XS),
+		tokens::TEXT_MUTED,
 	);
 
 	if resp.double_clicked() {
@@ -253,54 +228,41 @@ fn draw_instance_row(
 	is_synced: bool,
 ) -> bool {
 	let resp = ui.interact(rect, id, Sense::click());
-	let bg = if is_editing {
-		EDITING_HIGHLIGHT
-	} else if is_synced {
-		SYNCED_INSTANCE_HIGHLIGHT
-	} else if resp.hovered() {
-		COLOR_4_DIMGRAY
-	} else {
-		COLOR_3_DARKGRAY
-	};
-	ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
-	ui.painter()
-		.line_segment([pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.max.y)], Stroke::new(1., COLOR_2_MILDBLACK));
+	controls::list_row_bg(ui, rect, is_editing, is_synced, resp.hovered(), false);
 
-	let indent = 10. + (depth as f32 * 14.);
+	let indent = 10. + (depth as f32 * tokens::INDENT_STEP);
 	let clip_tag = inst.clip_name.as_deref().map_or(String::new(), |name| format!(" [{name}]"));
-	let sync_tag = if is_synced { " (synced)" } else { "" };
+	let sync_tag = if is_synced {
+		format!(" ({})", i18n::tr_key(ui.ctx(), "symbols.synced"))
+	} else {
+		String::new()
+	};
 	let label = format!("{} #{}{clip_tag}{sync_tag}", inst.definition_name, inst.instance_id.0);
 	ui.painter().text(
 		pos2(rect.min.x + indent, rect.center().y),
 		Align2::LEFT_CENTER,
 		label,
-		FontId::proportional(11.),
-		COLOR_E_NEARWHITE,
+		FontId::proportional(tokens::FONT_SM),
+		tokens::TEXT_SECONDARY,
 	);
 
 	if inst.has_overrides() {
 		let mut parts = Vec::new();
 		if !inst.parameter_overrides.is_empty() {
-			parts.push(format!("{} param", inst.parameter_overrides.len()));
+			parts.push(format!("{} {}", inst.parameter_overrides.len(), i18n::tr_key(ui.ctx(), "symbols.param")));
 		}
 		if !inst.offset_overrides.is_empty() {
-			parts.push(format!("{} offset", inst.offset_overrides.len()));
+			parts.push(format!("{} {}", inst.offset_overrides.len(), i18n::tr_key(ui.ctx(), "symbols.offset")));
 		}
 		if let Some(opacity) = inst.opacity {
-			parts.push(format!("{}% op", (opacity * 100.).round() as u32));
+			parts.push(format!("{}% {}", (opacity * 100.).round() as u32, i18n::tr_key(ui.ctx(), "symbols.opacity_short")));
 		}
-		let badge_text = format!("Override: {}", parts.join(", "));
-		let badge_rect = Rect::from_min_max(pos2((rect.max.x - 154.).max(rect.min.x + indent + 80.), rect.min.y + 4.), pos2(rect.max.x - 6., rect.max.y - 4.));
-		ui.painter().rect_filled(badge_rect, CornerRadius::same(3), OVERRIDE_BADGE_BG);
-		ui.painter()
-			.rect_stroke(badge_rect, CornerRadius::same(3), Stroke::new(1., COLOR_WARNING_YELLOW), StrokeKind::Inside);
-		ui.painter().text(
-			badge_rect.center(),
-			Align2::CENTER_CENTER,
-			badge_text,
-			FontId::proportional(10.),
-			COLOR_WARNING_YELLOW,
+		let badge_text = format!("{}: {}", i18n::tr_key(ui.ctx(), "symbols.override_prefix"), parts.join(", "));
+		let badge_rect = Rect::from_min_max(
+			pos2((rect.max.x - 154.).max(rect.min.x + indent + 80.), rect.min.y + tokens::SPACE_XS),
+			pos2(rect.max.x - tokens::SPACE_SM, rect.max.y - tokens::SPACE_XS),
 		);
+		controls::badge(ui, badge_rect, &badge_text, tokens::BADGE_WARNING_BG, tokens::MARKER, tokens::MARKER);
 	}
 
 	let double_clicked = resp.double_clicked();
@@ -344,13 +306,14 @@ fn format_override_details(inst: &SymbolInstanceEntry) -> String {
 }
 
 fn draw_empty(ui: &mut Ui, rect: Rect, text: &str) {
-	ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::FONT, COLOR_8_UPPERGRAY);
+	controls::empty_state(ui, rect, text);
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::stores::Stores;
+	use crate::theme;
 	use egui_kittest::Harness;
 	use egui_kittest::kittest::Queryable;
 	use graphite_editor::messages::animation::panel::{ClipId, LocalTransform, OffsetOverride, Timebase};
@@ -383,6 +346,7 @@ mod tests {
 			doc_id,
 			Box::new(AnimationPanelState {
 				document_id: doc_id,
+				document_revision: "rev-1".into(),
 				playing: false,
 				timebase: Timebase::default(),
 				active_clip: None,
@@ -560,5 +524,23 @@ mod tests {
 		assert!(format_override_details(&panel.instances[0]).contains("offset [20/30/40] = 0 ticks"));
 		assert!(format_override_details(&panel.instances[1]).contains("param wind = 2.000"));
 		assert!(!panel.instances[2].has_overrides());
+	}
+
+	#[test]
+	fn symbols_panel_renders_zh_cn_labels_without_truncation() {
+		let mut editing_harness = build_harness(Some(SymbolEditPath {
+			definition_id: DefinitionId(3),
+			instance_path: vec![InstanceId(10), InstanceId(30)],
+		}));
+		i18n::set_context_locale(&editing_harness.ctx, i18n::Locale::ZhCn);
+		editing_harness.step();
+		editing_harness.get_by_label("返回场景").click();
+		editing_harness.step();
+		assert!(
+			editing_harness
+				.state()
+				.commands
+				.contains(&AnimationMessage::ExitSymbolEdit { document_id: DocumentId(1) }.into())
+		);
 	}
 }

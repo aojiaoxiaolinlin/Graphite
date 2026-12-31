@@ -1,27 +1,30 @@
+mod curve_editor;
+
+use self::curve_editor::{CurveDragSession, draw_curve_channel};
 use crate::components::editor::{Cx, keep_state, take_state};
 use crate::components::layout::scrollbar::{self, Look};
 use crate::i18n;
-use crate::theme::{self, *};
+use crate::theme::{controls, tokens, *};
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use graphite_editor::messages::animation::AnimationMessage;
-use graphite_editor::messages::animation::panel::{AnimationPanelState, ChildTrackDetail, ClipId, ClipPanelDetail, MarkerEntry, SlotTrackDetail, Timebase};
+use graphite_editor::messages::animation::panel::{AnimationPanelState, ChildTrackDetail, ClipId, ClipPanelDetail, MarkerEntry, SlotTrackDetail, Target, Timebase};
 use graphite_editor::messages::animation::view::{AnimationView, AnimationViewOptions};
 use graphite_editor::messages::portfolio::document::utility_types::misc::DocumentId;
 use graphite_editor::messages::prelude::DocumentMessage;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-const TOOLBAR_HEIGHT: f32 = 28.;
-const RULER_HEIGHT: f32 = 22.;
-const ROW_HEIGHT: f32 = 24.;
-const CHILD_RULER_HEIGHT: f32 = 18.;
+const TOOLBAR_HEIGHT: f32 = tokens::TOOLBAR_HEIGHT;
+const RULER_HEIGHT: f32 = tokens::RULER_HEIGHT;
+const ROW_HEIGHT: f32 = tokens::ROW_HEIGHT;
+const CHILD_RULER_HEIGHT: f32 = tokens::SUB_RULER_HEIGHT;
 const HEADER_WIDTH: f32 = 204.;
 const MIN_TIMELINE_WIDTH: f32 = 120.;
-const PLAYHEAD_COLOR: Color32 = Color32::from_rgb(0xe8, 0x62, 0x45);
-const CHILD_PLAYHEAD_COLOR: Color32 = Color32::from_rgb(0x70, 0xc9, 0x9b);
-const EXPOSURE_FILL: Color32 = Color32::from_rgb(0x3a, 0x6b, 0x8c);
-const EXPOSURE_ACTIVE_FILL: Color32 = Color32::from_rgb(0x4d, 0x8d, 0xb8);
-const CHILD_BAR_FILL: Color32 = Color32::from_rgb(0x4c, 0x6c, 0x54);
-const MARKER_COLOR: Color32 = COLOR_WARNING_YELLOW;
+const PLAYHEAD_COLOR: Color32 = tokens::PLAYHEAD;
+const CHILD_PLAYHEAD_COLOR: Color32 = tokens::CHILD_PLAYHEAD;
+const EXPOSURE_FILL: Color32 = tokens::EXPOSURE_FILL;
+const EXPOSURE_ACTIVE_FILL: Color32 = tokens::EXPOSURE_ACTIVE;
+const CHILD_BAR_FILL: Color32 = tokens::CHILD_BAR_FILL;
+const MARKER_COLOR: Color32 = tokens::MARKER;
 
 #[derive(Clone, Default)]
 struct TimelineUiState {
@@ -30,6 +33,10 @@ struct TimelineUiState {
 	draft_attachment: String,
 	draft_start_frame: u32,
 	draft_end_frame: u32,
+	expanded_curves: HashSet<(ClipId, Target)>,
+	selected_curve_key: HashMap<(ClipId, Target), usize>,
+	selected_curve_segment: HashMap<(ClipId, Target), usize>,
+	active_curve_drag: Option<CurveDragSession>,
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +172,35 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 				y = draw_child_subtree(ui, cx, id, origin.x, width, y, &row_layout, child, current_tick as f64, panel.timebase, 0, &mut state);
 			}
 
+			if !clip.curves.is_empty() {
+				let section_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, tokens::SECTION_HEADER_HEIGHT));
+				controls::section_header(
+					ui,
+					section_rect,
+					&format!("{} ({})", i18n::tr_key(ui.ctx(), "timeline.curves_section"), clip.curves.len()),
+				);
+				y += tokens::SECTION_HEADER_HEIGHT;
+
+				for (idx, curve) in clip.curves.iter().enumerate() {
+					y = draw_curve_channel(
+						ui,
+						cx,
+						id.with(("curve", clip.clip_id.0, idx)),
+						origin.x,
+						width,
+						y,
+						&row_layout,
+						document_id,
+						&panel.document_revision,
+						clip.clip_id,
+						curve,
+						current_tick,
+						0,
+						&mut state,
+					);
+				}
+			}
+
 			// Continuous parent playhead needle across root tracks
 			let playhead_x = row_layout.x_for_tick(current_tick);
 			ui.painter().line_segment(
@@ -212,20 +248,13 @@ fn show_toolbar(
 	current_tick: u64,
 	current_frame: u64,
 ) {
-	ui.painter().rect_filled(rect, CornerRadius::ZERO, COLOR_2_MILDBLACK);
-	ui.painter()
-		.line_segment([pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.max.y)], Stroke::new(1., COLOR_1_NEARBLACK));
-
-	let mut bar = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect.shrink2(vec2(6., 3.))));
-	bar.horizontal_centered(|ui| {
-		ui.spacing_mut().item_spacing.x = 6.;
-
+	controls::panel_toolbar(ui, id, rect, false, |ui| {
 		let play_label = if panel.playing {
 			i18n::tr_key(ui.ctx(), "timeline.pause")
 		} else {
 			i18n::tr_key(ui.ctx(), "timeline.play")
 		};
-		if ui.button(play_label).clicked() {
+		if controls::compact_button(ui, play_label, panel.playing).clicked() {
 			cx.commands.push(AnimationMessage::ToggleLivePreview.into());
 		}
 
@@ -278,7 +307,7 @@ fn show_toolbar(
 				.iter()
 				.find(|d| d.definition_id == editing.definition_id)
 				.map_or(i18n::tr_key(ui.ctx(), "symbols.symbol_fallback"), |d| d.name.as_str());
-			ui.colored_label(COLOR_OVERLAY_BLUE, format!("{}: {def_name}", i18n::tr_key(ui.ctx(), "timeline.editing_prefix")));
+			ui.colored_label(tokens::ACCENT_PRIMARY, format!("{}: {def_name}", i18n::tr_key(ui.ctx(), "timeline.editing_prefix")));
 			if ui.button(i18n::tr_key(ui.ctx(), "timeline.exit_symbol")).clicked() {
 				cx.commands.push(AnimationMessage::ExitSymbolEdit { document_id }.into());
 			}
@@ -606,10 +635,6 @@ fn show_exposure_editor_bar(
 	ticks_per_frame: u32,
 	state: &mut TimelineUiState,
 ) {
-	ui.painter().rect_filled(rect, CornerRadius::ZERO, COLOR_2_MILDBLACK);
-	ui.painter()
-		.line_segment([pos2(rect.min.x, rect.min.y), pos2(rect.max.x, rect.min.y)], Stroke::new(1., COLOR_1_NEARBLACK));
-
 	let Some((target_clip_id, slot_name)) = state.selected_slot.clone() else { return };
 	let Some((clip_duration, slot_local_tick, slot)) = clip.find_slot_at(target_clip_id, &slot_name, root_tick as f64, timebase) else {
 		return;
@@ -622,9 +647,7 @@ fn show_exposure_editor_bar(
 			.cloned()
 	});
 
-	let mut bar = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect.shrink2(vec2(6., 3.))));
-	bar.horizontal_centered(|ui| {
-		ui.spacing_mut().item_spacing.x = 6.;
+	controls::panel_toolbar(ui, id, rect, true, |ui| {
 		ui.label(format!("{}: {}", i18n::tr_key(ui.ctx(), "timeline.slot"), slot.slot));
 
 		if !slot.attachments.is_empty() {
@@ -707,26 +730,36 @@ fn show_exposure_editor_bar(
 		{
 			cx.commands.push(DocumentMessage::Undo.into());
 		}
+
+		if ui
+			.button(i18n::tr_key(ui.ctx(), "timeline.redo"))
+			.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.redo_tooltip"))
+			.clicked()
+		{
+			cx.commands.push(DocumentMessage::Redo.into());
+		}
 	});
 }
 
 fn draw_empty_message(ui: &mut Ui, rect: Rect, text: &str) {
-	ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::FONT, COLOR_8_UPPERGRAY);
+	controls::empty_state(ui, rect, text);
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::stores::Stores;
+	use crate::theme;
 	use egui::Pos2;
 	use egui_kittest::Harness;
 	use egui_kittest::kittest::Queryable;
-	use graphite_editor::messages::animation::panel::{ClipListEntry, DefinitionId, ExposureSpan, InstanceId, Mode};
+	use graphite_editor::messages::animation::contract::{CubicBezierHandles, CurveEditOperation, CurveEditorMessage};
+	use graphite_editor::messages::animation::panel::{ClipListEntry, CurveTrackDetail, DefinitionId, ExposureSpan, InstanceId, Interpolation, Mode, Property, Target};
 	use graphite_editor::messages::animation::view::AnimationViewOptions;
 	use graphite_editor::messages::frontend::utility_types::DocumentInfo;
 	use graphite_editor::messages::prelude::Message;
 
-	const PANEL: Rect = Rect::from_min_max(pos2(0., 0.), pos2(760., 300.));
+	const PANEL: Rect = Rect::from_min_max(pos2(0., 0.), pos2(760., 460.));
 
 	#[derive(Default)]
 	struct TimelineHost {
@@ -787,6 +820,7 @@ mod tests {
 				}],
 			}],
 			markers: Vec::new(),
+			curves: Vec::new(),
 			children: Vec::new(),
 		};
 		let sword_child = ChildTrackDetail {
@@ -806,6 +840,7 @@ mod tests {
 			mode: Mode::Once,
 			slots: Vec::new(),
 			markers: Vec::new(),
+			curves: Vec::new(),
 			children: vec![glow_child],
 		};
 		let hand_child = ChildTrackDetail {
@@ -825,12 +860,14 @@ mod tests {
 			mode: Mode::Once,
 			slots: Vec::new(),
 			markers: Vec::new(),
+			curves: Vec::new(),
 			children: vec![sword_child],
 		};
 		host.stores.portfolio.animation_panels.insert(
 			doc_id,
 			Box::new(AnimationPanelState {
 				document_id: doc_id,
+				document_revision: "rev-1".into(),
 				playing: false,
 				timebase,
 				active_clip: Some(ClipPanelDetail {
@@ -853,6 +890,19 @@ mod tests {
 					markers: vec![MarkerEntry {
 						time: 12_000,
 						name: "sword_pass".into(),
+					}],
+					curves: vec![CurveTrackDetail {
+						label: "arm.rotation".into(),
+						target: Target::Joint {
+							joint: "arm".into(),
+							property: Property::Rotation,
+						},
+						interpolation: Interpolation::Linear,
+						keys: vec![0, 24_000],
+						values: vec![-1., 1.],
+						handles: Vec::new(),
+						time_channel: None,
+						scale_by: None,
 					}],
 				}),
 				clips: vec![ClipListEntry {
@@ -1028,5 +1078,98 @@ mod tests {
 			let tick = frame * 1_000;
 			assert_eq!(layout.tick_for_x(layout.x_for_tick(tick), true), tick);
 		}
+	}
+
+	#[test]
+	fn curve_editor_mode_switch_bezier_handle_drag_and_zh_cn_i18n() {
+		let mut h = harness();
+		h.step();
+
+		// Curve row sits below markers (0), slot (1), child (2), and curves section header (22px).
+		let curve_row_y = TOOLBAR_HEIGHT + RULER_HEIGHT + ROW_HEIGHT * 3. + tokens::SECTION_HEADER_HEIGHT + ROW_HEIGHT * 0.5;
+		click_at(&mut h, pos2(60., curve_row_y));
+
+		// Switch arm.rotation from Linear -> Cubic Bezier via control strip button.
+		h.state_mut().commands.clear();
+		h.get_by_label("Cubic Bezier").click();
+		h.step();
+		let switched = h.state().commands.iter().any(|msg| {
+			matches!(
+				msg,
+				Message::Animation(AnimationMessage::CurveEdit {
+					message: CurveEditorMessage::Commit(commit),
+				}) if commit.clip_id == ClipId(101)
+					&& commit.target == Target::Joint { joint: "arm".into(), property: Property::Rotation }
+					&& commit.operations == vec![CurveEditOperation::SetInterpolation { interpolation: Interpolation::CubicBezier }]
+			)
+		});
+		assert!(switched, "clicking Cubic Bezier must commit SetInterpolation(CubicBezier)");
+
+		// Reflect the committed CubicBezier state back into the panel store so handles become draggable.
+		{
+			let panel = h.state_mut().stores.portfolio.animation_panels.get_mut(&DocumentId(1)).unwrap();
+			let curve = &mut panel.active_clip.as_mut().unwrap().curves[0];
+			curve.interpolation = Interpolation::CubicBezier;
+			curve.handles = vec![CubicBezierHandles::LINEAR.to_sampler_pair()];
+		}
+		h.step();
+
+		// Compute exact screen position of segment 0's out_tangent handle ([1/3, 1/3]) and drag it.
+		let content_rect = Rect::from_min_max(pos2(0., TOOLBAR_HEIGHT), PANEL.max);
+		let layout = TrackLayout::new(content_rect, 24_000, 1_000);
+		let graph_top = TOOLBAR_HEIGHT + RULER_HEIGHT + ROW_HEIGHT * 3. + tokens::SECTION_HEADER_HEIGHT + ROW_HEIGHT + tokens::CURVE_CONTROL_HEIGHT;
+		let lane_rect = Rect::from_min_max(pos2(layout.lane_min_x, graph_top), pos2(layout.lane_min_x + layout.lane_width, graph_top + tokens::CURVE_GRAPH_HEIGHT));
+		let curve_snapshot = h.state().stores.portfolio.animation_panels[&DocumentId(1)].active_clip.as_ref().unwrap().curves[0].clone();
+		let transform = curve_editor::CurveGraphTransform::new(lane_rect, 24_000, curve_editor::compute_value_range(&curve_snapshot));
+		let handle_start = transform.pos_for(8_000., -1. + 2. / 3.);
+		let handle_target = transform.pos_for(4_000., 0.8);
+
+		h.state_mut().commands.clear();
+		h.hover_at(handle_start);
+		h.drag_at(handle_start);
+		h.step();
+		h.hover_at(handle_target);
+		h.step();
+		let saw_preview = h.state().commands.iter().any(|msg| {
+			matches!(
+				msg,
+				Message::Animation(AnimationMessage::CurveEdit {
+					message: CurveEditorMessage::Preview(preview),
+				}) if matches!(preview.operation, CurveEditOperation::SetSegmentHandles { segment_index: 0, .. })
+			)
+		});
+		assert!(saw_preview, "dragging a Bezier handle must emit live CurveEditorMessage::Preview");
+
+		h.state_mut().commands.clear();
+		h.drop_at(handle_target);
+		h.step();
+		let saw_commit = h.state().commands.iter().any(|msg| {
+			matches!(
+				msg,
+				Message::Animation(AnimationMessage::CurveEdit {
+					message: CurveEditorMessage::Commit(commit),
+				}) if matches!(commit.operations.as_slice(), [CurveEditOperation::SetSegmentHandles { segment_index: 0, handles }] if handles.out_tangent[0] < 0.25 && handles.out_tangent[1] > 0.7)
+			)
+		});
+		assert!(saw_commit, "releasing a Bezier handle drag must emit a single CurveEditorMessage::Commit");
+
+		// Switch UI locale to zh-CN and verify localized curve & timeline buttons render and respond.
+		i18n::set_context_locale(&h.ctx, i18n::Locale::ZhCn);
+		h.step();
+		h.state_mut().commands.clear();
+		h.get_by_label("阶梯").click();
+		h.step();
+		let switched_hold = h.state().commands.iter().any(|msg| {
+			matches!(
+				msg,
+				Message::Animation(AnimationMessage::CurveEdit {
+					message: CurveEditorMessage::Commit(commit),
+				}) if commit.operations == vec![CurveEditOperation::SetInterpolation { interpolation: Interpolation::Hold }]
+			)
+		});
+		assert!(switched_hold, "zh-CN '阶梯' button must commit SetInterpolation(Hold)");
+		let _ = h.get_by_label("缓动");
+		let _ = h.get_by_label("+ 关键帧");
+		let _ = h.get_by_label("重做");
 	}
 }

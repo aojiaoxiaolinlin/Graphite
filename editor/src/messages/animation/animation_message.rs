@@ -20,6 +20,8 @@ pub enum AnimationMessage {
 	SetExposure { clip_id: ClipId, slot: String, start: Tick, end: Tick, attachment: Option<String> },
 	/// Remove an explicit exposure interval `[start, end)` on a slot (falls back to slot default; single undo step).
 	RemoveExposure { clip_id: ClipId, slot: String, start: Tick, end: Tick },
+	/// Incremental timeline curve editor preview, single-undo commit, or preview cancellation (Phase 5 contract).
+	CurveEdit { message: super::contract::CurveEditorMessage },
 	ToggleLivePreview,
 	EnableLivePreview,
 	DisableLivePreview,

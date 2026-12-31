@@ -280,3 +280,65 @@ fn integrated_swing() {
 		}
 	});
 }
+
+#[test]
+fn bezier_curve_edit_syncs_subtick_sampling_between_editor_and_g2da() {
+	use document_format::animation::{Interpolation, Property, Target};
+	use graphite_editor::messages::animation::AnimationMessage;
+	use graphite_editor::messages::animation::contract::{CubicBezierHandles, CurveEditCommit, CurveEditOperation, CurveEditorMessage, EditTransactionHeader};
+
+	run_editor_test(|| async {
+		let mut studio = Studio::new().await;
+		let smear = pressure_stroke();
+		let swing = author(&mut studio, &smear).await;
+
+		let snapshot = studio.editor.read_timeline().unwrap();
+		let arm_target = Target::Joint {
+			joint: "arm".into(),
+			property: Property::Rotation,
+		};
+		let handles = CubicBezierHandles {
+			out_tangent: [0.15, 0.85],
+			in_tangent: [0.85, 0.15],
+		};
+
+		// Commit a cubic-Bezier handle edit on arm.rotation (same message dispatched by timeline curve editor).
+		let responses = studio.editor.handle_message(AnimationMessage::CurveEdit {
+			message: CurveEditorMessage::Commit(CurveEditCommit {
+				transaction: EditTransactionHeader {
+					document_id: snapshot.document_id,
+					revision: snapshot.revision,
+					request_id: None,
+				},
+				clip_id: ClipId(101),
+				target: arm_target,
+				operations: vec![
+					CurveEditOperation::SetInterpolation {
+						interpolation: Interpolation::CubicBezier,
+					},
+					CurveEditOperation::SetSegmentHandles { segment_index: 0, handles },
+				],
+			}),
+		});
+		assert!(responses.iter().all(|m| !matches!(m, graphite_editor::messages::prelude::FrontendMessage::DisplayDialog { .. })));
+
+		// Export G2DA v1 and verify sub-tick sampling agrees with the editor across fractional ticks.
+		let bytes = export_binary(&studio.save().await);
+		let player = Player::compile(Binary::decode(&bytes).unwrap()).unwrap();
+		let left = swing.actors[0];
+		for frame in [3.25_f64, 6.5, 12.75, 18.5] {
+			let tick = frame * 1000.;
+			studio.editor.handle_message(AnimationMessage::SetFrameIndex { frame });
+			let req = serde_json::from_value(json!({"instanceId": left})).unwrap();
+			let editor_pose = studio.editor.sample_timeline(&req).unwrap();
+			let editor_rot = editor_pose[0].joints["arm"].local.rotation;
+
+			let player_frame = player.instance().sample("scene", tick).unwrap();
+			let player_arm = pose(&player_frame, left, &[]).transform("arm").unwrap().local.rotation;
+			assert!(
+				(editor_rot - player_arm).abs() < 1e-6,
+				"sub-tick arm rotation mismatch at tick {tick}: editor={editor_rot} player={player_arm}"
+			);
+		}
+	});
+}

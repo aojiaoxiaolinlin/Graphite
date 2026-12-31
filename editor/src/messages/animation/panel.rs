@@ -4,8 +4,9 @@
 
 use super::view::SymbolEditPath;
 use crate::messages::prelude::DocumentId;
-use document_format::animation::{Animation, Clip};
-pub use document_format::animation::{ClipId, DefinitionId, InstanceId, LocalTransform, Mode, OffsetOverride, ParameterValue, Timebase};
+use document_format::animation::{Animation, Clip, Source};
+pub use document_format::animation::{ClipId, DefinitionId, InstanceId, Interpolation, LocalTransform, Mode, OffsetOverride, ParameterValue, Property, Target, Timebase};
+use kurbo::{CubicBez, ParamCurve, common::solve_itp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +17,8 @@ const MAX_CHILD_DEPTH: usize = 8;
 #[serde(rename_all = "camelCase")]
 pub struct AnimationPanelState {
 	pub document_id: DocumentId,
+	#[serde(default)]
+	pub document_revision: String,
 	pub playing: bool,
 	#[cfg_attr(feature = "wasm", tsify(type = "{ ticksPerSecond: number, fps: { p: number, q: number } }"))]
 	pub timebase: Timebase,
@@ -48,6 +51,27 @@ pub struct ClipPanelDetail {
 	pub slots: Vec<SlotTrackDetail>,
 	pub children: Vec<ChildTrackDetail>,
 	pub markers: Vec<MarkerEntry>,
+	#[serde(default)]
+	pub curves: Vec<CurveTrackDetail>,
+}
+
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify), tsify(large_number_types_as_bigints))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurveTrackDetail {
+	pub label: String,
+	#[cfg_attr(feature = "wasm", tsify(type = "unknown"))]
+	pub target: Target,
+	#[cfg_attr(feature = "wasm", tsify(type = "string"))]
+	pub interpolation: Interpolation,
+	pub keys: Vec<u32>,
+	pub values: Vec<f64>,
+	#[serde(default)]
+	pub handles: Vec<[[f64; 2]; 2]>,
+	#[serde(default)]
+	pub time_channel: Option<String>,
+	#[serde(default)]
+	pub scale_by: Option<String>,
 }
 
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
@@ -90,6 +114,8 @@ pub struct ChildTrackDetail {
 	pub mode: Mode,
 	pub slots: Vec<SlotTrackDetail>,
 	pub markers: Vec<MarkerEntry>,
+	#[serde(default)]
+	pub curves: Vec<CurveTrackDetail>,
 	pub children: Vec<ChildTrackDetail>,
 }
 
@@ -193,6 +219,62 @@ impl ClipPanelDetail {
 		}
 		find_in_children(&self.children, clip_id, slot, Some(root_tick), timebase)
 	}
+
+	/// Look up a continuous curve track by `(clip_id, target)` in this clip or any nested child clip.
+	pub fn find_curve(&self, clip_id: ClipId, target: &Target) -> Option<(u32, &CurveTrackDetail)> {
+		if self.clip_id == clip_id {
+			return self.curves.iter().find(|entry| &entry.target == target).map(|entry| (self.duration, entry));
+		}
+		fn find_in_children<'a>(children: &'a [ChildTrackDetail], clip_id: ClipId, target: &Target) -> Option<(u32, &'a CurveTrackDetail)> {
+			for child in children {
+				if child.clip_id == clip_id
+					&& let Some(entry) = child.curves.iter().find(|entry| &entry.target == target)
+				{
+					return Some((child.clip_duration, entry));
+				}
+				if let Some(found) = find_in_children(&child.children, clip_id, target) {
+					return Some(found);
+				}
+			}
+			None
+		}
+		find_in_children(&self.children, clip_id, target)
+	}
+}
+
+impl CurveTrackDetail {
+	/// Evaluate this curve at a continuous tick coordinate, matching `editor/src/selection/timeline/sample.rs`
+	/// and the G2DA v1 player's cubic-Bezier / linear / hold sampling.
+	pub fn evaluate(&self, input: f64) -> f64 {
+		if self.keys.is_empty() || self.values.is_empty() {
+			return 0.;
+		}
+		let right = self.keys.partition_point(|&key| f64::from(key) <= input);
+		if right == 0 {
+			return self.values[0];
+		}
+		let left = right - 1;
+		let start = f64::from(self.keys[left]);
+		let value = self.values[left];
+		if right >= self.keys.len() || input == start || self.interpolation == Interpolation::Hold {
+			return value;
+		}
+		let end = f64::from(self.keys[right]);
+		let next = self.values[right];
+		let fraction = (input - start) / (end - start);
+		if self.interpolation == Interpolation::Linear || left >= self.handles.len() {
+			let sum = (end - input) * value + (input - start) * next;
+			if sum.is_finite() {
+				return sum / (end - start);
+			}
+			return (1. - fraction) * value + fraction * next;
+		}
+		let [[x1, y1], [x2, y2]] = self.handles[left];
+		let curve = CubicBez::new((0., 0.), (x1, y1), (x2, y2), (1., 1.));
+		let t = solve_itp(|t| curve.eval(t).x - fraction, 0., 1., 1e-12, 1, 0.2, -fraction, 1. - fraction);
+		let weight = curve.eval(t).y;
+		(1. - weight) * value + weight * next
+	}
 }
 
 impl SlotTrackDetail {
@@ -246,7 +328,7 @@ impl SymbolInstanceEntry {
 }
 
 impl AnimationPanelState {
-	pub fn new(document_id: DocumentId, animation: &Animation, playing: bool, active_clip_id: Option<ClipId>, editing: Option<SymbolEditPath>) -> Self {
+	pub fn new(document_id: DocumentId, document_revision: String, animation: &Animation, playing: bool, active_clip_id: Option<ClipId>, editing: Option<SymbolEditPath>) -> Self {
 		let clips = animation
 			.clips
 			.iter()
@@ -327,6 +409,7 @@ impl AnimationPanelState {
 
 		Self {
 			document_id,
+			document_revision,
 			playing,
 			timebase: animation.timebase,
 			active_clip,
@@ -353,6 +436,8 @@ fn build_clip_detail(animation: &Animation, clip_id: ClipId, clip: &Clip, root_o
 		.collect();
 	markers.sort_by_key(|marker| marker.time);
 
+	let curves = build_curve_details(animation, clip);
+
 	ClipPanelDetail {
 		clip_id,
 		definition_id: clip.definition_id,
@@ -361,7 +446,66 @@ fn build_clip_detail(animation: &Animation, clip_id: ClipId, clip: &Clip, root_o
 		slots,
 		children,
 		markers,
+		curves,
 	}
+}
+
+fn property_short_name(property: Property) -> &'static str {
+	match property {
+		Property::X => "x",
+		Property::Y => "y",
+		Property::Rotation => "rotation",
+		Property::ScaleX => "scaleX",
+		Property::ScaleY => "scaleY",
+	}
+}
+
+fn format_target_label(animation: &Animation, target: &Target) -> String {
+	match target {
+		Target::Joint { joint, property } => format!("{joint}.{}", property_short_name(*property)),
+		Target::Instance { instance, property } => {
+			let name = animation
+				.instances
+				.get(instance)
+				.and_then(|inst| animation.definitions.get(&inst.definition_id))
+				.map(|def| def.name.as_str())
+				.unwrap_or("inst");
+			format!("{name}#{}.{}", instance.0, property_short_name(*property))
+		}
+		Target::Parameter { instance, name } => {
+			let def_name = animation
+				.instances
+				.get(instance)
+				.and_then(|inst| animation.definitions.get(&inst.definition_id))
+				.map(|def| def.name.as_str())
+				.unwrap_or("inst");
+			format!("{def_name}#{}.{name}", instance.0)
+		}
+		Target::Morph { slot, name } => format!("{slot}.{name}"),
+	}
+}
+
+fn build_curve_details(animation: &Animation, clip: &Clip) -> Vec<CurveTrackDetail> {
+	clip.timeline
+		.channels
+		.iter()
+		.filter_map(|channel| {
+			let Source::Sampler(sampler_index) = channel.source else {
+				return None;
+			};
+			let sampler = clip.timeline.samplers.get(sampler_index)?;
+			Some(CurveTrackDetail {
+				label: format_target_label(animation, &channel.target),
+				target: channel.target.clone(),
+				interpolation: sampler.interpolation,
+				keys: sampler.keys.clone(),
+				values: sampler.values.clone(),
+				handles: sampler.handles.clone(),
+				time_channel: sampler.time_channel.clone(),
+				scale_by: channel.scale_by.clone(),
+			})
+		})
+		.collect()
 }
 
 fn build_slot_details(animation: &Animation, clip: &Clip) -> Vec<SlotTrackDetail> {
@@ -422,6 +566,7 @@ fn build_child_details(
 			path.push(child.instance);
 			let override_offset = root_offsets.iter().find(|binding| binding.path == path).map(|binding| binding.offset);
 			let slots = build_slot_details(animation, child_clip);
+			let curves = build_curve_details(animation, child_clip);
 			let mut markers: Vec<MarkerEntry> = child_clip
 				.timeline
 				.markers
@@ -456,6 +601,7 @@ fn build_child_details(
 				mode: child.mode,
 				slots,
 				markers,
+				curves,
 				children,
 			})
 		})
