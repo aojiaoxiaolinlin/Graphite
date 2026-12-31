@@ -178,7 +178,7 @@ impl Plan {
 				binding: Binding::new(parent, child.local)?,
 			});
 		}
-		Ok(Self {
+		let mut plan = Self {
 			parameters,
 			targets,
 			clip_ids,
@@ -187,7 +187,68 @@ impl Plan {
 			slots,
 			children,
 			clips: Vec::new(),
-		})
+			layers: Vec::new(),
+			ik: Vec::new(),
+			skins: Names::new(),
+		};
+		plan.compile_rig(def)?;
+		Ok(plan)
+	}
+
+	fn compile_rig(&mut self, def: &Definition) -> Result<()> {
+		// A terminal editor joint may have been published as a socket.
+		let transform = |id: &str| match lookup(&self.targets, "rig transform", id)? {
+			Target::Transform(i) => Ok(i),
+			_ => Err(Error::Invalid(format!("{id}: expected joint or socket"))),
+		};
+		let mut tips = BTreeSet::new();
+		for ik in &def.rig.two_bone_ik {
+			let root = transform(&ik.root)?;
+			let mid = transform(&ik.mid)?;
+			let tip = transform(&ik.tip)?;
+			if !tips.insert(tip) || ik.target.x == ik.target.y || !(0.0..=1.).contains(&ik.weight) {
+				return Err(Error::Invalid(format!("{}: invalid IK constraint", ik.tip)));
+			}
+			for (parent, child) in [(root, mid), (mid, tip)] {
+				let bone = &self.transforms[child];
+				if bone.parent != Some(parent) || bone.local.translation == [0.; 2] {
+					return Err(Error::Invalid(format!("{}: expected two consecutive nonzero bones", ik.tip)));
+				}
+			}
+			let x = scalar(self, def, &ik.target.x)?;
+			let y = scalar(self, def, &ik.target.y)?;
+			self.ik.push(IkPlan { root, mid, tip, x, y });
+		}
+		for (name, mapping) in &def.rig.skins {
+			if name.trim().is_empty() || mapping.is_empty() {
+				return Err(Error::Invalid(format!("empty skin or skin name '{name}'")));
+			}
+			let mut remap = BTreeMap::new();
+			for (id, drawing) in mapping {
+				let Target::Slot(slot) = lookup(&self.targets, "skin slot", id)? else {
+					return Err(Error::Invalid(format!("{id}: expected skin slot")));
+				};
+				remap.insert(slot, lookup(&self.slots[slot].attachments, "skin attachment", drawing)?);
+			}
+			self.skins.insert(name.clone(), remap);
+		}
+		let mut ids = BTreeSet::new();
+		for layer in &def.rig.layers {
+			if layer.id.trim().is_empty() || !ids.insert(&layer.id) || !(0.0..=1.).contains(&layer.weight) || layer.mask.is_empty() {
+				return Err(Error::Invalid(format!("{}: invalid motion layer", layer.id)));
+			}
+			let clip = lookup(&self.clip_ids, "motion layer clip", &layer.clip)?;
+			let mut mask = Vec::new();
+			let mut seen = BTreeSet::new();
+			for id in &layer.mask {
+				if !seen.insert(id) {
+					return Err(Error::Duplicate { kind: "masked joint", id: id.clone() });
+				}
+				mask.push(Target::Transform(transform(id)?));
+			}
+			self.layers.push(LayerPlan { clip, mask });
+		}
+		Ok(())
 	}
 }
 

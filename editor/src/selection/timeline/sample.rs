@@ -12,6 +12,9 @@ use kurbo::{CubicBez, ParamCurve, common::solve_itp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub type RigInputs = animation_rig::RigInputs<ParameterValue>;
+pub type LayerInput = animation_rig::LayerInput<ParameterValue>;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SampleTimeline {
@@ -25,6 +28,9 @@ pub struct SampleTimeline {
 	/// Local ticks supplied by the host for this placement and this sample only.
 	#[serde(default)]
 	pub clocks: BTreeMap<String, f64>,
+	/// Host overrides by document placement, including nested characters.
+	#[serde(default)]
+	pub rigs: BTreeMap<InstanceId, RigInputs>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -94,14 +100,15 @@ fn evaluate(sampler: &Sampler, input: f64) -> f64 {
 	(1. - weight) * value + weight * next
 }
 
-fn set_property(transform: &mut LocalTransform, property: Property, value: f64) {
-	match property {
-		Property::X => transform.translation[0] = value,
-		Property::Y => transform.translation[1] = value,
-		Property::Rotation => transform.rotation = value,
-		Property::ScaleX => transform.scale[0] = value,
-		Property::ScaleY => transform.scale[1] = value,
-	}
+fn mix_property(transform: &mut LocalTransform, property: Property, value: f64, weight: f64) {
+	let previous = match property {
+		Property::X => &mut transform.translation[0],
+		Property::Y => &mut transform.translation[1],
+		Property::Rotation => &mut transform.rotation,
+		Property::ScaleX => &mut transform.scale[0],
+		Property::ScaleY => &mut transform.scale[1],
+	};
+	*previous = (1. - weight) * *previous + weight * value;
 }
 
 fn local_time(tick: f64, clip: &Clip, looping: bool) -> f64 {
@@ -109,34 +116,72 @@ fn local_time(tick: f64, clip: &Clip, looping: bool) -> f64 {
 	if looping { tick.rem_euclid(end).min(end.next_down()) } else { tick.clamp(0., end) }
 }
 
-fn validate_clocks(animation: &Animation, root: ClipId, clocks: &BTreeMap<String, f64>) -> Result<(), TimelineError> {
-	if clocks.is_empty() {
+fn validate_inputs(animation: &Animation, root: ClipId, request: &SampleTimeline) -> Result<(), TimelineError> {
+	if request.clocks.is_empty() && request.rigs.is_empty() {
 		return Ok(());
 	}
-	let mut remaining: BTreeSet<_> = clocks.keys().collect();
+	let mut remaining: BTreeSet<_> = request.clocks.keys().collect();
+	let mut placements: BTreeSet<_> = request.rigs.keys().copied().collect();
 	let mut visited = BTreeSet::new();
-	let mut stack = vec![root];
-	while let Some(id) = stack.pop() {
+	let mut stack = vec![(request.instance_id, root)];
+	while let Some((instance, id)) = stack.pop() {
+		let clip = &animation.clips[&id];
+		let rig = &animation.definitions[&clip.definition_id].rig;
+		if placements.remove(&instance) {
+			validate_rig(rig, &request.rigs[&instance])?;
+		}
 		if !visited.insert(id) {
 			continue;
 		}
-		let timeline = &animation.clips[&id].timeline;
-		for name in timeline
+		let samplers = clip
+			.timeline
 			.samplers
 			.iter()
+			.chain(rig.layers.iter().flat_map(|layer| &animation.clips[&layer.clip_id].timeline.samplers));
+		for name in samplers
 			.filter_map(|s| s.time_channel.as_ref())
-			.chain(timeline.children.iter().filter_map(|c| c.time_channel.as_ref()))
+			.chain(clip.timeline.children.iter().filter_map(|c| c.time_channel.as_ref()))
 		{
-			if clocks.get(name).is_some_and(|t| t.is_finite()) {
+			if request.clocks.get(name).is_some_and(|t| t.is_finite()) {
 				remaining.remove(name);
 			}
 		}
-		stack.extend(timeline.children.iter().map(|c| c.clip));
+		stack.extend(clip.timeline.children.iter().map(|c| (c.instance, c.clip)));
 	}
 	if let Some(name) = remaining.first() {
 		return Err(TimelineError::reference("time channel", name));
 	}
+	if let Some(instance) = placements.first() {
+		return Err(TimelineError::reference("rig instance", instance.0));
+	}
 	Ok(())
+}
+
+fn validate_rig(rig: &Rig, inputs: &RigInputs) -> Result<(), TimelineError> {
+	if let Some(name) = &inputs.skin
+		&& !rig.skins.contains_key(name)
+	{
+		return Err(TimelineError::reference("skin", name));
+	}
+	for (tip, weight) in &inputs.ik_weights {
+		if !rig.two_bone_ik.iter().any(|ik| ik.tip == *tip) || !(0.0..=1.).contains(weight) {
+			return Err(TimelineError::IkWeight(tip.clone()));
+		}
+	}
+	for (id, layer) in &inputs.layers {
+		if !rig.layers.iter().any(|binding| binding.id == *id) || !layer.valid() {
+			return Err(TimelineError::reference("motion layer input", id));
+		}
+		rig.validate_parameters(&layer.parameters)?;
+	}
+	Ok(())
+}
+
+struct LayerSample<'a> {
+	mask: Option<&'a [String]>,
+	tick: f64,
+	weight: f64,
+	input: Option<&'a LayerInput>,
 }
 
 impl Pose {
@@ -175,13 +220,52 @@ impl Pose {
 		let clip = &animation.clips[&clip_id];
 		let definition = &animation.definitions[&clip.definition_id];
 		let mut pose = Self::rest(&definition.rig, clip.definition_id, InstanceId(0), clip_id, Vec::new(), f64::from(tick));
-		let morphs = pose.apply_channels(clip, &BTreeMap::new(), &mut BTreeMap::new())?;
-		pose.solve(&definition.rig, clip, pose.tick.min(f64::from(clip.duration.get()).next_down()))?;
-		pose.deform(definition, network, &morphs)?;
+		let visible = pose.tick.min(f64::from(clip.duration.get()).next_down());
+		pose.evaluate_rig(animation, network, visible, &BTreeMap::new(), None, &mut BTreeMap::new())?;
 		pose.slots.into_iter().find(|drawing| drawing.id == slot).ok_or_else(|| TimelineError::reference("slot", slot).into())
 	}
 
-	fn apply_channels<'a>(&mut self, clip: &'a Clip, clocks: &BTreeMap<String, f64>, children: &mut BTreeMap<InstanceId, Pose>) -> Result<MorphWeights<'a>, TimelineError> {
+	/// Both a clip-local proposal and a placed instance apply the base clip, masked layers,
+	/// IK, exposure/skin selection and point deformation in the same order.
+	fn evaluate_rig(
+		&mut self,
+		animation: &Animation,
+		network: &NodeNetworkInterface,
+		visible: f64,
+		clocks: &BTreeMap<String, f64>,
+		inputs: Option<&RigInputs>,
+		children: &mut BTreeMap<InstanceId, Pose>,
+	) -> Result<(), TimelineError> {
+		let clip = &animation.clips[&self.clip_id];
+		let definition = &animation.definitions[&self.definition_id];
+		let base = LayerSample {
+			mask: None,
+			tick: self.tick,
+			weight: 1.,
+			input: None,
+		};
+		let morphs = self.apply_channels(clip, base, clocks, children)?;
+		for layer in &definition.rig.layers {
+			let input = inputs.and_then(|controls| controls.layers.get(&layer.id));
+			let weight = input.and_then(|input| input.weight).unwrap_or(layer.weight);
+			if weight == 0. {
+				continue;
+			}
+			let motion = &animation.clips[&layer.clip_id];
+			let tick = local_time(input.and_then(|input| input.tick).unwrap_or(self.tick), motion, input.is_some_and(|input| input.looping));
+			let sample = LayerSample {
+				mask: Some(&layer.mask),
+				tick,
+				weight,
+				input,
+			};
+			self.apply_channels(motion, sample, clocks, children)?;
+		}
+		self.solve(&definition.rig, clip, visible, inputs)?;
+		self.deform(definition, network, &morphs)
+	}
+
+	fn apply_channels<'a>(&mut self, clip: &'a Clip, layer: LayerSample, clocks: &BTreeMap<String, f64>, children: &mut BTreeMap<InstanceId, Pose>) -> Result<MorphWeights<'a>, TimelineError> {
 		let mut morphs = MorphWeights::new();
 		let samples: Vec<_> = clip
 			.timeline
@@ -189,14 +273,19 @@ impl Pose {
 			.iter()
 			.map(|sampler| {
 				let clock = sampler.time_channel.as_ref().and_then(|name| clocks.get(name)).copied();
-				evaluate(sampler, clock.unwrap_or(self.tick))
+				evaluate(sampler, clock.unwrap_or(layer.tick))
 			})
 			.collect();
-		let scalar = |name: &str| match self.parameters[name] {
+		let scalar = |name: &str| match layer.input.and_then(|input| input.parameters.get(name)).copied().unwrap_or(self.parameters[name]) {
 			ParameterValue::Scalar(v) => v,
 			ParameterValue::Bool(_) => unreachable!("validated scalar binding"),
 		};
 		for channel in &clip.timeline.channels {
+			if let Some(mask) = layer.mask
+				&& !matches!(&channel.target, Target::Joint {joint,..} if mask.contains(joint))
+			{
+				continue;
+			}
 			let mut value = match &channel.source {
 				Source::Sampler(i) => samples[*i],
 				Source::Parameter(name) => scalar(name),
@@ -211,10 +300,10 @@ impl Pose {
 				Target::Morph { slot, name } => {
 					morphs.insert((slot, name), value);
 				}
-				Target::Joint { joint, property } => set_property(&mut self.joints.get_mut(joint).expect("validated joint").local, *property, value),
+				Target::Joint { joint, property } => mix_property(&mut self.joints.get_mut(joint).expect("validated joint").local, *property, value, layer.weight),
 				Target::Instance { instance, property } => {
 					if let Some(child) = children.get_mut(instance) {
-						set_property(&mut child.local, *property, value);
+						mix_property(&mut child.local, *property, value, 1.);
 					}
 				}
 				Target::Parameter { instance, name } => {
@@ -231,7 +320,9 @@ impl Pose {
 		joint.map_or(self.world, |id| self.joints[id].world)
 	}
 
-	fn solve(&mut self, rig: &Rig, clip: &Clip, visible_tick: f64) -> Result<(), TimelineError> {
+	fn solve(&mut self, rig: &Rig, clip: &Clip, visible_tick: f64, inputs: Option<&RigInputs>) -> Result<(), TimelineError> {
+		self.solve_ik(rig, inputs);
+		let skin = inputs.and_then(|input| input.skin.as_ref()).map(|name| &rig.skins[name]);
 		for joint in rig.joint_order(self.definition_id)? {
 			let parent = self.parent_world(joint.parent.as_deref());
 			let pose = self.joints.get_mut(&joint.id).expect("validated joint");
@@ -246,11 +337,16 @@ impl Pose {
 				.exposures
 				.iter()
 				.find(|span| span.slot == slot.id && (f64::from(span.start)..f64::from(span.end)).contains(&visible_tick));
-			let attachment = active.map_or(&slot.default_attachment, |span| &span.attachment);
+			let attachment = if active.is_some_and(|span| span.attachment.is_none()) {
+				None
+			} else {
+				skin.and_then(|mapping| mapping.get(&slot.id))
+					.or_else(|| active.map_or(&slot.default_attachment, |span| &span.attachment).as_ref())
+			};
 			self.slots.push(SlotPose {
 				id: slot.id.clone(),
-				attachment: attachment.clone(),
-				layer_id: attachment.as_ref().and_then(|id| slot.attachments[id]),
+				attachment: attachment.cloned(),
+				layer_id: attachment.and_then(|id| slot.attachments[id]),
 				world: self.parent_world(slot.joint.as_deref()),
 				points: Vec::new(),
 				contours: Vec::new(),
@@ -313,7 +409,7 @@ impl Evaluation<'_> {
 			.ok_or_else(|| TimelineError::reference("root instance", id.0))?;
 		let clip_id = instance.clip_id.ok_or_else(|| TimelineError::reference("root clip for instance", id.0))?;
 		let clip = &animation.clips[&clip_id];
-		validate_clocks(animation, clip_id, &self.request.clocks)?;
+		validate_inputs(animation, clip_id, self.request)?;
 		let duration = u64::from(clip.duration.get());
 		// Reduce the u64 playhead before conversion, even after more than 2^53 elapsed ticks.
 		let whole = if self.request.looping { position.tick % duration } else { position.tick.min(duration) };
@@ -343,9 +439,8 @@ impl Evaluation<'_> {
 					children.insert(child.instance, self.child_pose(&pose, child));
 				}
 			}
-			let morphs = pose.apply_channels(clip, &self.request.clocks, &mut children)?;
-			pose.solve(&definition.rig, clip, visible)?;
-			pose.deform(definition, self.network, &morphs)?;
+			let inputs = self.request.rigs.get(&pose.instance_id);
+			pose.evaluate_rig(animation, self.network, visible, &self.request.clocks, inputs, &mut children)?;
 			for mapping in &clip.timeline.children {
 				if let Some(mut child) = children.remove(&mapping.instance) {
 					child.world = pose.parent_world(mapping.joint.as_deref());

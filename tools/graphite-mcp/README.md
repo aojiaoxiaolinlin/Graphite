@@ -111,7 +111,7 @@ Both backends use the active project. Symbol operations use decimal string IDs. 
 | --- | --- | --- |
 | `read_symbols` | None | Versioned definitions and placements |
 | `read_timeline` | None | Versioned animation including rigs, key samplers, exposures and nested clips |
-| `sample_timeline` | `instanceId`, `tick?`, `looping?`, `parameters?`, `clocks?` | Visible poses in breadth-first order. Omit the tick to sample the live playhead. |
+| `sample_timeline` | `instanceId`, `tick?`, `looping?`, `parameters?`, `clocks?`, `rigs?` | Visible poses in breadth-first order. Omit the tick to sample the live playhead. Set skin, IK weights and motion layers in `rigs` by placement ID. |
 | `export_g2da` | `path` | Validated G2DA v1 file from the live snapshot, byte length and source revision |
 | `edit_symbols` | `operation` | Create or edit a definition, place or edit an instance |
 | `edit_timeline` | `operations` | Commit a batch of `setRig`, `putClip`, `bindInstance`, `setOverrides` and `redrawFrame` operations in one undo step |

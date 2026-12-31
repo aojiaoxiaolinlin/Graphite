@@ -16,6 +16,7 @@ fn sample(editor: &EditorTestUtils, instance: u64, tick: Option<u64>) -> Vec<Pos
 			looping: false,
 			parameters: Default::default(),
 			clocks: Default::default(),
+			rigs: Default::default(),
 		})
 		.unwrap()
 }
