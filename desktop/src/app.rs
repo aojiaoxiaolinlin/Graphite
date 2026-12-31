@@ -476,6 +476,19 @@ impl App {
 					scheduler.schedule(AppEvent::DesktopWrapperMessage(DesktopWrapperMessage::ExportG2daFailed { description }));
 				});
 			}
+			DesktopFrontendMessage::ExportSequence(job) => {
+				let scheduler = self.app_event_scheduler.clone();
+				let (reply, result) = oneshot::channel();
+				mcp_ipc::export_sequence(&self.async_runtime_handle, job, reply);
+				self.async_runtime_handle.spawn(async move {
+					let description = match result.await {
+						Ok(Ok(_)) => return,
+						Ok(Err(error)) => error.message,
+						Err(_) => "The sequence export task stopped unexpectedly.".into(),
+					};
+					scheduler.schedule(AppEvent::DesktopWrapperMessage(DesktopWrapperMessage::ExportSequenceFailed { description }));
+				});
+			}
 			DesktopFrontendMessage::OpenFileDialog { title, options, action } => {
 				let app_event_scheduler = self.app_event_scheduler.clone();
 				let (dialog, owner) = self.file_dialog();
@@ -525,6 +538,23 @@ impl App {
 
 					let path = futures::executor::block_on(show_dialog);
 					let message = DesktopWrapperMessage::SaveFileDialogResult { path, context };
+					app_event_scheduler.schedule(AppEvent::DesktopWrapperMessage(message));
+				});
+			}
+			DesktopFrontendMessage::PickFolderDialog { title, default_folder, context } => {
+				let app_event_scheduler = self.app_event_scheduler.clone();
+				let (dialog, owner) = self.file_dialog();
+				let _ = thread::spawn(move || {
+					let _owner = owner;
+					let mut dialog = dialog.set_title(title);
+					if let Some(folder) = default_folder {
+						dialog = dialog.set_directory(folder);
+					}
+
+					let show_dialog = async move { dialog.pick_folder().await.map(|f| f.path().to_path_buf()) };
+
+					let path = futures::executor::block_on(show_dialog);
+					let message = DesktopWrapperMessage::PickFolderDialogResult { path, context };
 					app_event_scheduler.schedule(AppEvent::DesktopWrapperMessage(message));
 				});
 			}

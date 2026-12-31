@@ -5,6 +5,7 @@ use crate::components::editor::{Cx, keep_state, take_state};
 use crate::components::layout::scrollbar::{self, Look};
 use crate::i18n;
 use crate::theme::{controls, tokens, *};
+use crate::{SequenceExportFormat, SequenceExportRequest};
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use graphite_editor::messages::animation::AnimationMessage;
 use graphite_editor::messages::animation::panel::{AnimationPanelState, ChildTrackDetail, ClipId, ClipPanelDetail, MarkerEntry, SlotTrackDetail, Target, Timebase};
@@ -26,6 +27,33 @@ const EXPOSURE_ACTIVE_FILL: Color32 = tokens::EXPOSURE_ACTIVE;
 const CHILD_BAR_FILL: Color32 = tokens::CHILD_BAR_FILL;
 const MARKER_COLOR: Color32 = tokens::MARKER;
 
+#[derive(Clone)]
+struct SequenceDialogState {
+	open: bool,
+	format: SequenceExportFormat,
+	start_frame: u32,
+	end_frame: u32,
+	scale: f32,
+	transparent_background: bool,
+	width: u32,
+	height: u32,
+}
+
+impl Default for SequenceDialogState {
+	fn default() -> Self {
+		Self {
+			open: false,
+			format: SequenceExportFormat::Png,
+			start_frame: 0,
+			end_frame: 0,
+			scale: 1.0,
+			transparent_background: true,
+			width: 512,
+			height: 512,
+		}
+	}
+}
+
 #[derive(Clone, Default)]
 struct TimelineUiState {
 	expanded_children: HashSet<Vec<u64>>,
@@ -37,6 +65,7 @@ struct TimelineUiState {
 	selected_curve_key: HashMap<(ClipId, Target), usize>,
 	selected_curve_segment: HashMap<(ClipId, Target), usize>,
 	active_curve_drag: Option<CurveDragSession>,
+	sequence_dialog: SequenceDialogState,
 }
 
 #[derive(Clone, Copy)]
@@ -103,14 +132,19 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 
 	// 1. Top transport & clip toolbar
 	let toolbar_rect = Rect::from_min_size(body.min, vec2(body.width(), TOOLBAR_HEIGHT));
-	show_toolbar(ui, cx, id.with("toolbar"), toolbar_rect, document_id, &view, &panel, current_tick, current_frame);
+	show_toolbar(ui, cx, id.with("toolbar"), toolbar_rect, document_id, &view, &panel, current_tick, current_frame, &mut state);
 
 	let content_rect = Rect::from_min_max(pos2(body.min.x, toolbar_rect.max.y), body.max);
 	let Some(clip) = panel.active_clip.as_ref() else {
+		state.sequence_dialog.open = false;
 		draw_empty_message(ui, content_rect, i18n::tr_key(ui.ctx(), "timeline.empty_no_clip"));
 		keep_state(ui, id, state);
 		return;
 	};
+
+	if state.sequence_dialog.open {
+		show_sequence_export_dialog(ui.ctx(), cx, id.with("seq_export_dialog"), document_id, &view, clip, ticks_per_frame, &mut state.sequence_dialog);
+	}
 
 	// Keep selected slot valid when clip switches or edits occur
 	if state.selected_slot.as_ref().is_none_or(|(cid, slot)| clip.find_slot(*cid, slot).is_none())
@@ -247,6 +281,7 @@ fn show_toolbar(
 	panel: &AnimationPanelState,
 	current_tick: u64,
 	current_frame: u64,
+	state: &mut TimelineUiState,
 ) {
 	controls::panel_toolbar(ui, id, rect, false, |ui| {
 		let play_label = if panel.playing {
@@ -277,6 +312,20 @@ fn show_toolbar(
 			.clicked()
 		{
 			cx.stores.portfolio.export_g2da = Some(document_id);
+		}
+		if ui
+			.add_enabled(panel.active_clip.is_some(), egui::Button::new(i18n::tr_key(ui.ctx(), "timeline.export_sequence")))
+			.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.export_sequence_tooltip"))
+			.clicked()
+		{
+			let ticks_per_frame = view.timebase.ticks_per_frame().max(1);
+			let max_frame = panel
+				.active_clip
+				.as_ref()
+				.map_or(0, |clip| (clip.duration / ticks_per_frame).saturating_sub(1));
+			state.sequence_dialog.start_frame = 0;
+			state.sequence_dialog.end_frame = max_frame;
+			state.sequence_dialog.open = true;
 		}
 
 		let fps = view.timebase.fps();
@@ -313,6 +362,129 @@ fn show_toolbar(
 			}
 		}
 	});
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_sequence_export_dialog(
+	ctx: &egui::Context,
+	cx: &mut Cx,
+	id: Id,
+	document_id: DocumentId,
+	view: &AnimationView,
+	clip: &ClipPanelDetail,
+	ticks_per_frame: u32,
+	dialog: &mut SequenceDialogState,
+) {
+	let max_frame = clip.duration / ticks_per_frame.max(1);
+	let fps = {
+		let rate = view.timebase.fps();
+		(rate.p / rate.q.max(1)).max(1)
+	};
+	let mut open = dialog.open;
+	let title = format!("{} — {}", i18n::tr_key(ctx, "timeline.seq_dialog_title"), clip.name);
+
+	egui::Window::new(title)
+		.id(id)
+		.open(&mut open)
+		.collapsible(false)
+		.resizable(false)
+		.anchor(Align2::CENTER_CENTER, vec2(0., 0.))
+		.show(ctx, |ui| {
+			controls::style_controls(ui);
+			ui.set_min_width(320.);
+
+			egui::Grid::new(id.with("grid")).num_columns(2).spacing(vec2(tokens::SPACE_MD, tokens::SPACE_SM)).show(ui, |ui| {
+				ui.label(i18n::tr_key(ctx, "timeline.seq_format"));
+				ui.horizontal(|ui| {
+					if controls::compact_button(ui, i18n::tr_key(ctx, "timeline.seq_format_png"), dialog.format == SequenceExportFormat::Png).clicked() {
+						dialog.format = SequenceExportFormat::Png;
+					}
+					if controls::compact_button(ui, i18n::tr_key(ctx, "timeline.seq_format_svg"), dialog.format == SequenceExportFormat::Svg).clicked() {
+						dialog.format = SequenceExportFormat::Svg;
+					}
+				});
+				ui.end_row();
+
+				ui.label(i18n::tr_key(ctx, "timeline.seq_frame_range"));
+				ui.horizontal(|ui| {
+					ui.add(egui::DragValue::new(&mut dialog.start_frame).prefix("F").range(0..=max_frame));
+					ui.label("–");
+					ui.add(egui::DragValue::new(&mut dialog.end_frame).prefix("F").range(0..=max_frame));
+				});
+				ui.end_row();
+
+				ui.label(i18n::tr_key(ctx, "timeline.seq_scale"));
+				ui.horizontal(|ui| {
+					ui.add(egui::DragValue::new(&mut dialog.scale).speed(0.1).range(0.1..=16.0).suffix("x").fixed_decimals(2));
+					for preset in [0.5_f32, 1.0, 2.0] {
+						let label = if preset == 0.5 { "0.5x" } else if preset == 1.0 { "1x" } else { "2x" };
+						if controls::compact_button(ui, label, (dialog.scale - preset).abs() < 1e-3).clicked() {
+							dialog.scale = preset;
+						}
+					}
+				});
+				ui.end_row();
+
+				ui.label(i18n::tr_key(ctx, "timeline.seq_dimensions"));
+				ui.horizontal(|ui| {
+					ui.add(egui::DragValue::new(&mut dialog.width).range(1..=16384));
+					ui.label("×");
+					ui.add(egui::DragValue::new(&mut dialog.height).range(1..=16384));
+					let out_w = (f64::from(dialog.width) * f64::from(dialog.scale)).round().max(1.) as u32;
+					let out_h = (f64::from(dialog.height) * f64::from(dialog.scale)).round().max(1.) as u32;
+					ui.colored_label(tokens::TEXT_MUTED, format!("→ {out_w}×{out_h} px"));
+				});
+				ui.end_row();
+
+				ui.label("");
+				ui.checkbox(&mut dialog.transparent_background, i18n::tr_key(ctx, "timeline.seq_transparent"));
+				ui.end_row();
+			});
+
+			let validation_error = if dialog.start_frame > dialog.end_frame {
+				Some(i18n::tr_key(ctx, "timeline.seq_invalid_range"))
+			} else if dialog.end_frame > max_frame {
+				Some(i18n::tr_key(ctx, "timeline.seq_range_exceeds"))
+			} else if !dialog.scale.is_finite() || !(0.1..=16.0).contains(&dialog.scale) {
+				Some(i18n::tr_key(ctx, "timeline.seq_invalid_scale"))
+			} else {
+				None
+			};
+
+			if let Some(error) = validation_error {
+				ui.add_space(tokens::SPACE_XS);
+				ui.colored_label(tokens::ERROR, error);
+			}
+
+			ui.add_space(tokens::SPACE_SM);
+			ui.horizontal(|ui| {
+				if ui.button(i18n::tr_key(ctx, "timeline.seq_cancel")).clicked() {
+					dialog.open = false;
+				}
+				if ui
+					.add_enabled(validation_error.is_none(), egui::Button::new(i18n::tr_key(ctx, "timeline.seq_choose_folder")))
+					.clicked()
+				{
+					cx.stores.portfolio.export_sequence = Some(SequenceExportRequest {
+						document_id,
+						clip_name: clip.name.clone(),
+						format: dialog.format,
+						start_frame: dialog.start_frame,
+						end_frame: dialog.end_frame,
+						scale: dialog.scale,
+						transparent_background: dialog.transparent_background,
+						fps,
+						width: dialog.width,
+						height: dialog.height,
+					});
+					dialog.open = false;
+				}
+			});
+		});
+
+	if !open {
+		dialog.open = false;
+	}
 }
 
 fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout, current_tick: u64, clip: &ClipPanelDetail) {
@@ -952,6 +1124,46 @@ mod tests {
 		h.step();
 		assert!(h.state().stores.portfolio.export_g2da.is_none());
 		assert!(h.state().commands.is_empty());
+	}
+
+	#[test]
+	fn sequence_export_dialog_emits_configured_request_and_supports_cancel() {
+		let mut h = harness();
+		h.step();
+
+		// Open dialog and cancel -> no request emitted
+		h.get_by_label("Export Sequence…").click();
+		h.run();
+		h.get_by_label("Cancel").click();
+		h.run();
+		assert!(h.state().stores.portfolio.export_sequence.is_none());
+
+		// Re-open, switch to SVG Sequence, click 2x scale, uncheck transparent background, and confirm
+		h.get_by_label("Export Sequence…").click();
+		h.run();
+		h.get_by_label("SVG Sequence").click();
+		h.run();
+		h.get_by_label("2x").click();
+		h.run();
+		h.get_by_label("Transparent background").click();
+		h.run();
+		h.get_by_label("Choose Folder & Export…").click();
+		h.run();
+
+		let request = h.state_mut().stores.portfolio.export_sequence.take().expect("sequence export request");
+		assert_eq!(request.document_id, DocumentId(1));
+		assert_eq!(request.clip_name, "swing");
+		assert_eq!(request.format, SequenceExportFormat::Svg);
+		assert_eq!(request.start_frame, 0);
+		assert_eq!(request.end_frame, 23);
+		assert!((request.scale - 2.0).abs() < 1e-6);
+		assert!(!request.transparent_background);
+		assert_eq!(request.fps, 24);
+		assert_eq!((request.width, request.height), (512, 512));
+
+		// Next frame must not re-emit
+		h.step();
+		assert!(h.state().stores.portfolio.export_sequence.is_none());
 	}
 
 	#[test]

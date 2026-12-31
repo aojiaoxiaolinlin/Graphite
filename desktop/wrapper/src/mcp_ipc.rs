@@ -569,6 +569,7 @@ impl DesktopWrapper {
 				let mut onion_contours = Vec::new();
 				let mut sockets = Vec::new();
 				let mut joints = Vec::new();
+				let mut ik_targets = Vec::new();
 				let mut active_slots = Vec::new();
 				for overlay in &overlays {
 					let path_ids: Vec<u64> = overlay.instance_path.iter().map(|id| id.0).collect();
@@ -596,6 +597,18 @@ impl DesktopWrapper {
 									"position": [position.x, position.y],
 								}));
 							}
+							AnimationOverlayElement::IkTarget {
+								tip_joint_id,
+								position,
+								effector_position,
+							} => {
+								ik_targets.push(serde_json::json!({
+									"instancePath": path_ids,
+									"tipJointId": tip_joint_id,
+									"position": [position.x, position.y],
+									"effectorPosition": [effector_position.x, effector_position.y],
+								}));
+							}
 							AnimationOverlayElement::ActiveSlot { id, corners } => {
 								active_slots.push(serde_json::json!({
 									"instancePath": path_ids,
@@ -616,6 +629,7 @@ impl DesktopWrapper {
 					"onionContours": onion_contours,
 					"sockets": sockets,
 					"joints": joints,
+					"ikTargets": ik_targets,
 					"activeSlots": active_slots,
 				});
 				Ok((IpcDispatchOutcome::Immediate(summary), messages))

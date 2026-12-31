@@ -1,7 +1,7 @@
 use super::{UiBackend, UiCommand, UiError, UiEvent};
 use crate::data_transfer::TransferTarget;
 use crate::wrapper::WgpuContext;
-use crate::wrapper::messages::DesktopWrapperMessage;
+use crate::wrapper::messages::{DesktopWrapperMessage, SequenceExportConfig, SequenceFormat};
 use graphite_desktop_ui_egui as egui;
 
 #[derive(Clone)]
@@ -41,6 +41,23 @@ impl UiBackend for Ui {
 			egui::UiEvent::ImeArea(area) => UiEvent::ImeArea(area),
 			egui::UiEvent::LocaleChanged(locale) => UiEvent::LocaleChanged(locale.code().to_string()),
 			egui::UiEvent::ExportG2da(document_id) => UiEvent::Message(DesktopWrapperMessage::ExportG2da { document_id }),
+			egui::UiEvent::ExportSequence(request) => UiEvent::Message(DesktopWrapperMessage::ExportSequence {
+				document_id: request.document_id,
+				config: SequenceExportConfig {
+					clip_name: request.clip_name,
+					format: match request.format {
+						egui::SequenceExportFormat::Png => SequenceFormat::Png,
+						egui::SequenceExportFormat::Svg => SequenceFormat::Svg,
+					},
+					start_frame: request.start_frame,
+					end_frame: request.end_frame,
+					scale: request.scale,
+					transparent_background: request.transparent_background,
+					fps: request.fps,
+					width: request.width,
+					height: request.height,
+				},
+			}),
 			egui::UiEvent::Message(message) => UiEvent::Message(DesktopWrapperMessage::FromUi(message)),
 			egui::UiEvent::Failure(error) => {
 				tracing::error!("UI failure: {error}");

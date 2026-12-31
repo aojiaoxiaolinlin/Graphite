@@ -328,6 +328,11 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 		{
 			return;
 		}
+		if let Some(request) = editor.stores.portfolio.export_sequence.take()
+			&& events.send(UiEvent::ExportSequence(request)).is_err()
+		{
+			return;
+		}
 		if let Some((focused, answered_presses)) = focus_report
 			&& events.send(UiEvent::TextFieldFocus { focused, answered_presses }).is_err()
 		{

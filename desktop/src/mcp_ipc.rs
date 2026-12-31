@@ -69,6 +69,19 @@ pub(crate) fn export_g2da(runtime: &tokio::runtime::Handle, job: Box<ExportJob>,
 	});
 }
 
+/// Offline PNG/SVG sequence rendering owns a document snapshot and runs off the UI event loop.
+pub(crate) fn export_sequence(
+	runtime: &tokio::runtime::Handle,
+	job: Box<crate::wrapper::messages::SequenceExportJob>,
+	reply: oneshot::Sender<Result<Value, IpcError>>,
+) {
+	let handle = runtime.clone();
+	runtime.spawn_blocking(move || {
+		let result = handle.block_on(job.run()).map_err(IpcError::from);
+		let _ = reply.send(result);
+	});
+}
+
 /// Incoming request queued from the async socket listener onto the desktop main thread.
 pub(crate) struct McpIpcRequest {
 	pub(crate) method: String,
