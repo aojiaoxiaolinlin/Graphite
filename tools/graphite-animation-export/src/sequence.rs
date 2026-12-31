@@ -6,8 +6,8 @@
 
 use crate::Result;
 use crate::project;
-use animation_asset::{Asset, AssetCodec, Binary, FillRule, Segment, Value};
-use animation_player::{Frame, Layer, Player};
+use animation_asset::{Asset, FillRule, Segment, Value};
+use animation_player::{Frame, Player};
 use document_format::animation::Animation;
 use graphene_cli::OpenedDocument;
 use resvg::{tiny_skia::Pixmap, usvg};
@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn one() -> u32 {
+	1
+}
 
 pub const MAX_SCALE: f32 = 16.0;
 pub const MIN_SCALE: f32 = 0.1;
@@ -47,7 +51,13 @@ pub struct SequenceExportOptions {
 	pub height: u32,
 	pub x: i32,
 	pub y: i32,
+	/// Source frames per second, expressed as fps / fps_denominator.
 	pub fps: u32,
+	#[serde(default = "one")]
+	pub fps_denominator: u32,
+	/// Stride in source frames, anchored at start_frame. File names keep source indices.
+	#[serde(default = "one")]
+	pub step: u32,
 	pub background_color: [u8; 4],
 	pub looping: bool,
 	#[serde(default)]
@@ -68,6 +78,8 @@ impl SequenceExportOptions {
 			x: 0,
 			y: 0,
 			fps: 24,
+			fps_denominator: 1,
+			step: 1,
 			background_color: [255, 255, 255, 255],
 			looping: false,
 			parameters: Vec::new(),
@@ -99,7 +111,10 @@ impl SequenceExportOptions {
 				self.start_frame, self.end_frame
 			));
 		}
-		if self.fps == 0 {
+		if self.step == 0 {
+			return Err("Frame step must be at least one.".into());
+		}
+		if self.fps == 0 || self.fps_denominator == 0 {
 			return Err("Invalid frame rate: FPS must be greater than zero.".into());
 		}
 		self.output_dimensions()
@@ -124,21 +139,21 @@ fn paint(svg: &mut String, property: &str, [r, g, b, a]: [u8; 4]) -> std::fmt::R
 }
 
 pub fn render_frame_svg(frame: &Frame, options: &SequenceExportOptions, out_width: u32, out_height: u32) -> Result<String> {
-	let SequenceExportOptions {
-		width,
-		height,
-		x,
-		y,
-		transparent_background,
-		background_color,
-		..
-	} = *options;
+	render_view(
+		frame,
+		[options.x.into(), options.y.into(), options.width.into(), options.height.into()],
+		out_width,
+		out_height,
+		(!options.transparent_background).then_some(options.background_color),
+	)
+}
+
+pub(crate) fn render_view(frame: &Frame, [x, y, width, height]: [f64; 4], out_width: u32, out_height: u32, background: Option<[u8; 4]>) -> Result<String> {
 	let mut svg = format!(
 		r#"<svg xmlns="http://www.w3.org/2000/svg" width="{out_width}" height="{out_height}" viewBox="{x} {y} {width} {height}">
 "#
 	);
-	if !transparent_background {
-		let [r, g, b, a] = background_color;
+	if let Some([r, g, b, a]) = background {
 		writeln!(
 			svg,
 			r##"<rect x="{x}" y="{y}" width="{width}" height="{height}" fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{}"/>"##,
@@ -188,10 +203,14 @@ pub fn render_frame_svg(frame: &Frame, options: &SequenceExportOptions, out_widt
 }
 
 pub fn render_svg_to_png(svg: &str, width: u32, height: u32) -> Result<Vec<u8>> {
+	Ok(rasterize(svg, width, height)?.encode_png()?)
+}
+
+pub(crate) fn rasterize(svg: &str, width: u32, height: u32) -> Result<Pixmap> {
 	let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &usvg::Resolvers::default())?;
 	let mut pixmap = Pixmap::new(width, height).ok_or("invalid raster dimensions")?;
 	resvg::render(&tree, Default::default(), &mut pixmap.as_mut());
-	Ok(pixmap.encode_png()?)
+	Ok(pixmap)
 }
 
 pub fn validate_output_dir(output_dir: &Path) -> std::result::Result<(), String> {
@@ -221,14 +240,17 @@ pub fn export_asset_sequence(asset: Asset, output_dir: &Path, options: &Sequence
 		.ok_or_else(|| format!("missing root definition '{}'", compiled.root))?;
 	let clip = root.clips.iter().find(|c| c.name == options.clip).ok_or_else(|| format!("unknown root clip '{}'", options.clip))?;
 
-	let rate = u64::from(compiled.ticks_per_second);
-	let fps = u64::from(options.fps);
+	// Each product has at most three u32 factors. Divide once per absolute frame,
+	// never accumulating a rounded step or rounding the first sample to a grid.
+	let ticks = u128::from(compiled.ticks_per_second) * u128::from(options.fps_denominator);
+	let fps = u128::from(options.fps);
+	let duration = u128::from(clip.duration) * fps;
 	if !options.looping {
-		let max_frame = (u64::from(clip.duration) * fps / rate) as u32;
-		if options.end_frame > max_frame {
+		let max_frame = duration / ticks;
+		if u128::from(options.end_frame) > max_frame {
 			return Err(format!(
-				"Invalid frame range: end frame ({}) exceeds clip '{}' length ({} frames at {} fps).",
-				options.end_frame, options.clip, max_frame, options.fps
+				"Invalid frame range: end frame ({}) exceeds clip '{}' length ({} frames at {}/{} fps).",
+				options.end_frame, options.clip, max_frame, options.fps, options.fps_denominator
 			)
 			.into());
 		}
@@ -243,13 +265,15 @@ pub fn export_asset_sequence(asset: Asset, output_dir: &Path, options: &Sequence
 	let staging = tempfile::tempdir_in(output_dir).map_err(|err| format!("Output directory '{}' is not writable: {err}", output_dir.display()))?;
 
 	let mut staged_names = Vec::new();
-	for frame_index in options.start_frame..=options.end_frame {
-		let elapsed = u64::from(frame_index) * rate;
+	let mut scratch = player.scratch();
+	for frame_index in (options.start_frame..=options.end_frame).step_by(options.step as usize) {
+		let mut elapsed = u128::from(frame_index) * ticks;
+		if options.looping {
+			elapsed %= duration;
+		}
 		let tick = (elapsed / fps) as f64 + (elapsed % fps) as f64 / f64::from(options.fps);
-		let mut layer = Layer::new(&options.clip, tick);
-		layer.looping = options.looping;
-		let frame = instance.blend(&[layer], 0)?;
-		let svg = render_frame_svg(&frame, options, out_width, out_height)?;
+		let frame = instance.sample_into(&options.clip, tick, &mut scratch)?;
+		let svg = render_frame_svg(frame, options, out_width, out_height)?;
 		let file_name = format!("frame-{frame_index:06}.{}", options.format.extension());
 		let staged_path = staging.path().join(&file_name);
 		match options.format {
@@ -294,12 +318,7 @@ fn resolve_project_clip_name(animation: &Animation, asset: &Asset, requested: &s
 	if root.clips.iter().any(|c| c.name == requested) {
 		return requested.to_string();
 	}
-	let matching_suffixes: Vec<String> = animation
-		.clips
-		.iter()
-		.filter(|(_, clip)| clip.name == requested)
-		.map(|(id, _)| format!("/{}", id.0))
-		.collect();
+	let matching_suffixes: Vec<String> = animation.clips.iter().filter(|(_, clip)| clip.name == requested).map(|(id, _)| format!("/{}", id.0)).collect();
 	if !matching_suffixes.is_empty() {
 		let matching_root_clips: Vec<&str> = root
 			.clips
@@ -323,9 +342,7 @@ pub async fn export_project_sequence(animation: &Animation, doc: OpenedDocument,
 	options.validate_basic().map_err(std::io::Error::other)?;
 	validate_output_dir(output_dir).map_err(std::io::Error::other)?;
 
-	let player = Player::compile(project::build(animation, doc).await?)?;
-	let bytes = Binary::encode(player.asset())?;
-	let decoded = Binary::decode(&bytes)?;
+	let decoded = project::compiled_asset(animation, doc).await?;
 	let mut resolved = options.clone();
 	resolved.clip = resolve_project_clip_name(animation, &decoded, &options.clip);
 	export_asset_sequence(decoded, output_dir, &resolved)
