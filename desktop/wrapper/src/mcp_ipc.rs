@@ -575,6 +575,8 @@ impl DesktopWrapper {
 					let path_ids: Vec<u64> = overlay.instance_path.iter().map(|id| id.0).collect();
 					for elem in &overlay.elements {
 						match elem {
+							// IK drag handles are viewport controls, separate from the sampled joints in this summary.
+							AnimationOverlayElement::IkTarget { .. } => {}
 							AnimationOverlayElement::OnionContour { frame_offset, opacity, path } => {
 								onion_contours.push(serde_json::json!({
 									"instancePath": path_ids,

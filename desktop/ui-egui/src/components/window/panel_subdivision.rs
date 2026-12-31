@@ -42,7 +42,7 @@ fn css(state: WidgetState) -> PanelSubdivisionStyle {
 	PanelSubdivisionStyle {
 		min_height: MIN_SUBDIVISION_HEIGHT,
 		gutter: GUTTER,
-		gutter_frame: Frame::new().fill(if lit { COLOR_5_DULLGRAY } else { Color32::TRANSPARENT }).corner_radius(2),
+		gutter_frame: Frame::new().fill(if lit { tokens::FOCUS } else { Color32::TRANSPARENT }).corner_radius(2),
 		gutter_transition: 0.2,
 		gutter_transition_delay: if lit { HOVER_DELAY } else { 0. },
 	}
@@ -79,7 +79,7 @@ fn show(ui: &mut Ui, cx: &mut Cx, subdivision: &PanelLayoutSubdivision, rect: Re
 		PanelLayoutSubdivision::PanelGroup { id, state } => show_group(ui, cx, id.0, state, rect),
 		PanelLayoutSubdivision::Split { children } => {
 			let horizontal = split_path.len().is_multiple_of(2);
-			let split_id = Id::unique(("panel-split", split_path.as_slice()));
+			let split_id = Id::unique(("panel-split", cx.stores.portfolio.panel_layout.preset, split_path.as_slice()));
 			let overrides_id = split_id.with("overrides");
 			let mut overrides = take_state::<SizeOverrides>(ui, overrides_id).filter(|overrides| overrides.base.iter().eq(children.iter().map(|child| &child.size)));
 
@@ -545,7 +545,7 @@ mod tests {
 			.shapes
 			.iter()
 			.filter_map(|clipped| match &clipped.shape {
-				Shape::Rect(rect) if rect.fill == COLOR_3_DARKGRAY && rect.corner_radius.nw == 6 && rect.corner_radius.sw == 0 => Some(rect.rect),
+				Shape::Rect(rect) if rect.fill == tokens::SURFACE_PANEL && rect.corner_radius.nw == 6 && rect.corner_radius.sw == 0 => Some(rect.rect),
 				_ => None,
 			})
 			.collect();

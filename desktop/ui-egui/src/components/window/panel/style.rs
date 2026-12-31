@@ -4,8 +4,8 @@ use egui::class::{Classes, HasClasses};
 use egui::widget_style::{AtomLayoutStyle, StyleArgs, TextVisuals, WidgetState, WidgetStyle};
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Stroke, Ui, vec2};
 
-const TAB_BAR_HEIGHT: f32 = 28.;
-const TAB_PADDING: f32 = 8.;
+const TAB_BAR_HEIGHT: f32 = tokens::TOOLBAR_HEIGHT;
+const TAB_PADDING: f32 = tokens::SPACE_MD;
 const TAB_GAP: f32 = 1.;
 const TAB_GROUP_END_SPACE: f32 = 15.;
 const TAB_MIN_WIDTH: f32 = 120.;
@@ -36,14 +36,14 @@ pub(crate) fn style(args: &StyleArgs<'_>) -> PanelStyle {
 	let body = body_background(|class| args.classes.has_class(class)).unwrap_or(Color32::TRANSPARENT);
 	PanelStyle {
 		body: Frame::new().fill(body).corner_radius(CornerRadius { nw: 0, ne: 0, sw: RADIUS, se: RADIUS }),
-		docking_ghost: Frame::new().fill(with_alpha(COLOR_F_WHITE, 0.2)).corner_radius(6),
+		docking_ghost: Frame::new().fill(with_alpha(tokens::ACCENT_PRIMARY, 0.2)).corner_radius(tokens::RADIUS_LG),
 		docking_ghost_center_inset: 6.,
 		docking_ghost_transition: DOCKING_GHOST_TRANSITION,
 	}
 }
 
 fn body_background(has: impl Fn(&str) -> bool) -> Option<Color32> {
-	(!has(DOCUMENT_PANEL) || has(WELCOME_PANEL)).then_some(COLOR_3_DARKGRAY)
+	(!has(DOCUMENT_PANEL) || has(WELCOME_PANEL)).then_some(tokens::SURFACE_PANEL)
 }
 
 #[derive(Clone, Debug)]
@@ -65,14 +65,14 @@ pub(crate) fn tab_bar_style(_: &StyleArgs<'_>) -> TabBarStyle {
 		layout: AtomLayoutStyle {
 			align2: Some(Align2::LEFT_TOP),
 			min_size: vec2(0., TAB_BAR_HEIGHT),
-			frame: Frame::new().fill(COLOR_1_NEARBLACK).corner_radius(CornerRadius { nw: RADIUS, ne: RADIUS, sw: 0, se: 0 }),
+			frame: Frame::new().fill(tokens::SURFACE_WINDOW).corner_radius(CornerRadius { nw: RADIUS, ne: RADIUS, sw: 0, se: 0 }),
 			..Default::default()
 		},
 		tab_gap: TAB_GAP,
 		end_space: TAB_GROUP_END_SPACE,
-		divider: Stroke::new(1., COLOR_5_DULLGRAY),
+		divider: Stroke::new(tokens::BORDER_WIDTH, tokens::BORDER_SUBTLE),
 		divider_height: 16.,
-		insertion_mark: Stroke::new(3., COLOR_E_NEARWHITE),
+		insertion_mark: Stroke::new(3., tokens::FOCUS),
 		insertion_mark_inset: 4.,
 		insertion_mark_offset: -2.,
 	}
@@ -94,7 +94,7 @@ impl WidgetStyle for TabStyle {}
 
 pub(crate) fn tab_style(args: &StyleArgs<'_>) -> TabStyle {
 	let has = |class: &str| args.classes.has_class(class);
-	let (fill, radius, fillet_radius) = if has(ACTIVE) { (COLOR_3_DARKGRAY, 6, 8.) } else { (Color32::TRANSPARENT, 0, 0.) };
+	let (fill, radius, fillet_radius) = if has(ACTIVE) { (tokens::SURFACE_PANEL, RADIUS, 8.) } else { (Color32::TRANSPARENT, 0, 0.) };
 	let (min_width, max_width) = if has(MIN_WIDTHS) { (TAB_MIN_WIDTH, TAB_MAX_WIDTH) } else { (0., f32::INFINITY) };
 	TabStyle {
 		layout: AtomLayoutStyle {
@@ -107,9 +107,9 @@ pub(crate) fn tab_style(args: &StyleArgs<'_>) -> TabStyle {
 				.inner_margin(Margin::symmetric(TAB_PADDING as i8, 0)),
 			text_style: TextVisuals {
 				font_id: FONT,
-				color: COLOR_E_NEARWHITE,
+				color: if has(ACTIVE) { tokens::TEXT_PRIMARY } else { tokens::TEXT_MUTED },
 			},
-			image_tint: COLOR_E_NEARWHITE,
+			image_tint: tokens::TEXT_SECONDARY,
 		},
 		min_width,
 		max_width,
@@ -171,8 +171,8 @@ mod tests {
 	#[test]
 	fn only_the_body_of_a_document_panel_that_is_not_the_welcome_panel_has_no_background() {
 		let background = |classes: &[&str]| body_background(|class| classes.contains(&class));
-		assert_eq!(background(&[]), Some(COLOR_3_DARKGRAY));
+		assert_eq!(background(&[]), Some(tokens::SURFACE_PANEL));
 		assert_eq!(background(&[DOCUMENT_PANEL]), None);
-		assert_eq!(background(&[DOCUMENT_PANEL, WELCOME_PANEL]), Some(COLOR_3_DARKGRAY));
+		assert_eq!(background(&[DOCUMENT_PANEL, WELCOME_PANEL]), Some(tokens::SURFACE_PANEL));
 	}
 }

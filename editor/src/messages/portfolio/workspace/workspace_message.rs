@@ -1,4 +1,4 @@
-use crate::messages::portfolio::utility_types::{DockingSplitDirection, PanelGroupId, PanelType};
+use crate::messages::portfolio::utility_types::{DockingSplitDirection, PanelGroupId, PanelType, WorkspacePreset};
 use crate::messages::prelude::*;
 
 #[impl_message(Message, PortfolioMessage, Workspace)]
@@ -41,6 +41,9 @@ pub enum WorkspaceMessage {
 	ToggleInspectorOpen,
 	ToggleLayersPanelOpen,
 	UpdatePanelsLayout,
+	SwitchWorkspace {
+		preset: WorkspacePreset,
+	},
 	ResetWorkspaceLayout,
 	SetPanelGroupSizes {
 		/// Path of child indices from the root to the split node whose children's sizes are being set.

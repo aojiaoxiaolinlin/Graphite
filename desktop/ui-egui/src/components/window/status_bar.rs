@@ -35,7 +35,7 @@ pub(crate) fn style(_: &StyleArgs<'_>) -> StatusBarStyle {
 			..Default::default()
 		},
 		fade_width: FADE_WIDTH,
-		fade: COLOR_2_MILDBLACK,
+		fade: tokens::SURFACE_WINDOW,
 	}
 }
 
@@ -121,17 +121,19 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 
 	if let Some(locale_rect) = locale_rect {
 		let button_rect = locale_rect.shrink2(vec2(3., 3.));
+		let label = i18n::tr_key(ui.ctx(), "locale.switch_tooltip");
 		let response = ui
 			.interact(button_rect, ui.scope_id().with("locale-switcher"), Sense::click())
-			.on_hover_tooltip(|| TooltipContent::new(i18n::tr_key(ui.ctx(), "locale.switch_tooltip"), "", &None));
-		let fill = if response.hovered() { COLOR_4_DIMGRAY } else { COLOR_3_DARKGRAY };
+			.on_hover_tooltip(|| TooltipContent::new(label, "", &None));
+		response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+		let fill = if response.hovered() { tokens::SURFACE_ROW_HOVER } else { tokens::SURFACE_TOOLBAR };
 		ui.painter().rect_filled(button_rect, CornerRadius::same(2), fill);
 		ui.painter().text(
 			button_rect.center(),
 			Align2::CENTER_CENTER,
 			cx.stores.i18n.locale().short_label(),
-			FontId::proportional(11.),
-			if response.hovered() { COLOR_F_WHITE } else { COLOR_E_NEARWHITE },
+			FontId::proportional(tokens::FONT_SM),
+			if response.hovered() { tokens::TEXT_PRIMARY } else { tokens::TEXT_SECONDARY },
 		);
 		if response.clicked() {
 			let next = cx.stores.i18n.toggle();

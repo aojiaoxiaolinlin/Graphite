@@ -13,7 +13,8 @@ use graphite_editor::messages::input_mapper::utility_types::misc::ActionShortcut
 use graphite_editor::messages::layout::utility_types::layout_widget::LayoutTarget;
 use graphite_wasm_wrapper::EditorCommand;
 
-const HEIGHT: f32 = 28.;
+const HEIGHT: f32 = tokens::TOOLBAR_HEIGHT;
+const DRAG_WIDTH: f32 = 48.;
 const WINDOWS_HOVER: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2d);
 const WINDOWS_CLOSE_HOVER: Color32 = Color32::from_rgb(0xc4, 0x2b, 0x1c);
 
@@ -194,7 +195,9 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 		};
 		let natural_width = widget_layout::natural_row_width(ui, &cx.stores.menu_bar_layout, span);
 		let buttons_width = atoms::natural_size(ui, window_buttons(&style.layout, rect.height(), &button_widths)).x;
-		let menus = rect.with_max_x((rect.max.x - buttons_width).max(rect.min.x));
+		// Leave a draggable strip even when localized menus need to scroll.
+		let drag_width = if is_fullscreen { 0. } else { DRAG_WIDTH };
+		let menus = rect.with_max_x((rect.max.x - buttons_width - drag_width).max(rect.min.x));
 		menu_width = natural_width.min(menus.width());
 
 		// The menus scroll sideways in a window too narrow to fit them beside the window buttons

@@ -328,7 +328,8 @@ impl MessageHandler<WorkspaceMessage, WorkspaceMessageContext> for WorkspaceMess
 				responses.add(FrontendMessage::UpdateWorkspacePanelLayout { panel_layout });
 				responses.add(PersistentStateMessage::WriteState);
 			}
-			WorkspaceMessage::ResetWorkspaceLayout => {
+			WorkspaceMessage::SwitchWorkspace { preset } if preset == self.panel_layout.preset => return,
+			WorkspaceMessage::SwitchWorkspace { .. } | WorkspaceMessage::ResetWorkspaceLayout => {
 				// Destroy layouts for all currently visible non-document panels
 				for &panel_type in PanelType::non_document_panels() {
 					if self.panel_layout.is_panel_present(panel_type) {
@@ -336,18 +337,22 @@ impl MessageHandler<WorkspaceMessage, WorkspaceMessageContext> for WorkspaceMess
 					}
 				}
 
-				// Replace layout with the default and recalculate sizes
-				self.panel_layout = WorkspacePanelLayout::default();
-				self.panel_layout.recalculate_default_sizes();
+				if let WorkspaceMessage::SwitchWorkspace { preset } = message {
+					self.panel_layout.switch_preset(preset);
+				} else {
+					self.panel_layout.reset_preset();
+				}
+				responses.add(WorkspaceMessage::UpdatePanelsLayout);
 
-				// Refresh all visible panels since the layout has been completely replaced
+				// Remount the active tabs without selecting a document or changing its animation view.
 				for group_id in self.panel_layout.root.all_group_ids() {
-					if let Some(panel_type) = self.panel_layout.panel_group(group_id).and_then(|g| g.active_panel_type()) {
+					if let Some(panel_type) = self.panel_layout.panel_group(group_id).and_then(|g| g.active_panel_type())
+						&& (!self.panel_layout.focus_document || matches!(panel_type, PanelType::Document | PanelType::Welcome))
+					{
 						Self::refresh_panel_content(panel_type, has_active_document, has_no_documents, responses);
 					}
 				}
 
-				responses.add(WorkspaceMessage::UpdatePanelsLayout);
 				responses.add(MenuBarMessage::SendLayout);
 			}
 			WorkspaceMessage::SetPanelGroupSizes { split_path, sizes } => {
@@ -484,7 +489,150 @@ impl WorkspaceMessageHandler {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::messages::portfolio::utility_types::DockingSplitDirection;
+	use crate::messages::portfolio::utility_types::{DockingSplitDirection, PanelGroupId, WorkspacePreset};
+	use crate::test_utils::EditorTestUtils;
+
+	#[test]
+	fn reopening_the_timeline_restores_its_full_width_and_resized_height() {
+		let mut handler = WorkspaceMessageHandler::default();
+		let mut send = |message| {
+			let context = WorkspaceMessageContext {
+				has_active_document: true,
+				has_no_documents: false,
+			};
+			handler.process_message(message, &mut VecDeque::new(), context);
+		};
+		send(WorkspaceMessage::SwitchWorkspace { preset: WorkspacePreset::Animation });
+		send(WorkspaceMessage::SetPanelGroupSizes {
+			split_path: vec![0],
+			sizes: vec![0.6, 0.4],
+		});
+		send(WorkspaceMessage::ToggleTimelinePanelOpen);
+		send(WorkspaceMessage::SwitchWorkspace { preset: WorkspacePreset::Drawing });
+		send(WorkspaceMessage::SwitchWorkspace { preset: WorkspacePreset::Animation });
+		send(WorkspaceMessage::ToggleTimelinePanelOpen);
+		let PanelLayoutSubdivision::Split { children } = &handler.panel_layout.root else { panic!() };
+		assert_eq!(children.len(), 1);
+		let PanelLayoutSubdivision::Split { children } = &children[0].subdivision else { panic!() };
+		assert_eq!(children.len(), 2);
+		assert!(children[0].subdivision.contains_document());
+		assert!(children[0].subdivision.find_panel(PanelType::Symbols).is_some());
+		assert_eq!(children[1].size, 0.4);
+		assert!(children[1].subdivision.find_panel(PanelType::Timeline).is_some());
+	}
+
+	#[tokio::test]
+	async fn legacy_docks_and_preset_customizations_survive_restart_and_reset() {
+		let legacy = serde_json::json!({
+			"documents": [],
+			"workspace_layout": {
+				"root": {"Split": {"children": [
+					{"size": 0.35, "subdivision": {"PanelGroup": {"id": 7, "state": {"tabs": ["Properties", "History"], "active_tab_index": 1}}}},
+					{"size": 0.65, "subdivision": {"PanelGroup": {"id": 9, "state": {"tabs": ["Document"], "active_tab_index": 0}}}}
+				]}},
+				"next_group_id": 14,
+				"saved_positions": [{"panel_type":"Layers", "group_id":7, "tab_index":1}],
+				"focus_document": true
+			}
+		});
+		let mut editor = EditorTestUtils::create();
+		editor.dispatch(PersistentStateMessage::LoadState {
+			state: serde_json::from_value(legacy).unwrap(),
+		});
+		let drawing = editor.portfolio_message_handler().workspace.panel_layout.clone();
+		assert_eq!(drawing.preset, WorkspacePreset::Drawing);
+		assert!(drawing.is_panel_visible(PanelType::History));
+		let switch = |preset| WorkspaceMessage::SwitchWorkspace { preset };
+		editor.dispatch(switch(WorkspacePreset::Animation));
+		let animation = &editor.portfolio_message_handler().workspace.panel_layout;
+		assert!(!animation.focus_document);
+		assert!(animation.is_panel_visible(PanelType::Symbols) && animation.is_panel_visible(PanelType::Timeline));
+		let group = animation.find_panel(PanelType::Symbols).unwrap();
+		editor.dispatch(WorkspaceMessage::SetPanelGroupActiveTab { group, tab_index: 1 });
+		editor.dispatch(WorkspaceMessage::SetPanelGroupSizes {
+			split_path: vec![0],
+			sizes: vec![0.6, 0.4],
+		});
+		let saved = editor.portfolio_message_handler().persisted_state_snapshot();
+		let mut reopened = EditorTestUtils::create();
+		reopened.dispatch(PersistentStateMessage::LoadState {
+			state: serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap(),
+		});
+		assert_eq!(reopened.portfolio_message_handler().persisted_state_snapshot().workspace_layout, saved.workspace_layout);
+		for _ in 0..3 {
+			let messages = reopened.dispatch(switch(WorkspacePreset::Drawing));
+			assert!(
+				messages
+					.iter()
+					.any(|msg| matches!(msg, FrontendMessage::UpdateWorkspacePanelLayout { panel_layout } if panel_layout.focus_document && !panel_layout.is_panel_present(PanelType::History)))
+			);
+			assert_eq!(reopened.portfolio_message_handler().workspace.panel_layout.root, drawing.root);
+			reopened.dispatch(switch(WorkspacePreset::Animation));
+			assert_eq!(reopened.portfolio_message_handler().persisted_state_snapshot().workspace_layout, saved.workspace_layout);
+		}
+		reopened.dispatch(WorkspaceMessage::ResetWorkspaceLayout);
+		assert!(reopened.portfolio_message_handler().workspace.panel_layout.is_panel_visible(PanelType::Symbols));
+		reopened.dispatch(switch(WorkspacePreset::Drawing));
+		reopened.dispatch(WorkspaceMessage::ToggleFocusDocument);
+		reopened.dispatch(WorkspaceMessage::ToggleLayersPanelOpen);
+		let layout = &mut reopened.portfolio_message_handler_mut().workspace.panel_layout;
+		assert_eq!(layout.panel_group(PanelGroupId(7)).unwrap().tabs, [PanelType::Inspector, PanelType::Layers, PanelType::History]);
+		assert_eq!(layout.next_id(), PanelGroupId(14));
+	}
+
+	#[tokio::test]
+	async fn switching_and_resizing_preserves_the_swing_editor_view() {
+		use crate::messages::animation::view::{AnimationViewOptions, SymbolEditPath};
+		use document_format::animation::{ClipId, DefinitionId, InstanceId};
+		let mut editor = EditorTestUtils::create();
+		editor.dispatch(PortfolioMessage::OpenLegacyDocumentFile {
+			document_name: None,
+			document_path: None,
+			document_serialized_content: include_str!("../document/storage_tests/fixtures/swing.graphite").into(),
+		});
+		let document_id = editor.portfolio_message_handler().active_document_id().unwrap();
+		editor.draw_rect(20., 30., 100., 125.).await;
+		let selection = editor.active_document().network_interface.selected_nodes();
+		assert!(!selection.0.is_empty());
+		let ptz = &mut editor.active_document_mut().document_ptz;
+		ptz.pan = glam::DVec2::new(55., -13.);
+		ptz.set_zoom(1.75);
+		ptz.set_tilt(0.25);
+		ptz.flip = true;
+		let ptz = *ptz;
+		let options = AnimationViewOptions {
+			clip_id: Some(ClipId(103)),
+			editing: Some(SymbolEditPath {
+				definition_id: DefinitionId(3),
+				instance_path: vec![InstanceId(11), InstanceId(20), InstanceId(30)],
+			}),
+			..Default::default()
+		};
+		editor.dispatch(AnimationMessage::SetView {
+			document_id,
+			options: options.clone(),
+		});
+		editor.dispatch(AnimationMessage::SetTick { tick: 12_000 });
+		let revision = editor.active_document().current_hash();
+		for (preset, height) in [(WorkspacePreset::Animation, 450.), (WorkspacePreset::Drawing, 700.)] {
+			editor.dispatch(WorkspaceMessage::SwitchWorkspace { preset });
+			editor.dispatch(ViewportMessage::Update {
+				x: 30.,
+				y: 90.,
+				width: 900.,
+				height,
+				scale: 1.5,
+				inset: (16., 16.),
+			});
+			let doc = editor.active_document();
+			assert_eq!(doc.document_ptz, ptz);
+			assert_eq!(doc.network_interface.selected_nodes(), selection);
+			assert_eq!(doc.current_hash(), revision);
+			let animation = &editor.editor.dispatcher.message_handlers.animation_message_handler;
+			assert_eq!(animation.view_options(document_id), options);
+			assert_eq!(animation.playback_position(Some(document_id), doc.animation.timebase).tick, 12_000);
+		}
+	}
 
 	#[test]
 	fn splitting_a_tab_out_of_a_group_refreshes_the_tab_left_active_there() {

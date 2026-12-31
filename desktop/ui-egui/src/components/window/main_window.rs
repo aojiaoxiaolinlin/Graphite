@@ -1,4 +1,5 @@
 pub(crate) mod release_candidate_expiry;
+mod workspace_bar;
 
 use super::{panel_subdivision, status_bar, title_bar};
 use crate::components::editor::{self, Cx};
@@ -28,7 +29,7 @@ pub(crate) fn style(_: &StyleArgs<'_>) -> MainWindowStyle {
 			align2: Some(Align2::LEFT_TOP),
 			..Default::default()
 		},
-		background: COLOR_2_MILDBLACK,
+		background: tokens::SURFACE_WINDOW,
 	}
 }
 
@@ -84,7 +85,11 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 	if title_bar_height > 0. {
 		title_bar::show(&mut ui.new_child(UiBuilder::new().max_rect(title_bar_rect)), cx);
 	}
-	panel_subdivision::show_root(&mut ui.new_child(UiBuilder::new().max_rect(workspace)), cx);
+	let bar = workspace_bar::show(&mut ui.new_child(UiBuilder::new().id_salt("workspace-bar").max_rect(workspace)), cx);
+	let panels = workspace.with_min_y((bar.bottom() + tokens::BORDER_WIDTH).min(workspace.bottom()));
+	if panels.is_positive() {
+		panel_subdivision::show_root(&mut ui.new_child(UiBuilder::new().max_rect(panels)), cx);
+	}
 	status_bar::show(&mut ui.new_child(UiBuilder::new().max_rect(status_bar_rect)), cx);
 	context_menu::show(ui, cx);
 
