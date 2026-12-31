@@ -1,4 +1,4 @@
-//! Phase 0 draft catalog. Keep tools/list limited to executable tools until the backends land.
+//! Animation tools for headless sessions and live desktop documents.
 //! AnimationRequest::parse is shared with desktop IPC. Timeline IDs use native project integers,
 //! symbol and layer IDs use the editor's decimal strings.
 
@@ -135,7 +135,7 @@ pub fn animation_tools() -> Vec<ToolDefinition> {
 		},
 		ToolDefinition {
 			name: "propose_inbetween",
-			description: "Create a candidate for a slot at startTick < tick < endTick in one undo step. Keep the source exposure until acceptance.",
+			description: "Preview a slot at startTick < tick < endTick. Returns a comparison PNG and an accept payload for edit_timeline. Submit it with a new requestId to replace one frame in one undo step.",
 			input_schema: write(
 				&["clipId", "slot", "startTick", "tick", "endTick"],
 				json!({
@@ -152,7 +152,7 @@ mod tests {
 	use crate::schema::AnimationRequest;
 
 	#[test]
-	fn seven_draft_schemas_match_typed_reads_and_single_undo_writes() {
+	fn seven_schemas_match_typed_reads_and_single_undo_writes() {
 		let cases = [
 			("read_symbols", json!({}), false),
 			("read_timeline", json!({}), false),
@@ -169,6 +169,7 @@ mod tests {
 		let tools = animation_tools();
 		assert_eq!(tools.len(), cases.len());
 		for (name, mut args, write) in cases {
+			assert!(crate::animation::is_tool(name));
 			let schema = &tools.iter().find(|tool| tool.name == name).unwrap().input_schema;
 			assert_eq!(schema["type"], "object");
 			assert_eq!(schema["additionalProperties"], false);

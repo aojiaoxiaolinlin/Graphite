@@ -14,10 +14,16 @@ description = "Standard stdio MCP Server exposing Graphite's headless vector doc
 workspace = true
 
 [dependencies]
+ab_glyph = "0.2"
+animation-asset = { path = "../../animation-runtime/animation-asset" }
+animation-player = { path = "../../animation-runtime/animation-player" }
 base64 = { workspace = true }
 glam = { workspace = true }
 graph-craft = { workspace = true }
+graphene-cli = { path = "../../node-graph/graphene-cli" }
+graphite-animation-export = { path = "../graphite-animation-export" }
 graphite-editor = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tiny-skia = "0.12"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

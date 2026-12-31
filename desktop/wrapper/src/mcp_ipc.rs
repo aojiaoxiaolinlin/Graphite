@@ -16,6 +16,9 @@ use graphite_editor::selection::{
 	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DocumentSnapshot, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers,
 	MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, SelectionError, WriteOutcome,
 };
+pub use graphite_mcp::animation::ExportJob;
+use graphite_mcp::animation::{self, Response};
+pub use graphite_mcp::engine::selection_error_code;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -27,10 +30,15 @@ pub struct IpcError {
 	pub message: String,
 }
 
-/// Phase 0 wire validation for the future animation dispatcher. Writes use the existing
-/// WaitOutcome path and selection errors (including Busy and StaleDocument).
+/// Use the same typed validation for direct IPC callers and stdio sessions.
 pub fn parse_animation_request(method: &str, params: Value) -> Result<AnimationRequest, IpcError> {
 	AnimationRequest::parse(method, params).map_err(IpcError::invalid_params)
+}
+
+impl From<graphite_mcp::engine::EngineError> for IpcError {
+	fn from(error: graphite_mcp::engine::EngineError) -> Self {
+		Self::new(error.code.as_deref().unwrap_or("InternalError"), error.message)
+	}
 }
 
 impl IpcError {
@@ -53,48 +61,6 @@ impl IpcError {
 	}
 }
 
-pub fn selection_error_code(err: &SelectionError) -> &'static str {
-	match err {
-		SelectionError::NoDocument => "NoDocument",
-		SelectionError::NestedNetwork => "NestedNetwork",
-		SelectionError::Busy => "Busy",
-		SelectionError::StaleDocument => "StaleDocument",
-		SelectionError::InvalidTargets => "InvalidTargets",
-		SelectionError::InvalidGroupName => "InvalidGroupName",
-		SelectionError::InvalidGroupLayers => "InvalidGroupLayers",
-		SelectionError::InvalidColor => "InvalidColor",
-		SelectionError::NotSelected(_) => "NotSelected",
-		SelectionError::NotFound(_) => "NotFound",
-		SelectionError::Locked(_) => "Locked",
-		SelectionError::UnsupportedFill(_) => "UnsupportedFill",
-		SelectionError::EmptyEdit => "EmptyEdit",
-		SelectionError::InvalidStroke => "InvalidStroke",
-		SelectionError::UnsupportedStroke(_) => "UnsupportedStroke",
-		SelectionError::GeometryPending => "GeometryPending",
-		SelectionError::UnsupportedTransform(_) => "UnsupportedTransform",
-		SelectionError::InvalidTransform => "InvalidTransform",
-		SelectionError::InvalidShapes => "InvalidShapes",
-		SelectionError::InvalidGeometry(_) => "InvalidGeometry",
-		SelectionError::InvalidArtboard => "InvalidArtboard",
-		SelectionError::UnsupportedPath(_) => "UnsupportedPath",
-		SelectionError::EmptyLayerEdit(_) => "EmptyLayerEdit",
-		SelectionError::InvalidPathEdit(_) => "InvalidPathEdit",
-		SelectionError::InvalidParent => "InvalidParent",
-		SelectionError::InvalidMove => "InvalidMove",
-		SelectionError::InvalidRequestId => "InvalidRequestId",
-		SelectionError::InvalidReference(_) => "InvalidReference",
-		SelectionError::InvalidExportBounds => "InvalidExportBounds",
-		SelectionError::InvalidGradient => "InvalidGradient",
-		SelectionError::InvalidOpacity => "InvalidOpacity",
-		SelectionError::UnsupportedOpacity(_) => "UnsupportedOpacity",
-		SelectionError::InvalidBlendMode(_) => "InvalidBlendMode",
-		SelectionError::UnsupportedBlendMode(_) => "UnsupportedBlendMode",
-		SelectionError::InvalidBooleanLayers => "InvalidBooleanLayers",
-		SelectionError::InvalidParameter(_) => "InvalidParameter",
-		SelectionError::InvalidSymbol(_) => "InvalidSymbol",
-	}
-}
-
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DragTool {
@@ -114,6 +80,7 @@ pub enum PointerActionKind {
 }
 
 pub enum IpcDispatchOutcome {
+	ExportG2da(Box<ExportJob>),
 	/// Completed synchronously with JSON result (plus any frontend messages for the desktop UI).
 	Immediate(Value),
 	/// Wait until the active document changes from `previous` and finishes initial geometry evaluation.
@@ -228,6 +195,14 @@ impl DesktopWrapper {
 		let wrap_err = |e: IpcError| (e, Vec::new());
 
 		match method {
+			method if animation::is_tool(method) => {
+				let request = parse_animation_request(method, params).map_err(wrap_err)?;
+				match animation::dispatch(&mut self.editor, request).map_err(|error| wrap_err(error.into()))? {
+					Response::Read(value) => Ok((IpcDispatchOutcome::Immediate(value), Vec::new())),
+					Response::Write(messages, outcome) => Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages)),
+					Response::Export(job) => Ok((IpcDispatchOutcome::ExportG2da(job), Vec::new())),
+				}
+			}
 			"new_document" => {
 				#[derive(Default, Deserialize)]
 				#[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -250,14 +225,14 @@ impl DesktopWrapper {
 					path: PathBuf,
 				}
 				let args: Args = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for open_document: {e}"))))?;
-				let content = std::fs::read(&args.path).map_err(|e| wrap_err(IpcError::new("IoError", format!("Failed to read {}: {e}", args.path.display()))))?;
+				let open = graphite_mcp::engine::open_document_message(&args.path).map_err(|error| wrap_err(error.into()))?;
 				let previous = self.editor.active_document().map(|(id, _)| id);
-				let messages = self.editor.handle_message(PortfolioMessage::OpenDocumentFile {
-					document_name: args.path.file_stem().map(|name| name.to_string_lossy().into_owned()),
-					document_path: None,
-					content,
-					fresh_identity: true,
-				});
+				let messages = self.editor.handle_message(open);
+				for message in &messages {
+					if let FrontendMessage::DisplayDialog { title, .. } = message {
+						return Err((IpcError::new("InvalidDocument", title.to_string()), messages));
+					}
+				}
 				Ok((IpcDispatchOutcome::WaitOpen { previous }, messages))
 			}
 			"save_document" => {
@@ -369,7 +344,9 @@ impl DesktopWrapper {
 				if !self.editor.active_document().is_some_and(|(_, doc)| doc.can_undo()) {
 					return Err(wrap_err(IpcError::new("NothingToUndo", "Nothing to undo")));
 				}
-				let messages = self.editor.handle_message(DocumentMessage::Undo);
+				// Restoring attributes can bypass the tab-list update which normally refreshes the view.
+				let mut messages = self.editor.handle_message(DocumentMessage::Undo);
+				messages.extend(self.editor.handle_message(AnimationMessage::RefreshView));
 				Ok((IpcDispatchOutcome::WaitSnapshot, messages))
 			}
 			"redo" => {
@@ -377,7 +354,8 @@ impl DesktopWrapper {
 				if !self.editor.active_document().is_some_and(|(_, doc)| doc.can_redo()) {
 					return Err(wrap_err(IpcError::new("NothingToRedo", "Nothing to redo")));
 				}
-				let messages = self.editor.handle_message(DocumentMessage::Redo);
+				let mut messages = self.editor.handle_message(DocumentMessage::Redo);
+				messages.extend(self.editor.handle_message(AnimationMessage::RefreshView));
 				Ok((IpcDispatchOutcome::WaitSnapshot, messages))
 			}
 			"select_layers" => {
