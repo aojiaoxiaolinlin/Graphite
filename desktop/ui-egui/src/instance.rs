@@ -167,6 +167,10 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 						ui_repaint = true;
 					}
 				}
+				UiCommand::UpdateAiWorkbench(snapshot) => {
+					editor.stores.ai_workbench.update_snapshot(snapshot);
+					ui_repaint = true;
+				}
 				UiCommand::Refresh => ui_repaint = true,
 				UiCommand::Message(messages) => {
 					#[cfg(feature = "interaction-bench")]
@@ -332,6 +336,11 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 			&& events.send(UiEvent::ExportSequence(request)).is_err()
 		{
 			return;
+		}
+		for action in editor.stores.ai_workbench.pending_actions.drain(..) {
+			if events.send(UiEvent::AiWorkbenchAction(action)).is_err() {
+				return;
+			}
 		}
 		if let Some((focused, answered_presses)) = focus_report
 			&& events.send(UiEvent::TextFieldFocus { focused, answered_presses }).is_err()

@@ -115,6 +115,8 @@ pub struct ActiveDocumentState {
 	pub storage_ready: bool,
 	pub can_undo: bool,
 	pub can_redo: bool,
+	pub history_len: usize,
+	pub transaction_active: bool,
 }
 
 impl DesktopWrapper {
@@ -122,6 +124,8 @@ impl DesktopWrapper {
 	pub fn active_document_state(&self) -> Option<ActiveDocumentState> {
 		let (document_id, doc) = self.editor.active_document()?;
 		let geometry_pending = self.editor.document_snapshot().map(|s| s.geometry_pending).unwrap_or(false);
+		let history_len = doc.storage().map(|s| s.session().history_len()).unwrap_or(0);
+		let transaction_active = format!("{:?}", doc.network_interface.transaction_status()) != "Finished";
 		Some(ActiveDocumentState {
 			document_id,
 			revision: doc.current_hash().to_string(),
@@ -129,6 +133,8 @@ impl DesktopWrapper {
 			storage_ready: doc.storage().is_some(),
 			can_undo: doc.can_undo(),
 			can_redo: doc.can_redo(),
+			history_len,
+			transaction_active,
 		})
 	}
 

@@ -17,6 +17,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, DndAction, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::WindowId;
 
+use crate::ai_workbench::{self, AiWorkbenchHost};
 use crate::data_transfer::{self, TransferReads, TransferTarget};
 use crate::dirs;
 use crate::event::{AppEvent, AppEventScheduler};
@@ -27,7 +28,7 @@ use crate::persist;
 use crate::preferences;
 use crate::render::{RenderError, RenderState, ViewportBounds};
 use crate::spawner::TokioSpawner;
-use crate::ui::{InputEvent, Ui, UiBackend, UiCommand};
+use crate::ui::{AiWorkbenchAction, InputEvent, Ui, UiBackend, UiCommand};
 use crate::window::Window;
 use crate::wrapper::mcp_ipc::{IpcDispatchOutcome, IpcError};
 use crate::wrapper::messages::{DataTransfer, DesktopFrontendMessage, DesktopWrapperMessage, DocumentId, FrontendMessage, IngestAction, InputMessage, SaveFileDialogContext};
@@ -84,6 +85,7 @@ pub(crate) struct App {
 	launch_documents: Option<Vec<PathBuf>>,
 	async_runtime_handle: tokio::runtime::Handle,
 	mcp_ipc_handle: Option<McpIpcHandle>,
+	ai_workbench: AiWorkbenchHost,
 	pending_mcp_requests: VecDeque<McpIpcRequest>,
 	active_mcp_ipc: Option<PendingMcpIpc>,
 	viewport_frames_bound: u64,
@@ -96,9 +98,19 @@ pub(crate) struct App {
 	exit_reason: ExitReason,
 }
 
+struct McpActivityTrack {
+	method: String,
+	request_id: Option<String>,
+	params: serde_json::Value,
+	revision_before: Option<String>,
+	history_len_before: usize,
+	accepted_candidate_id: Option<String>,
+}
+
 struct PendingMcpIpc {
 	kind: PendingMcpKind,
-	reply: oneshot::Sender<Result<serde_json::Value, IpcError>>,
+	track: Option<McpActivityTrack>,
+	reply: Option<oneshot::Sender<Result<serde_json::Value, IpcError>>>,
 }
 
 enum PendingMcpKind {
@@ -256,6 +268,7 @@ impl App {
 			locale: preferences::read_locale(),
 			launch_documents: Some(launch_documents),
 			async_runtime_handle,
+			ai_workbench: AiWorkbenchHost::new(mcp_ipc_handle.as_ref().map(|handle| handle.socket_path().to_path_buf())),
 			mcp_ipc_handle,
 			pending_mcp_requests: VecDeque::new(),
 			active_mcp_ipc: None,
@@ -748,8 +761,10 @@ impl App {
 						let err_msg = format!("Failed to write {}: {error}", target_path.display());
 						let followups = self.desktop_wrapper.finish_ipc_save(Err(err_msg.clone()));
 						self.handle_desktop_frontend_messages(followups);
-						if let Some(pending) = self.active_mcp_ipc.take() {
-							let _ = pending.reply.send(Err(IpcError::new("IoError", err_msg)));
+						if let Some(pending) = self.active_mcp_ipc.take()
+							&& let Some(reply) = pending.reply
+						{
+							let _ = reply.send(Err(IpcError::new("IoError", err_msg)));
 						}
 					}
 				}
@@ -766,8 +781,10 @@ impl App {
 					.as_ref()
 					.and_then(|dest| write_file_atomically(dest, content).err().map(|error| format!("Failed to write {}: {error}", dest.display())));
 				if let Some(err_msg) = write_err {
-					if let Some(pending) = self.active_mcp_ipc.take() {
-						let _ = pending.reply.send(Err(IpcError::new("IoError", err_msg)));
+					if let Some(pending) = self.active_mcp_ipc.take()
+						&& let Some(reply) = pending.reply
+					{
+						let _ = reply.send(Err(IpcError::new("IoError", err_msg)));
 					}
 					return true;
 				}
@@ -846,12 +863,86 @@ impl App {
 					min_presented_frame,
 					sample_document_point: args.sample_document_point.map(DVec2::from),
 				},
-				reply: req.reply,
+				track: None,
+				reply: Some(req.reply),
 			});
 			self.frame_pacer.request_runtime_update();
 			self.poll_active_mcp_ipc();
 			return;
 		}
+		if req.method == "desktop_ai_workbench_state" {
+			self.sync_ai_workbench_document();
+			let snapshot = self.ai_workbench.snapshot();
+			let preview_flags: Vec<bool> = snapshot.candidates.iter().map(|c| c.preview_png.is_some()).collect();
+			let mut value = match serde_json::to_value(&snapshot) {
+				Ok(v) => v,
+				Err(e) => {
+					let _ = req.reply.send(Err(IpcError::new("InternalError", e.to_string())));
+					return;
+				}
+			};
+			if let Some(candidates) = value.get_mut("candidates").and_then(serde_json::Value::as_array_mut) {
+				for (item, has_png) in candidates.iter_mut().zip(preview_flags) {
+					if let Some(obj) = item.as_object_mut() {
+						obj.insert("hasPreviewPng".into(), serde_json::Value::Bool(has_png));
+					}
+				}
+			}
+			let _ = req.reply.send(Ok(value));
+			return;
+		}
+		if req.method == "desktop_ai_workbench_accept" {
+			#[derive(serde::Deserialize)]
+			#[serde(rename_all = "camelCase", deny_unknown_fields)]
+			struct Args {
+				candidate_id: String,
+			}
+			let args: Args = match serde_json::from_value(req.params) {
+				Ok(a) => a,
+				Err(e) => {
+					let _ = req.reply.send(Err(IpcError::invalid_params(format!("Invalid arguments for desktop_ai_workbench_accept: {e}"))));
+					return;
+				}
+			};
+			self.accept_ai_candidate(&args.candidate_id, Some(req.reply));
+			return;
+		}
+		if req.method == "desktop_ai_workbench_reject" {
+			#[derive(serde::Deserialize)]
+			#[serde(rename_all = "camelCase", deny_unknown_fields)]
+			struct Args {
+				candidate_id: String,
+			}
+			let args: Args = match serde_json::from_value(req.params) {
+				Ok(a) => a,
+				Err(e) => {
+					let _ = req.reply.send(Err(IpcError::invalid_params(format!("Invalid arguments for desktop_ai_workbench_reject: {e}"))));
+					return;
+				}
+			};
+			match self.ai_workbench.reject_candidate(&args.candidate_id) {
+				Ok(()) => {
+					self.push_ai_workbench_snapshot();
+					let result = serde_json::to_value(self.ai_workbench.snapshot()).map_err(|e| IpcError::new("InternalError", e.to_string()));
+					let _ = req.reply.send(result);
+				}
+				Err(err) => {
+					let _ = req.reply.send(Err(err));
+				}
+			}
+			return;
+		}
+
+		let before_state = self.desktop_wrapper.active_document_state();
+		self.ai_workbench.sync_document(before_state.as_ref());
+		let track = ai_workbench::is_tracked_method(&req.method).then(|| McpActivityTrack {
+			method: req.method.clone(),
+			request_id: req.params.get("requestId").and_then(serde_json::Value::as_str).map(str::to_owned),
+			params: req.params.clone(),
+			revision_before: before_state.as_ref().map(|s| s.revision.clone()),
+			history_len_before: before_state.as_ref().map_or(0, |s| s.history_len),
+			accepted_candidate_id: None,
+		});
 
 		#[cfg(feature = "interaction-bench")]
 		let start = Instant::now();
@@ -862,19 +953,35 @@ impl App {
 		match dispatched.outcome {
 			Ok(IpcDispatchOutcome::ExportG2da(job)) => mcp_ipc::export_g2da(&self.async_runtime_handle, job, req.reply),
 			Ok(IpcDispatchOutcome::Immediate(value)) => {
+				if let Some(track) = track {
+					let history_after = self.desktop_wrapper.active_document_state().map_or(track.history_len_before, |s| s.history_len);
+					let delta = (history_after as i32) - (track.history_len_before as i32);
+					self.ai_workbench.record_success(
+						&track.method,
+						track.request_id,
+						&track.params,
+						&value,
+						track.revision_before,
+						delta,
+						track.accepted_candidate_id.as_deref(),
+					);
+					self.push_ai_workbench_snapshot();
+				}
 				let _ = req.reply.send(Ok(value));
 			}
 			Ok(IpcDispatchOutcome::WaitOpen { previous }) => {
 				self.active_mcp_ipc = Some(PendingMcpIpc {
 					kind: PendingMcpKind::WaitOpen { previous },
-					reply: req.reply,
+					track,
+					reply: Some(req.reply),
 				});
 				self.poll_active_mcp_ipc();
 			}
 			Ok(IpcDispatchOutcome::WaitSnapshot) => {
 				self.active_mcp_ipc = Some(PendingMcpIpc {
 					kind: PendingMcpKind::WaitSnapshot,
-					reply: req.reply,
+					track,
+					reply: Some(req.reply),
 				});
 				self.poll_active_mcp_ipc();
 			}
@@ -888,28 +995,161 @@ impl App {
 				};
 				self.active_mcp_ipc = Some(PendingMcpIpc {
 					kind: PendingMcpKind::WaitOutcome { outcome: outcome_val },
-					reply: req.reply,
+					track,
+					reply: Some(req.reply),
 				});
 				self.poll_active_mcp_ipc();
 			}
 			Ok(IpcDispatchOutcome::WaitSave { path }) => {
 				self.active_mcp_ipc = Some(PendingMcpIpc {
 					kind: PendingMcpKind::WaitSave { path, saved_bytes: None },
-					reply: req.reply,
+					track: None,
+					reply: Some(req.reply),
 				});
 				self.poll_active_mcp_ipc();
 			}
 			Ok(IpcDispatchOutcome::WaitExportPng { path }) => {
 				self.active_mcp_ipc = Some(PendingMcpIpc {
 					kind: PendingMcpKind::WaitExportPng { path, png_bytes: None },
-					reply: req.reply,
+					track: None,
+					reply: Some(req.reply),
 				});
 				self.poll_active_mcp_ipc();
 			}
 			Err(err) => {
+				if let Some(track) = track {
+					self.ai_workbench.record_error(&track.method, track.request_id, &track.params, &err, track.revision_before);
+					self.push_ai_workbench_snapshot();
+				}
 				let _ = req.reply.send(Err(err));
 			}
 		}
+	}
+
+	fn accept_ai_candidate(&mut self, candidate_id: &str, reply: Option<oneshot::Sender<Result<serde_json::Value, IpcError>>>) {
+		let before_state = self.desktop_wrapper.active_document_state();
+		self.ai_workbench.sync_document(before_state.as_ref());
+		let revision_before = before_state.as_ref().map(|s| s.revision.clone());
+		let history_len_before = before_state.as_ref().map_or(0, |s| s.history_len);
+
+		let (request_id, payload) = match self.ai_workbench.candidate_accept_payload(candidate_id) {
+			Ok(pair) => pair,
+			Err(err) => {
+				self.ai_workbench.record_candidate_error(candidate_id, &err, revision_before);
+				self.push_ai_workbench_snapshot();
+				if let Some(reply) = reply {
+					let _ = reply.send(Err(err));
+				}
+				return;
+			}
+		};
+
+		let track = McpActivityTrack {
+			method: "edit_timeline".to_string(),
+			request_id: Some(request_id),
+			params: payload.clone(),
+			revision_before: revision_before.clone(),
+			history_len_before,
+			accepted_candidate_id: Some(candidate_id.to_string()),
+		};
+
+		let dispatched = self.desktop_wrapper.dispatch_ipc("edit_timeline", payload, self.viewport_logical_offset);
+		self.handle_desktop_frontend_messages(dispatched.frontend_messages);
+		match dispatched.outcome {
+			Ok(IpcDispatchOutcome::WaitOutcome(outcome)) => {
+				let outcome_val = match serde_json::to_value(outcome) {
+					Ok(v) => v,
+					Err(e) => {
+						if let Some(reply) = reply {
+							let _ = reply.send(Err(IpcError::new("InternalError", e.to_string())));
+						}
+						return;
+					}
+				};
+				self.active_mcp_ipc = Some(PendingMcpIpc {
+					kind: PendingMcpKind::WaitOutcome { outcome: outcome_val },
+					track: Some(track),
+					reply,
+				});
+				self.poll_active_mcp_ipc();
+			}
+			Ok(IpcDispatchOutcome::Immediate(value)) => {
+				let history_after = self.desktop_wrapper.active_document_state().map_or(history_len_before, |s| s.history_len);
+				let delta = (history_after as i32) - (history_len_before as i32);
+				self.ai_workbench.record_success(
+					&track.method,
+					track.request_id,
+					&track.params,
+					&value,
+					track.revision_before,
+					delta,
+					track.accepted_candidate_id.as_deref(),
+				);
+				self.push_ai_workbench_snapshot();
+				if let Some(reply) = reply {
+					let _ = reply.send(Ok(value));
+				}
+			}
+			Ok(_) => {
+				let err = IpcError::new("InternalError", "Unexpected dispatch outcome while accepting AI candidate");
+				self.ai_workbench.record_candidate_error(candidate_id, &err, revision_before);
+				self.push_ai_workbench_snapshot();
+				if let Some(reply) = reply {
+					let _ = reply.send(Err(err));
+				}
+			}
+			Err(err) => {
+				self.ai_workbench.record_candidate_error(candidate_id, &err, revision_before);
+				self.push_ai_workbench_snapshot();
+				if let Some(reply) = reply {
+					let _ = reply.send(Err(err));
+				}
+			}
+		}
+	}
+
+	fn push_ai_workbench_snapshot(&self) {
+		if self.ui_initialized {
+			self.ui.send(UiCommand::UpdateAiWorkbench(self.ai_workbench.snapshot()));
+		}
+	}
+
+	fn sync_ai_workbench_document(&mut self) {
+		let state = self.desktop_wrapper.active_document_state();
+		if self.ai_workbench.sync_document(state.as_ref()) {
+			self.push_ai_workbench_snapshot();
+		}
+	}
+
+	fn finish_tracked_mcp(&mut self, track: Option<McpActivityTrack>, result: &Result<serde_json::Value, IpcError>, state: Option<&crate::wrapper::mcp_ipc::ActiveDocumentState>) {
+		let Some(track) = track else {
+			self.sync_ai_workbench_document();
+			return;
+		};
+		match result {
+			Ok(value) => {
+				let history_after = state.map_or(track.history_len_before, |s| s.history_len);
+				let delta = (history_after as i32) - (track.history_len_before as i32);
+				self.ai_workbench.record_success(
+					&track.method,
+					track.request_id,
+					&track.params,
+					value,
+					track.revision_before,
+					delta,
+					track.accepted_candidate_id.as_deref(),
+				);
+			}
+			Err(err) => {
+				if let Some(candidate_id) = track.accepted_candidate_id.as_deref() {
+					self.ai_workbench.record_candidate_error(candidate_id, err, track.revision_before);
+				} else {
+					self.ai_workbench.record_error(&track.method, track.request_id, &track.params, err, track.revision_before);
+				}
+			}
+		}
+		self.ai_workbench.sync_document(state);
+		self.push_ai_workbench_snapshot();
 	}
 
 	fn poll_active_mcp_ipc(&mut self) {
@@ -937,7 +1177,10 @@ impl App {
 						.desktop_wrapper
 						.ipc_document_snapshot()
 						.and_then(|snap| serde_json::to_value(snap).map_err(|e| IpcError::new("InternalError", e.to_string())));
-					let _ = pending.reply.send(result);
+					self.finish_tracked_mcp(pending.track.take(), &result, state.as_ref());
+					if let Some(reply) = pending.reply {
+						let _ = reply.send(result);
+					}
 					self.drain_mcp_ipc_queue();
 				} else {
 					self.active_mcp_ipc = Some(pending);
@@ -955,7 +1198,10 @@ impl App {
 						}
 						out
 					});
-					let _ = pending.reply.send(result);
+					self.finish_tracked_mcp(pending.track.take(), &result, state.as_ref());
+					if let Some(reply) = pending.reply {
+						let _ = reply.send(result);
+					}
 					self.advance_animation();
 					self.drain_mcp_ipc_queue();
 				} else {
@@ -972,7 +1218,9 @@ impl App {
 							"revision": snap.revision,
 						})
 					});
-					let _ = pending.reply.send(result);
+					if let Some(reply) = pending.reply {
+						let _ = reply.send(result);
+					}
 					self.drain_mcp_ipc_queue();
 				} else {
 					self.active_mcp_ipc = Some(pending);
@@ -991,7 +1239,9 @@ impl App {
 							"revision": snap.revision,
 						})
 					});
-					let _ = pending.reply.send(result);
+					if let Some(reply) = pending.reply {
+						let _ = reply.send(result);
+					}
 					self.drain_mcp_ipc_queue();
 				} else {
 					self.frame_pacer.request_runtime_update();
@@ -1013,7 +1263,9 @@ impl App {
 						match self.sample_viewport_pixel_at_document_point(&texture, doc_pt) {
 							Ok(info) => Some(info),
 							Err(err) => {
-								let _ = pending.reply.send(Err(err));
+								if let Some(reply) = pending.reply {
+									let _ = reply.send(Err(err));
+								}
 								self.drain_mcp_ipc_queue();
 								return;
 							}
@@ -1022,17 +1274,19 @@ impl App {
 						None
 					};
 					let state = state.unwrap();
-					let _ = pending.reply.send(Ok(serde_json::json!({
-						"documentId": state.document_id.0.to_string(),
-						"revision": state.revision,
-						"viewportFramesBound": self.viewport_frames_bound,
-						"windowFramesPresented": self.window_frames_presented,
-						"animationViewsSent": self.animation_views_sent,
-						"animationPanelsSent": self.animation_panels_sent,
-						"playheadUpdatesSent": self.playhead_updates_sent,
-						"viewportSize": [texture.width(), texture.height()],
-						"pixel": pixel_info,
-					})));
+					if let Some(reply) = pending.reply {
+						let _ = reply.send(Ok(serde_json::json!({
+							"documentId": state.document_id.0.to_string(),
+							"revision": state.revision,
+							"viewportFramesBound": self.viewport_frames_bound,
+							"windowFramesPresented": self.window_frames_presented,
+							"animationViewsSent": self.animation_views_sent,
+							"animationPanelsSent": self.animation_panels_sent,
+							"playheadUpdatesSent": self.playhead_updates_sent,
+							"viewportSize": [texture.width(), texture.height()],
+							"pixel": pixel_info,
+						})));
+					}
 					self.drain_mcp_ipc_queue();
 				} else {
 					if !rev_ready || self.viewport_frames_bound < *min_viewport_frame {
@@ -1112,6 +1366,8 @@ impl App {
 				self.ui_initialized = true;
 				self.ui_frame_received = false;
 				self.ui.send(UiCommand::SetLocale(self.locale.clone()));
+				self.sync_ai_workbench_document();
+				self.push_ai_workbench_snapshot();
 				for message in self.ui_startup_buffer.drain(..) {
 					self.ui.send(UiCommand::Message(message));
 				}
@@ -1131,7 +1387,22 @@ impl App {
 					preferences::write_locale(&locale);
 				}
 			}
-			AppEvent::DesktopWrapperMessage(message) => self.dispatch_desktop_wrapper_message(message),
+			AppEvent::AiWorkbenchAction(action) => match action {
+				AiWorkbenchAction::AcceptCandidate { candidate_id } => self.accept_ai_candidate(&candidate_id, None),
+				AiWorkbenchAction::RejectCandidate { candidate_id } => {
+					if self.ai_workbench.reject_candidate(&candidate_id).is_ok() {
+						self.push_ai_workbench_snapshot();
+					}
+				}
+				AiWorkbenchAction::ClearActivities => {
+					self.ai_workbench.clear_activities();
+					self.push_ai_workbench_snapshot();
+				}
+			},
+			AppEvent::DesktopWrapperMessage(message) => {
+				self.dispatch_desktop_wrapper_message(message);
+				self.sync_ai_workbench_document();
+			}
 			AppEvent::McpIpcRequest(request) => self.enqueue_mcp_ipc_request(request),
 			AppEvent::ViewportTexture { texture, updated } => {
 				self.frame_pacer.runtime_answered(updated, texture.is_some());

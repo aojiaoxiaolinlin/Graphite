@@ -5,6 +5,7 @@ use super::{panel_subdivision, status_bar, title_bar};
 use crate::components::editor::{self, Cx};
 use crate::components::floating_menus::{context_menu, dialog, tooltip};
 use crate::components::layout::atoms;
+use crate::components::panels::ai_workbench;
 use crate::theme::{self, *};
 use egui::class::Classes;
 use egui::widget_style::{AtomLayoutStyle, StyleArgs, WidgetState, WidgetStyle};
@@ -88,7 +89,19 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 	let bar = workspace_bar::show(&mut ui.new_child(UiBuilder::new().id_salt("workspace-bar").max_rect(workspace)), cx);
 	let panels = workspace.with_min_y((bar.bottom() + tokens::BORDER_WIDTH).min(workspace.bottom()));
 	if panels.is_positive() {
-		panel_subdivision::show_root(&mut ui.new_child(UiBuilder::new().max_rect(panels)), cx);
+		if cx.stores.ai_workbench.open {
+			let ai_width = ai_workbench::drawer_width(panels.width());
+			let main_panels = panels.with_max_x((panels.max.x - ai_width).max(panels.min.x));
+			let ai_rect = panels.with_min_x(main_panels.max.x);
+			if main_panels.is_positive() {
+				panel_subdivision::show_root(&mut ui.new_child(UiBuilder::new().max_rect(main_panels)), cx);
+			}
+			if ai_rect.is_positive() {
+				ai_workbench::show(&mut ui.new_child(UiBuilder::new().id_salt("ai-workbench").max_rect(ai_rect)), cx);
+			}
+		} else {
+			panel_subdivision::show_root(&mut ui.new_child(UiBuilder::new().max_rect(panels)), cx);
+		}
 	}
 	status_bar::show(&mut ui.new_child(UiBuilder::new().max_rect(status_bar_rect)), cx);
 	context_menu::show(ui, cx);

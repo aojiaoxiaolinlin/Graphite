@@ -22,6 +22,7 @@ impl UiBackend for Ui {
 			UiCommand::Resized { width, height } => egui::UiCommand::Resized { width, height },
 			UiCommand::ScaleChanged(scale) => egui::UiCommand::ScaleChanged(scale),
 			UiCommand::SetLocale(locale) => egui::UiCommand::SetLocale(egui::i18n::Locale::from_code(&locale).unwrap_or_default()),
+			UiCommand::UpdateAiWorkbench(snapshot) => egui::UiCommand::UpdateAiWorkbench(snapshot),
 			UiCommand::Refresh => egui::UiCommand::Refresh,
 			UiCommand::Message(messages) => egui::UiCommand::Message(messages),
 		});
@@ -58,6 +59,7 @@ impl UiBackend for Ui {
 					height: request.height,
 				},
 			}),
+			egui::UiEvent::AiWorkbenchAction(action) => UiEvent::AiWorkbenchAction(action),
 			egui::UiEvent::Message(message) => UiEvent::Message(DesktopWrapperMessage::FromUi(message)),
 			egui::UiEvent::Failure(error) => {
 				tracing::error!("UI failure: {error}");

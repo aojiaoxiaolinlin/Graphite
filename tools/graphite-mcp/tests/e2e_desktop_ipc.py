@@ -521,6 +521,46 @@ def check_swing(mcp, desktop, output):
         print(f"[Step 5d] {key} [12000,13000)={replacement}, UI updates={frame['animationViewsSent']}, "
               f"window frame={frame['windowFramesPresented']}, selection preserved, replayed once, desktop undo restored original exposure")
 
+    # --- Step 5e: Desktop AI workbench candidate preview, one-click accept/reject, idempotent replay, desktop undo + MCP redo ---
+    wb_hist_before = desktop.call_ok("desktop_history_status")["historyLen"]
+    wb_args = {**version(before), **BETWEEN, "requestId": "workbench-preview-1"}
+    mcp.call_tool("propose_inbetween", wb_args)
+    wb_state = desktop.call_ok("desktop_ai_workbench_state")
+    assert wb_state["connection"] == "connected", wb_state
+    wb_cand = next(c for c in wb_state["candidates"] if c["id"] == "workbench-preview-1")
+    assert wb_cand["status"] == "pending" and wb_cand["hasPreviewPng"] is True, wb_cand
+    assert wb_cand["clipId"] == 101 and wb_cand["slot"] == "armArt" and wb_cand["tick"] == 12000, wb_cand
+    assert desktop.call_ok("desktop_history_status")["historyLen"] == wb_hist_before
+
+    wb_accepted = desktop.call_ok("desktop_ai_workbench_accept", {"candidateId": "workbench-preview-1"})
+    assert wb_accepted["replayed"] is False and wb_accepted["revision"] != before["revision"], wb_accepted
+    assert sample(12000, 10)[0]["slots"][0]["attachment"] == "sleeve"
+    wb_state_after = desktop.call_ok("desktop_ai_workbench_state")
+    wb_cand_after = next(c for c in wb_state_after["candidates"] if c["id"] == "workbench-preview-1")
+    assert wb_cand_after["status"] == "accepted" and wb_state_after["lastGuard"] == "applied", wb_state_after
+    assert wb_state_after["activities"][-1]["historyDelta"] == 1, wb_state_after["activities"][-1]
+
+    wb_replayed = desktop.call_ok("desktop_ai_workbench_accept", {"candidateId": "workbench-preview-1"})
+    assert wb_replayed["replayed"] is True and wb_replayed["revision"] == wb_accepted["revision"], wb_replayed
+    assert desktop.call_ok("desktop_ai_workbench_state")["activities"][-1]["historyDelta"] == 0
+
+    wb_undone = desktop.call_ok("undo")
+    assert version(wb_undone) == version(before)
+    assert sample(12000, 10)[0]["slots"][0]["attachment"] == "smear"
+    wb_redone = mcp.call_tool("redo")
+    assert wb_redone["revision"] == wb_accepted["revision"], wb_redone
+    assert sample(12000, 10)[0]["slots"][0]["attachment"] == "sleeve"
+    wb_restored = desktop.call_ok("undo")
+    assert version(wb_restored) == version(before)
+
+    mcp.call_tool("propose_inbetween", {**version(before), **BETWEEN, "requestId": "workbench-reject-1"})
+    wb_rejected_state = desktop.call_ok("desktop_ai_workbench_reject", {"candidateId": "workbench-reject-1"})
+    wb_rej_cand = next(c for c in wb_rejected_state["candidates"] if c["id"] == "workbench-reject-1")
+    assert wb_rej_cand["status"] == "rejected" and wb_rejected_state["lastGuard"] == "rejected", wb_rejected_state
+    assert wb_rejected_state["activities"][-1]["historyDelta"] == 0
+    assert mcp.call_tool("read_timeline") == before
+    print("[Step 5e] AI workbench preview/accept/replay/undo/MCP-redo/reject verified with exact single-step history")
+
     # --- Scenario 1b: Onion-skin (before=2, after=2) pressure freehand redraw of Frame 12, undo, redo, byte-identical save/reopen ---
     # Bind vector attachments (`sleeve` and `smear`) to definition 1's `armArt` slot so onion skin renders real contours.
     doc_pre_art = wait_geometry_settled(mcp)

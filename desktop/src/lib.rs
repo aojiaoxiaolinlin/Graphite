@@ -11,6 +11,7 @@ use winit::event_loop::EventLoop;
 
 pub(crate) use graphite_desktop_wrapper as wrapper;
 
+mod ai_workbench;
 mod app;
 mod cli;
 mod crash_log;
@@ -127,6 +128,7 @@ pub fn start() -> ExitCode {
 					UiEvent::KeptAreas(areas) => scheduler.schedule(AppEvent::KeptAreasChange(areas)),
 					UiEvent::ImeArea(area) => scheduler.schedule(AppEvent::ImeAreaChange(area)),
 					UiEvent::LocaleChanged(locale) => scheduler.schedule(AppEvent::LocaleChanged(locale)),
+					UiEvent::AiWorkbenchAction(action) => scheduler.schedule(AppEvent::AiWorkbenchAction(action)),
 					UiEvent::Message(message) => scheduler.schedule(AppEvent::DesktopWrapperMessage(message)),
 					UiEvent::Crashed => scheduler.schedule(AppEvent::UiCrashed),
 				}

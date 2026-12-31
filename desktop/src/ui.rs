@@ -3,7 +3,8 @@ use crate::wrapper::WgpuContext;
 use crate::wrapper::messages::{DesktopWrapperMessage, FrontendMessage};
 
 pub(crate) use graphite_desktop_ui_types::{
-	Cursor, InputEvent, InputEventBuilder, MULTICLICK_ALLOWED_TRAVEL, MULTICLICK_TIMEOUT, PINCH_ZOOM_SPEED, Pen, SCROLL_LINE_HEIGHT, SCROLL_LINE_WIDTH, TOUCHPAD_SCROLL_SPEED, WindowArea,
+	AiWorkbenchAction, AiWorkbenchSnapshot, Cursor, InputEvent, InputEventBuilder, MULTICLICK_ALLOWED_TRAVEL, MULTICLICK_TIMEOUT, PINCH_ZOOM_SPEED, Pen, SCROLL_LINE_HEIGHT, SCROLL_LINE_WIDTH,
+	TOUCHPAD_SCROLL_SPEED, WindowArea,
 };
 
 #[cfg(not(feature = "ui_egui"))]
@@ -32,6 +33,7 @@ pub(crate) enum UiCommand {
 	Resized { width: u32, height: u32 },
 	ScaleChanged(f64),
 	SetLocale(String),
+	UpdateAiWorkbench(AiWorkbenchSnapshot),
 	Refresh,
 	Message(Vec<FrontendMessage>),
 }
@@ -58,6 +60,8 @@ pub(crate) enum UiEvent {
 	/// Runtime UI locale changed by the user (`"en-US"` or `"zh-CN"`).
 	#[cfg_attr(not(feature = "ui_egui"), allow(dead_code))]
 	LocaleChanged(String),
+	#[cfg_attr(not(feature = "ui_egui"), allow(dead_code))]
+	AiWorkbenchAction(AiWorkbenchAction),
 	Message(DesktopWrapperMessage),
 	Crashed,
 }

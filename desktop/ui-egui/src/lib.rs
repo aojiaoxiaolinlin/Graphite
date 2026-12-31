@@ -1,4 +1,4 @@
-use graphite_desktop_ui_types::{Cursor, InputEvent, WindowArea};
+use graphite_desktop_ui_types::{AiWorkbenchAction, AiWorkbenchSnapshot, Cursor, InputEvent, WindowArea};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -151,6 +151,7 @@ pub enum UiCommand {
 	Resized { width: u32, height: u32 },
 	ScaleChanged(f64),
 	SetLocale(i18n::Locale),
+	UpdateAiWorkbench(AiWorkbenchSnapshot),
 	Refresh,
 	Message(Vec<FrontendMessage>),
 }
@@ -196,6 +197,7 @@ pub enum UiEvent {
 	LocaleChanged(i18n::Locale),
 	ExportG2da(graphite_editor::messages::prelude::DocumentId),
 	ExportSequence(SequenceExportRequest),
+	AiWorkbenchAction(AiWorkbenchAction),
 	Message(Box<Message>),
 	Failure(String),
 	Crashed,

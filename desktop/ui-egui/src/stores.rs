@@ -1,3 +1,4 @@
+pub(crate) mod ai_workbench;
 pub(crate) mod app_window;
 pub(crate) mod color_picker;
 pub(crate) mod context_menu;
@@ -18,6 +19,7 @@ use graphite_editor::messages::layout::utility_types::layout_widget::{Layout, La
 
 #[derive(Default)]
 pub(crate) struct Stores {
+	pub ai_workbench: ai_workbench::AiWorkbenchStore,
 	pub app_window: app_window::AppWindowStore,
 	pub color_picker: color_picker::ColorPickerStore,
 	pub context_menu: context_menu::ContextMenuStore,

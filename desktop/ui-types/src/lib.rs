@@ -1,6 +1,8 @@
+mod ai_workbench;
 mod consts;
 mod input;
 
+pub use ai_workbench::{AiActivityEntry, AiCandidate, AiCandidateStatus, AiConnectionState, AiGuardOutcome, AiScopeSummary, AiWorkbenchAction, AiWorkbenchSnapshot};
 pub use consts::{MULTICLICK_ALLOWED_TRAVEL, MULTICLICK_TIMEOUT, PINCH_ZOOM_SPEED, SCROLL_LINE_HEIGHT, SCROLL_LINE_WIDTH, TOUCHPAD_SCROLL_SPEED};
 pub use input::{
 	DragAction, ImeAction, InputEvent, InputEventBuilder, InputEventKind, KeyAction, Modifiers, MouseButton, Pen, PointerAction, PointerInputEventBuilder, PointerPosition, UnknownPosition,
