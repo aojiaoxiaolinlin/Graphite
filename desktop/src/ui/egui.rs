@@ -37,6 +37,7 @@ impl UiBackend for Ui {
 				egui::DropTarget::Widget { layout_target, widget_id } => TransferTarget::Widget { layout_target, widget_id },
 			})),
 			egui::UiEvent::KeptAreas(areas) => UiEvent::KeptAreas(areas),
+			egui::UiEvent::ExportG2da(document_id) => UiEvent::Message(DesktopWrapperMessage::ExportG2da { document_id }),
 			egui::UiEvent::Message(message) => UiEvent::Message(DesktopWrapperMessage::FromUi(message)),
 			egui::UiEvent::Failure(error) => {
 				tracing::error!("UI failure: {error}");

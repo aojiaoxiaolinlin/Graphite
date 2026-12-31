@@ -13,7 +13,7 @@ use animation_bevy::*;
 use animation_player::Frame;
 use bevy::asset::{AssetPlugin, Assets};
 use bevy::ecs::message::Messages;
-use bevy::mesh::Mesh;
+use bevy::mesh::{Mesh, Mesh2d};
 use bevy::prelude::{App, Entity, MinimalPlugins, Transform, World};
 use metric::SCALE;
 use reference::{RunSwing, Sample};
@@ -91,6 +91,14 @@ impl Results {
 				assert_eq!(binding.visible, slot.attachment.is_some());
 				assert_eq!((binding.draw_order, output.draw_order), (order, order));
 				let surface = binding.entity.unwrap();
+				let rendered = world.get::<AnimationSlotSurface>(surface).unwrap();
+				assert_eq!(rendered.source, actor.entity);
+				assert_eq!(rendered.pose_path, expected.path);
+				assert_eq!(rendered.slot_id, slot.id);
+				assert_eq!(rendered.attachment, slot.attachment);
+				assert_eq!(rendered.draw_order, order);
+				assert_eq!(rendered.visible, binding.visible);
+				assert_eq!(world.get::<Mesh2d>(surface).unwrap().0, binding.mesh);
 				assert_eq!(
 					world.get::<Transform>(surface).unwrap().translation.z,
 					order as f32 * world.resource::<AnimationBevyConfig>().slot_z_step
@@ -206,21 +214,109 @@ fn verify(app: &mut App, actors: &[Actor], samples: &[Sample], player: &Player) 
 	println!("tip {:?}, outline {:?}", results.tips, [errors.editor_player, errors.editor_bevy, errors.player_bevy]);
 }
 
+fn check_swap(before: &AnimationPoseState, after: &AnimationPoseState) {
+	// Includes every instance path, definition, parameter, joint and socket, down to the sword tip.
+	assert_eq!(before.poses, after.poses);
+	assert_eq!(before.slots.len(), after.slots.len());
+	let mut changed = 0;
+	for (old, new) in before.slots.iter().zip(&after.slots) {
+		assert_eq!(old.pose_path, new.pose_path);
+		assert_eq!(old.slot_id, new.slot_id);
+		assert_eq!(old.draw_order, new.draw_order);
+		if old.slot_id == "armArt" {
+			assert_ne!(old.attachment, new.attachment);
+			assert_ne!(old.fill_color, new.fill_color);
+			changed += 1;
+		} else {
+			assert_eq!(old.attachment, new.attachment);
+		}
+	}
+	assert_eq!(changed, 1);
+}
+
+fn staggered_markers(app: &mut App, actors: &[Actor; 2], samples: &[RunSwing], player: &Player) {
+	// Keep the authored 5000-tick swing offset. Center the 12000-tick upper
+	// layer on the base clip's sword_pass, including on the second lap.
+	for (i, actor) in actors.iter().enumerate() {
+		let mut host = app.world_mut().get_mut::<AnimationPlayer2d>(actor.entity).unwrap();
+		host.looping = true;
+		host.seek_tick(6999. + i as f64 * 5000.);
+	}
+	let mut hits = 0;
+	let steps = [
+		(0, None),
+		(1, Some((1, 12000))),
+		(0, None),
+		(4999, None),
+		(1, Some((0, 12000))),
+		(19000, Some((1, 36000))),
+		(5000, Some((0, 36000))),
+	];
+	let mut elapsed = 0.;
+	for (delta, expected) in steps {
+		elapsed += f64::from(delta);
+		let mut runtime = Vec::new();
+		for (i, actor) in actors.iter().enumerate() {
+			let mut host = app.world_mut().get_mut::<AnimationPlayer2d>(actor.entity).unwrap();
+			let from = host.tick as u64;
+			host.advance_ticks(f64::from(delta));
+			let tick = host.tick;
+			let rig = host.rig_mut(&[&samples[i].sample.actor]);
+			rig.layers.get_mut("lower").unwrap().tick = Some(elapsed + i as f64 * 3000.);
+			rig.layers.get_mut("upper").unwrap().tick = Some((tick % 24000. - 6000.).clamp(0., 12000.));
+			for hit in player.markers(&actor.clip, from, host.tick as u64, true).unwrap() {
+				runtime.push(AnimationMarkerEvent {
+					entity: actor.entity,
+					clip: actor.clip.clone(),
+					name: hit.name.to_owned(),
+					tick: hit.tick,
+				});
+			}
+		}
+		app.update();
+		let events: Vec<_> = app.world_mut().resource_mut::<Messages<AnimationMarkerEvent>>().drain().collect();
+		assert_eq!(events, runtime);
+		if let Some((index, tick)) = expected {
+			let actor = &actors[index];
+			let hero = actor.state(app.world()).pose(&[&samples[index].sample.actor]).unwrap();
+			assert!(hero.transforms["wrist"].local.rotation.abs() < 1e-6);
+			assert_eq!(events.len(), 1);
+			let event = &events[0];
+			assert_eq!((event.entity, &event.clip, event.name.as_str(), event.tick), (actor.entity, &actor.clip, "sword_pass", tick));
+			hits += 1;
+		} else {
+			assert!(events.is_empty());
+		}
+	}
+	println!("sword_pass: {hits}/4 events at 12000 and 36000, staggered by 5000 ticks, 0 duplicates on pause or seek");
+}
+
 fn verify_run_swing(directory: &std::path::Path) {
 	let samples: Vec<RunSwing> = serde_json::from_slice(&fs::read(directory.join("run-swing.json")).unwrap()).unwrap();
-	let asset = CompiledAnimation::from_binary_bytes(&fs::read(directory.join("run-swing.g2da")).unwrap()).unwrap();
+	assert_eq!(samples.len(), 12);
+	let bytes = fs::read(directory.join("run-swing.g2da")).unwrap();
+	let asset = CompiledAnimation::from_binary_bytes(&bytes).unwrap();
+	assert_eq!(asset.player().asset().version, 1);
 	let mut app = App::new();
 	app.add_plugins((MinimalPlugins, AssetPlugin::default(), AnimationBevyPlugin));
 	let handle = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(asset.clone());
-	let actors = samples[..2].iter().map(|case| Actor::spawn(app.world_mut(), handle.clone(), &case.sample, 1.)).collect::<Vec<_>>();
+	let actors = [0, 1].map(|i| Actor::spawn(app.world_mut(), handle.clone(), &samples[i].sample, 1.));
+	assert_ne!(actors[0].clip, actors[1].clip);
+	let mut capture = fs::File::create(directory.join("run-swing.bin")).unwrap();
 	let mut results = Results::default();
-	let mut tips = [DVec2::ZERO; 2];
+	let mut swaps = 0;
 	let mut hand_error = 0_f64;
-	assert_eq!(samples.len(), 12);
 	for (round, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
+		assert_ne!(pair[0].sample.wind, pair[1].sample.wind);
+		assert_ne!(pair[0].aim, pair[1].aim);
+		assert_ne!(pair[0].leg, pair[1].leg);
+		assert_ne!(pair[0].wrist, pair[1].wrist);
+		let before = (round % 2 == 1).then(|| actors.each_ref().map(|actor| (actor.state(app.world()).clone(), actor.point(app.world()))));
 		for (actor, case) in actors.iter().zip(pair) {
 			let mut host = app.world_mut().get_mut::<AnimationPlayer2d>(actor.entity).unwrap();
 			let id = &case.sample.actor;
+			assert_eq!(host.asset, handle);
+			assert_eq!(actor.clip, format!("{id}/101"));
 			host.seek_tick(case.sample.tick.into());
 			host.set_parameter(&actor.wind, Value::Scalar(case.sample.wind.into()));
 			host.set_parameter(format!("{id}.aimX"), Value::Scalar(case.aim[0]));
@@ -228,13 +324,19 @@ fn verify_run_swing(directory: &std::path::Path) {
 			*host.rig_mut(&[id]) = serde_json::from_value(case.controls.clone()).unwrap();
 		}
 		app.update();
+		assert!(app.world().resource::<Messages<AnimationMarkerEvent>>().is_empty());
+		perf::write_frame(&app, &actors, &mut capture);
 		for (i, (actor, case)) in actors.iter().zip(pair).enumerate() {
 			let id = &case.sample.actor;
 			let state = actor.state(app.world());
+			let skin = ["day", "night"][(round + i) % 2];
+			assert_eq!(state.slot(&[id], "armArt").unwrap().attachment.as_deref(), Some(skin));
 			let hero = state.pose(&[id]).unwrap();
 			let wrist = &hero.transforms["wrist"];
 			let target = hero.world.transform_point2(case.aim.into());
-			hand_error = hand_error.max(wrist.world.translation.distance(target) * SCALE);
+			let error = wrist.world.translation.distance(target) * SCALE;
+			assert!(error < 0.5);
+			hand_error = hand_error.max(error);
 			assert!((hero.transforms["leg"].local.rotation - case.leg).abs() < 1e-6);
 			assert!((wrist.local.rotation - case.wrist).abs() < 1e-6);
 			let mut instance = asset.player().instance();
@@ -246,17 +348,26 @@ fn verify_run_swing(directory: &std::path::Path) {
 			let frame = instance.sample(&actor.clip, case.sample.tick.into()).unwrap();
 			results.check(app.world(), actor, &case.sample, &frame);
 			assert_eq!(frame.pose(&[id]).unwrap().transform("wrist").unwrap().world, wrist.world);
-			if round % 2 == 1 {
-				assert_eq!(tips[i], actor.point(app.world()));
+			if let Some(before) = &before {
+				check_swap(&before[i].0, state);
+				assert_eq!(before[i].1, actor.point(app.world()));
+				swaps += 1;
 			}
-			tips[i] = actor.point(app.world());
 		}
 	}
-	assert!(hand_error < 0.5);
+	assert_eq!(swaps, 6);
 	let errors = results.outline;
 	assert_eq!(errors.contours, 72);
-	println!("run+swing: {} poses, {} contours, hand target max {hand_error} px", samples.len(), errors.contours);
+	println!(
+		"run+swing: 2 actors sharing G2DA v1 ({} bytes), {} poses, {} contours, hand target max {hand_error} px",
+		bytes.len(),
+		samples.len(),
+		errors.contours
+	);
+	println!("{swaps}/6 skin swaps: public IDs, draw order and world tip stable");
+	println!("max px: editor/player, editor/Bevy, player/Bevy");
 	println!("tip {:?}, outline {:?}", results.tips, [errors.editor_player, errors.editor_bevy, errors.player_bevy]);
+	staggered_markers(&mut app, &actors, &samples, asset.player());
 }
 
 fn main() {

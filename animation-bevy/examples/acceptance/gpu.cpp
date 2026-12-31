@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-constexpr int width = 1536, height = 576, frames = 5, warmup = 60, runs = 360;
+constexpr int width = 1536, height = 576, warmup = 60, runs = 360;
 using Buffer = std::vector<unsigned char>;
 struct Mesh {
 	Buffer vertices, indices;
@@ -33,11 +33,11 @@ static Buffer read_buffer(std::ifstream& input) {
 	return data;
 }
 
-static void replay(const char* file, int actors) {
+static void replay(const char* file, const char* scene, int actors, int frames, bool check_swaps = false) {
 	std::ifstream input(file, std::ios::binary);
 	input.exceptions(std::ios::badbit | std::ios::failbit);
-	std::array<Frame, frames> cycle;
-	std::printf("GPU x%d VBO+IBO B/frame:", actors);
+	std::vector<Frame> cycle(frames);
+	std::printf("%s GPU x%d VBO+IBO B/frame:", scene, actors);
 	for (auto& frame : cycle) {
 		size_t bytes = 0;
 		for (;;) {
@@ -53,6 +53,7 @@ static void replay(const char* file, int actors) {
 	}
 	std::puts("");
 
+	std::vector<Buffer> previous(actors);
 	GLuint queries[runs];
 	glGenQueries(runs, queries);
 	for (int i = 0; i < warmup + runs; ++i) {
@@ -64,6 +65,17 @@ static void replay(const char* file, int actors) {
 			glDrawElements(GL_TRIANGLES, mesh.indices.size() / sizeof(uint32_t), GL_UNSIGNED_INT, nullptr);
 		}
 		if (i >= warmup) glEndQuery(GL_TIME_ELAPSED);
+		// Read each actor's own region during warmup. Consecutive run+swing
+		// pairs hold the same pose while exchanging day and night artwork.
+		if (i < frames) {
+			for (int actor = 0; actor < actors; ++actor) {
+				Buffer pixels(384 * height * 4);
+				glReadPixels(actor * 960, 0, 384, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+				check(glGetError() == GL_NO_ERROR && std::any_of(pixels.begin(), pixels.end(), [](auto b) { return b != 0; }), "empty actor region");
+				if (check_swaps && i % 2) check(pixels != previous[actor], "skin swap did not reach the screen");
+				previous[actor] = std::move(pixels);
+			}
+		}
 	}
 	std::array<GLuint64, runs> times;
 	for (int i = 0; i < runs; ++i) glGetQueryObjectui64v(queries[i], GL_QUERY_RESULT, &times[i]);
@@ -71,17 +83,11 @@ static void replay(const char* file, int actors) {
 	check(glGetError() == GL_NO_ERROR, "OpenGL draw or timer query failed");
 	std::sort(times.begin(), times.end());
 	check(times[179] > 0, "no hardware timer results");
-	// Verify both character regions after the final draw, outside all queries.
-	for (int i = 0; i < actors; ++i) {
-		Buffer pixels(384 * height * 4);
-		glReadPixels(i * 960, 0, 384, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-		check(glGetError() == GL_NO_ERROR && std::any_of(pixels.begin(), pixels.end(), [](auto b) { return b != 0; }), "empty actor region");
-	}
-	std::printf("GPU x%d p50/p95 us: %.3f / %.3f\n", actors, times[179] / 1000., times[341] / 1000.);
+	std::printf("%s GPU x%d p50/p95 us: %.3f / %.3f\n", scene, actors, times[179] / 1000., times[341] / 1000.);
 }
 
 int main(int argc, char** argv) try {
-	check(argc == 3, "expected mesh-1.bin and mesh-2.bin");
+	check(argc == 4, "expected mesh-1.bin, mesh-2.bin and run-swing.bin");
 	auto display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 	check(eglInitialize(display, nullptr, nullptr) && eglBindAPI(EGL_OPENGL_API), "EGL desktop OpenGL required");
 	EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
@@ -111,8 +117,9 @@ int main(int argc, char** argv) try {
 	glEnableClientState(GL_COLOR_ARRAY);
 	glVertexPointer(3, GL_FLOAT, 40, nullptr);
 	glColorPointer(4, GL_FLOAT, 40, reinterpret_cast<void*>(24));
-	replay(argv[1], 1);
-	replay(argv[2], 2);
+	replay(argv[1], "swing", 1, 5);
+	replay(argv[2], "swing", 2, 5);
+	replay(argv[3], "run+swing", 2, 6, true);
 	glDeleteBuffers(2, buffers);
 	eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglDestroyContext(display, context);

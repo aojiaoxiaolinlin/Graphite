@@ -29,6 +29,7 @@ pub(crate) struct PortfolioStore {
 	pub documents: Vec<DocumentInfo>,
 	pub animation_views: HashMap<DocumentId, Box<AnimationView>>,
 	pub animation_panels: HashMap<DocumentId, Box<AnimationPanelState>>,
+	pub export_g2da: Option<DocumentId>,
 	pub loading_documents: HashSet<DocumentId>,
 	pub joining_documents: HashMap<DocumentId, JoinStage>,
 	pub active_document_index: usize,

@@ -16,6 +16,7 @@ pub use graphite_editor::messages::prelude::PreferencesMessageHandler as Prefere
 pub enum DesktopFrontendMessage {
 	ToUi(Vec<FrontendMessage>),
 	OpenLaunchDocuments,
+	ExportG2da(Box<graphite_mcp::animation::ExportJob>),
 	OpenFileDialog {
 		title: String,
 		options: FileDialogOptions,
@@ -78,6 +79,8 @@ pub enum DesktopWrapperMessage {
 	FromUi(Box<EditorMessage>),
 	Wake,
 	AnimationFrame { timestamp: u64 },
+	ExportG2da { document_id: DocumentId },
+	ExportG2daFailed { description: String },
 	Input(InputMessage),
 	Ingest { content: DataTransfer, action: IngestAction },
 	DropOnWidget { layout_target: LayoutTarget, widget_id: WidgetId, file: DroppedFile },
@@ -93,6 +96,7 @@ pub enum DesktopWrapperMessage {
 }
 
 pub enum SaveFileDialogContext {
+	G2da { document_id: DocumentId },
 	Document { document_id: DocumentId, content: Vec<u8> },
 	File { content: Vec<u8> },
 }
