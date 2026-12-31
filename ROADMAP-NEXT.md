@@ -1,6 +1,6 @@
 # Graphite 近期开发路线
 
-**2027-01-01 · 集成基线 `develop@843d1347c`（PR #44）**。第五阶段中文动画工作台已完成。第六阶段已合入四工作区、默认 egui 构建和播放器采样优化。AOJIAO-42 已通过 WSL2/Linux 实窗与跨端验收，Windows 原生 IPC 和输入法仍待实机验证。
+**2027-01-01 · 集成基线 `develop@843d1347c`（PR #44）**。第五阶段中文动画工作台已完成。第六阶段已合入四工作区、默认 egui 构建和播放器采样优化。[PR #45](https://github.com/aojiaoxiaolinlin/Graphite/pull/45)（AOJIAO-42）补齐四工作区 IPC，已通过 WSL2/Linux 实窗与跨端验收。Windows 原生 IPC 和输入法仍待实机验证。
 
 [长期路线](ROADMAP.md) · [桌面工作台设计](DESKTOP-UI-DESIGN.md) · [实施记录与复现命令](PROGRESS.md#第六阶段回归) · [动画创作](node-graph/rfcs/2d-animation.md) · [G2DA 格式](node-graph/rfcs/2d-animation-format.md)
 

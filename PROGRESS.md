@@ -737,7 +737,7 @@ cargo test --locked --profile fast-bench -p graphite-desktop -p graphite-mcp -p 
 
 ### 第六阶段回归
 
-AOJIAO-42 从 `develop@843d1347c` 切出 `feature/phase6-acceptance`。环境为 WSL2 Linux x86_64、Core i7-1355U、12 个逻辑 CPU、Rust / Cargo 1.98.1。
+[PR #45](https://github.com/aojiaoxiaolinlin/Graphite/pull/45)（AOJIAO-42）从 `develop@843d1347c` 切出 `feature/phase6-acceptance`，在 `0a1319cf8` 修复 IPC 后复验。环境为 WSL2 Linux x86_64、Core i7-1355U、12 个逻辑 CPU、Rust / Cargo 1.98.1。
 
 **四工作区 IPC 修复**。新增第 8 步断言后，在基线默认构建上切到 `Rigging` 即返回 `InvalidParams`。原适配器只解析两项 `WorkspacePreset`，直接读取 `layout.preset` 也会将绑定和导出报告为绘制。现在[桌面 IPC](desktop/wrapper/src/mcp_ipc.rs) 复用工作区栏的 `DesktopWorkspace` 与 `SwitchDesktopWorkspace`，切换响应和后续查询都用 `desktop_workspace()` 识别当前布局，保留旧存档格式。
 
