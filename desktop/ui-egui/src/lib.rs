@@ -150,6 +150,7 @@ pub enum UiCommand {
 	Input(InputEvent),
 	Resized { width: u32, height: u32 },
 	ScaleChanged(f64),
+	SetLocale(i18n::Locale),
 	Refresh,
 	Message(Vec<FrontendMessage>),
 }
@@ -169,6 +170,10 @@ pub enum UiEvent {
 	DropTarget(Option<DropTarget>),
 	/// The parts of the viewport that take presses and scrolls instead of the canvas under them.
 	KeptAreas(Vec<WindowArea>),
+	/// Active IME cursor rectangle in physical window pixels, or `None` when no text input owns IME.
+	ImeArea(Option<WindowArea>),
+	/// Runtime UI locale changed by the user.
+	LocaleChanged(i18n::Locale),
 	ExportG2da(graphite_editor::messages::prelude::DocumentId),
 	Message(Box<Message>),
 	Failure(String),

@@ -1,5 +1,6 @@
 use crate::components::editor::Cx;
 use crate::components::layout::scrollbar::{self, Look};
+use crate::i18n;
 use crate::theme::{self, *};
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use graphite_editor::messages::animation::AnimationMessage;
@@ -17,11 +18,11 @@ const SYNCED_INSTANCE_HIGHLIGHT: Color32 = Color32::from_rgb(0x26, 0x3b, 0x4d);
 pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	let body = ui.max_rect();
 	let Some(document_id) = cx.stores.portfolio.documents.get(cx.stores.portfolio.active_document_index).map(|doc| doc.id) else {
-		draw_empty(ui, body, "Open a document to browse symbols.");
+		draw_empty(ui, body, i18n::tr_key(ui.ctx(), "symbols.empty_no_doc"));
 		return;
 	};
 	let Some(panel) = cx.stores.portfolio.animation_panels.get(&document_id).cloned() else {
-		draw_empty(ui, body, "Waiting for symbol library state...");
+		draw_empty(ui, body, i18n::tr_key(ui.ctx(), "symbols.waiting"));
 		return;
 	};
 
@@ -30,7 +31,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 
 	let list_rect = Rect::from_min_max(pos2(body.min.x, header_rect.max.y), body.max);
 	if panel.definitions.is_empty() && panel.instances.is_empty() {
-		draw_empty(ui, list_rect, "No symbol definitions in this document.");
+		draw_empty(ui, list_rect, i18n::tr_key(ui.ctx(), "symbols.empty_no_defs"));
 		return;
 	}
 
@@ -50,7 +51,17 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 			let mut y = origin.y;
 
 			// Section 1: Symbol Definitions
-			draw_section_header(ui, pos2(origin.x, y), width, &format!("Definitions ({}) · double-click to edit", panel.definitions.len()));
+			draw_section_header(
+				ui,
+				pos2(origin.x, y),
+				width,
+				&format!(
+					"{} ({}) · {}",
+					i18n::tr_key(ui.ctx(), "symbols.definitions"),
+					panel.definitions.len(),
+					i18n::tr_key(ui.ctx(), "symbols.double_click_hint")
+				),
+			);
 			y += SECTION_HEADER_HEIGHT;
 
 			for def in &panel.definitions {
@@ -62,7 +73,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 
 			// Section 2: Scene & Nested Instances
 			y += 6.;
-			draw_section_header(ui, pos2(origin.x, y), width, &format!("Instances ({})", panel.instances.len()));
+			draw_section_header(ui, pos2(origin.x, y), width, &format!("{} ({})", i18n::tr_key(ui.ctx(), "symbols.instances"), panel.instances.len()));
 			y += SECTION_HEADER_HEIGHT;
 
 			for inst in panel.instances.iter().filter(|i| i.parent_definition_id.is_none()) {
@@ -96,13 +107,22 @@ fn show_header(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id: Docume
 				.definitions
 				.iter()
 				.find(|d| d.definition_id == editing.definition_id)
-				.map_or("Symbol", |d| d.name.as_str());
-			ui.colored_label(COLOR_OVERLAY_BLUE, format!("Editing: {def_name} (#{})", editing.definition_id.0));
-			if ui.button("Back to Scene").clicked() {
+				.map_or(i18n::tr_key(ui.ctx(), "symbols.symbol_fallback"), |d| d.name.as_str());
+			ui.colored_label(
+				COLOR_OVERLAY_BLUE,
+				format!("{}: {def_name} (#{})", i18n::tr_key(ui.ctx(), "timeline.editing_prefix"), editing.definition_id.0),
+			);
+			if ui.button(i18n::tr_key(ui.ctx(), "symbols.back_to_scene")).clicked() {
 				cx.commands.push(AnimationMessage::ExitSymbolEdit { document_id }.into());
 			}
 		} else {
-			ui.label(format!("{} definitions · {} instances", panel.definitions.len(), panel.instances.len()));
+			ui.label(format!(
+				"{} {} · {} {}",
+				panel.definitions.len(),
+				i18n::tr_key(ui.ctx(), "symbols.definitions"),
+				panel.instances.len(),
+				i18n::tr_key(ui.ctx(), "symbols.instances")
+			));
 		}
 	});
 }
@@ -133,9 +153,9 @@ fn draw_definition_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id
 		.line_segment([pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.max.y)], Stroke::new(1., COLOR_2_MILDBLACK));
 
 	let shared_hint = if def.instance_count > 1 {
-		format!(" · shared x{}", def.instance_count)
+		format!(" · {} x{}", i18n::tr_key(ui.ctx(), "symbols.shared"), def.instance_count)
 	} else {
-		format!(" · {} inst", def.instance_count)
+		format!(" · {} {}", def.instance_count, i18n::tr_key(ui.ctx(), "symbols.inst"))
 	};
 	ui.painter().text(
 		pos2(rect.min.x + 10., rect.center().y),
@@ -145,7 +165,13 @@ fn draw_definition_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id
 		COLOR_F_WHITE,
 	);
 
-	let meta = format!("{} clips · {} slots", def.clip_count, def.slot_count);
+	let meta = format!(
+		"{} {} · {} {}",
+		def.clip_count,
+		i18n::tr_key(ui.ctx(), "symbols.clips"),
+		def.slot_count,
+		i18n::tr_key(ui.ctx(), "symbols.slots")
+	);
 	ui.painter().text(
 		pos2(rect.max.x - 10., rect.center().y),
 		Align2::RIGHT_CENTER,

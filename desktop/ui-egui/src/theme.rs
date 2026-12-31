@@ -168,8 +168,92 @@ const FAMILY_BOLD: &str = "SourceSansPro-Bold";
 const FAMILY_ITALIC: &str = "SourceSansPro-Italic";
 const FAMILY_BOLD_ITALIC: &str = "SourceSansPro-BoldItalic";
 pub(crate) const FAMILY_MATH: &str = "STIXTwoMath-Regular";
+const FAMILY_CJK: &str = "SystemCJK-Regular";
 const REGULAR: &str = "SourceSansPro-Regular";
 const CODE: &str = "SourceCodePro-Regular";
+
+/// Candidate system CJK font files in priority order (Regular / Simplified Chinese preferred).
+fn system_cjk_font_candidates() -> Vec<std::path::PathBuf> {
+	let mut candidates = Vec::new();
+	if let Ok(custom) = std::env::var("GRAPHITE_CJK_FONT_PATH") {
+		let trimmed = custom.trim();
+		if !trimmed.is_empty() {
+			candidates.push(std::path::PathBuf::from(trimmed));
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	{
+		for path in [
+			"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+			"/usr/share/fonts/opentype/source-han-sans/SourceHanSansCN-Regular.otf",
+			"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+			"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+			"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+			"/usr/share/fonts/truetype/arphic/uming.ttc",
+			"/mnt/c/Windows/Fonts/msyh.ttc",
+			"/mnt/c/Windows/Fonts/simhei.ttf",
+			"/mnt/c/Windows/Fonts/simsun.ttc",
+		] {
+			candidates.push(std::path::PathBuf::from(path));
+		}
+	}
+
+	#[cfg(target_os = "macos")]
+	{
+		for path in [
+			"/System/Library/Fonts/PingFang.ttc",
+			"/System/Library/Fonts/Hiragino Sans GB.ttc",
+			"/System/Library/Fonts/STHeiti Medium.ttc",
+			"/System/Library/Fonts/Supplemental/Songti.ttc",
+		] {
+			candidates.push(std::path::PathBuf::from(path));
+		}
+	}
+
+	#[cfg(target_os = "windows")]
+	{
+		for path in [
+			r"C:\Windows\Fonts\msyh.ttc",
+			r"C:\Windows\Fonts\simhei.ttf",
+			r"C:\Windows\Fonts\simsun.ttc",
+			r"C:\Windows\Fonts\Deng.ttf",
+		] {
+			candidates.push(std::path::PathBuf::from(path));
+		}
+	}
+
+	candidates
+}
+
+/// Probe and load the first available system CJK font for the fallback chain.
+pub(crate) fn probe_system_cjk_font() -> Option<(std::path::PathBuf, Vec<u8>)> {
+	for path in system_cjk_font_candidates() {
+		if let Ok(bytes) = std::fs::read(&path)
+			&& !bytes.is_empty()
+		{
+			return Some((path, bytes));
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	if let Ok(output) = std::process::Command::new("fc-match").args([":lang=zh-cn", "-f", "%{file}"]).output()
+		&& output.status.success()
+		&& let Ok(matched) = String::from_utf8(output.stdout)
+	{
+		let path = std::path::PathBuf::from(matched.trim());
+		if let Ok(bytes) = std::fs::read(&path)
+			&& !bytes.is_empty()
+		{
+			return Some((path, bytes));
+		}
+	}
+
+	None
+}
 
 pub(crate) fn family(bold: bool, italic: bool) -> FontFamily {
 	match (bold, italic) {
@@ -210,6 +294,14 @@ pub(crate) fn font_definitions() -> epaint::text::FontDefinitions {
 		definitions.font_data.insert(name.into(), Arc::new(data));
 	}
 
+	let has_cjk = if let Some((path, bytes)) = probe_system_cjk_font() {
+		tracing::debug!("Loaded system CJK fallback font from {}", path.display());
+		definitions.font_data.insert(FAMILY_CJK.into(), Arc::new(FontData::from_owned(bytes)));
+		true
+	} else {
+		false
+	};
+
 	let families: [(FontFamily, &[&str]); 6] = [
 		// The math font has symbols the others lack, such as the History panel's "↳"
 		(FontFamily::Proportional, &[REGULAR, CODE, FAMILY_MATH]),
@@ -220,7 +312,11 @@ pub(crate) fn font_definitions() -> epaint::text::FontDefinitions {
 		(FontFamily::Name(FAMILY_MATH.into()), &[FAMILY_MATH, REGULAR]),
 	];
 	for (family, names) in families {
-		definitions.families.insert(family, names.iter().map(|&name| name.into()).collect());
+		let mut list: Vec<String> = names.iter().map(|&name| name.into()).collect();
+		if has_cjk {
+			list.push(FAMILY_CJK.into());
+		}
+		definitions.families.insert(family, list);
 	}
 	definitions
 }
@@ -236,6 +332,26 @@ mod tests {
 		let mut fonts = fonts.with_pixels_per_point(1.);
 		for symbol in ['↳', '×', '…', '→', '∞', '°'] {
 			assert!(fonts.has_glyph(&egui::FontId::proportional(14.), symbol), "{symbol}");
+		}
+	}
+
+	#[test]
+	fn system_cjk_fallback_provides_chinese_glyphs_across_families() {
+		if probe_system_cjk_font().is_none() {
+			return;
+		}
+		let definitions = font_definitions();
+		assert!(definitions.font_data.contains_key(FAMILY_CJK));
+
+		let mut fonts = Fonts::new(TextOptions::default(), definitions);
+		let mut fonts = fonts.with_pixels_per_point(1.);
+		let sample = ['中', '文', '图', '层', '元', '件', '时', '间', '轴', '标', '记', '导', '出'];
+		let families = [FontFamily::Proportional, FontFamily::Monospace, family(true, false), family(false, true), family(true, true)];
+		for font_family in families {
+			let font_id = egui::FontId::new(14., font_family.clone());
+			for ch in sample {
+				assert!(fonts.has_glyph(&font_id, ch), "missing CJK glyph '{ch}' in family {font_family:?}");
+			}
 		}
 	}
 

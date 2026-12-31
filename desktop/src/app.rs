@@ -78,6 +78,7 @@ pub(crate) struct App {
 	ui_frame_received: bool,
 	ui_startup_buffer: Vec<Vec<FrontendMessage>>,
 	preferences: preferences::DesktopPreferences,
+	locale: String,
 	launch_documents: Option<Vec<PathBuf>>,
 	async_runtime_handle: tokio::runtime::Handle,
 	mcp_ipc_handle: Option<McpIpcHandle>,
@@ -248,6 +249,7 @@ impl App {
 			ui_initialized: false,
 			ui_startup_buffer: Vec::new(),
 			preferences,
+			locale: preferences::read_locale(),
 			launch_documents: Some(launch_documents),
 			async_runtime_handle,
 			mcp_ipc_handle,
@@ -1053,6 +1055,7 @@ impl App {
 			AppEvent::UiInitialized => {
 				self.ui_initialized = true;
 				self.ui_frame_received = false;
+				self.ui.send(UiCommand::SetLocale(self.locale.clone()));
 				for message in self.ui_startup_buffer.drain(..) {
 					self.ui.send(UiCommand::Message(message));
 				}
@@ -1060,6 +1063,17 @@ impl App {
 			AppEvent::TextFieldFocus { focused, answered_presses } => {
 				let released = self.press_hold.answer(focused, answered_presses);
 				self.dispatch_input(released);
+			}
+			AppEvent::ImeAreaChange(area) => {
+				if let Some(window) = &mut self.window {
+					window.update_ime(area);
+				}
+			}
+			AppEvent::LocaleChanged(locale) => {
+				if self.locale != locale {
+					self.locale = locale.clone();
+					preferences::write_locale(&locale);
+				}
 			}
 			AppEvent::DesktopWrapperMessage(message) => self.dispatch_desktop_wrapper_message(message),
 			AppEvent::McpIpcRequest(request) => self.enqueue_mcp_ipc_request(request),

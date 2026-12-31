@@ -84,13 +84,14 @@ fn row<'a>(style: &AtomLayoutStyle) -> ContainerAtom<'a> {
 	}
 }
 
-fn header_area<'a>(dialog: &DialogStore, style: &DialogStyle) -> ContainerAtom<'a> {
+fn header_area<'a>(ui: &Ui, dialog: &DialogStore, style: &DialogStyle) -> ContainerAtom<'a> {
 	let mut container = row(&style.header);
 	if dialog.icon.is_some() {
 		container.push_right(Atom::custom(IdSalt::new(ICON), Vec2::splat(style.icon_size)));
 	}
 	let text = &style.header.text_style;
-	container.push_right(text_label::line_atom(&dialog.title, text.font_id.clone(), text.color));
+	let title = crate::i18n::tr_ui(ui.ctx(), &dialog.title);
+	container.push_right(text_label::line_atom(title, text.font_id.clone(), text.color));
 	container
 }
 
@@ -122,7 +123,7 @@ pub(crate) fn show(ui: &Ui, cx: &mut Cx) {
 		.padding(style.padding)
 		.kept_open();
 	menu.show(ui, &mut true, |ui| {
-		let header_size = atoms::natural_size(ui, header_area(&cx.stores.dialog, &style));
+		let header_size = atoms::natural_size(ui, header_area(ui, &cx.stores.dialog, &style));
 		let (header_rect, _) = ui.allocate_exact_size(vec2(0., header_size.y), Sense::hover());
 
 		let span_style = SpanStyle {
@@ -186,7 +187,7 @@ pub(crate) fn show(ui: &Ui, cx: &mut Cx) {
 		}
 
 		let header_rect = Rect::from_min_size(header_rect.min, vec2(used_width, header_rect.height()));
-		let custom = header_area(&cx.stores.dialog, &style).measure(ui, header_rect.size()).paint_at(ui, header_rect);
+		let custom = header_area(ui, &cx.stores.dialog, &style).measure(ui, header_rect.size()).paint_at(ui, header_rect);
 		if let Some(name) = &cx.stores.dialog.icon
 			&& let Some(icon) = icons::icon(name)
 			&& let Some(icon_rect) = atoms::custom_rect(&custom, IdSalt::new(ICON))

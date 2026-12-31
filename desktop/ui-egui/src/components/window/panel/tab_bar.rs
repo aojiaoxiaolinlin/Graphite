@@ -129,8 +129,8 @@ pub(super) fn show_tab_bar(ui: &mut Ui, cx: &mut Cx, panel: Rect, tab_bar: Rect,
 	let close = props.tab_close_buttons.then(|| IconButton {
 		icon: "CloseX".to_string(),
 		size: styles.tab.close_button as u32,
-		tooltip_label: "Close Document".to_string(),
-		tooltip_description: "If it has unsaved changes, you're asked whether to save them first.".to_string(),
+		tooltip_label: crate::i18n::tr_key(ui.ctx(), "window.close_document").to_string(),
+		tooltip_description: crate::i18n::tr_key(ui.ctx(), "window.close_document_desc").to_string(),
 		..Default::default()
 	});
 	let mut rename_input = None;

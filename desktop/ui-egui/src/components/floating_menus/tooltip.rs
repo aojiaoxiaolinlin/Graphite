@@ -86,6 +86,17 @@ fn given_menu(id: Id, bounds: Rect) -> FloatingMenu {
 }
 
 fn show_menu(ui: &Ui, content: &TooltipContent, menu: FloatingMenu) {
+	let translated_label = crate::i18n::tr_ui(ui.ctx(), &content.label);
+	let translated;
+	let content = if translated_label != content.label {
+		translated = TooltipContent {
+			label: translated_label.to_string(),
+			..content.clone()
+		};
+		&translated
+	} else {
+		content
+	};
 	let style = theme::style::<TooltipStyle>(ui, &Classes::default(), WidgetState::Noninteractive);
 	let mut fonts = |job| ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
 	let shortcut_width = content.shortcut.as_ref().map(|shortcut| shortcut_label::width(ui, shortcut, ShortcutStyle::Default));

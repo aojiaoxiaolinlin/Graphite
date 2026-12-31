@@ -504,4 +504,28 @@ mod tests {
 		translator.translate(InputEvent::window_focused(false).build(), 1.0);
 		assert!(!translator.is_ime_composing());
 	}
+
+	#[test]
+	fn ime_enabled_without_preedit_preserves_single_key_and_combo_shortcuts() {
+		let mut translator = InputTranslator::default();
+
+		// Enabling IME on focus must not block single-key or modifier shortcuts while not composing.
+		assert!(translator.translate(InputEvent::ime(ImeAction::Enabled).build(), 1.0).is_none());
+		assert!(!translator.is_ime_composing());
+
+		let single = translator.translate(key_event(KeyCode::KeyP, "p"), 1.0);
+		assert!(matches!(single, Some(Translated::Key { down: true, .. })));
+
+		let mut combo_event = key_event(KeyCode::KeyZ, "z");
+		combo_event.modifiers.control = true;
+		let combo = translator.translate(combo_event, 1.0);
+		assert!(matches!(
+			combo,
+			Some(Translated::Key {
+				down: true,
+				modifiers,
+				..
+			}) if modifiers.contains(ModifierKeys::CONTROL)
+		));
+	}
 }

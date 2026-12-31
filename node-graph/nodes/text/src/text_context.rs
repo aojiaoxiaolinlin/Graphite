@@ -86,7 +86,60 @@ pub struct TextContext {
 	font_context: FontContext,
 	layout_context: LayoutContext<()>,
 	font_info_cache: HashMap<ResourceHash, (FamilyId, FontInfo)>,
+	cjk_fallback_family: Option<Option<String>>,
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+static SYSTEM_CJK_FONT_RESOURCE: std::sync::LazyLock<Option<Resource>> = std::sync::LazyLock::new(|| {
+	let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+	if let Ok(custom) = std::env::var("GRAPHITE_CJK_FONT_PATH") {
+		let trimmed = custom.trim();
+		if !trimmed.is_empty() {
+			candidates.push(std::path::PathBuf::from(trimmed));
+		}
+	}
+	#[cfg(target_os = "linux")]
+	{
+		for path in [
+			"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+			"/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+			"/usr/share/fonts/opentype/source-han-sans/SourceHanSansCN-Regular.otf",
+			"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+			"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+			"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+			"/mnt/c/Windows/Fonts/msyh.ttc",
+			"/mnt/c/Windows/Fonts/simhei.ttf",
+		] {
+			candidates.push(std::path::PathBuf::from(path));
+		}
+	}
+	#[cfg(target_os = "macos")]
+	{
+		for path in [
+			"/System/Library/Fonts/PingFang.ttc",
+			"/System/Library/Fonts/Hiragino Sans GB.ttc",
+			"/System/Library/Fonts/STHeiti Medium.ttc",
+		] {
+			candidates.push(std::path::PathBuf::from(path));
+		}
+	}
+	#[cfg(target_os = "windows")]
+	{
+		for path in [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\simsun.ttc"] {
+			candidates.push(std::path::PathBuf::from(path));
+		}
+	}
+	for path in candidates {
+		if let Ok(bytes) = std::fs::read(&path)
+			&& !bytes.is_empty()
+		{
+			return Some(Resource::new(bytes));
+		}
+	}
+	None
+});
 
 impl TextContext {
 	/// Access the thread-local TextContext instance for text processing operations
@@ -95,6 +148,18 @@ impl TextContext {
 		F: FnOnce(&mut TextContext) -> R,
 	{
 		THREAD_TEXT.with_borrow_mut(f)
+	}
+
+	fn cjk_fallback_family(&mut self) -> Option<String> {
+		if let Some(cached) = &self.cjk_fallback_family {
+			return cached.clone();
+		}
+		#[cfg(not(target_arch = "wasm32"))]
+		let family = SYSTEM_CJK_FONT_RESOURCE.as_ref().and_then(|resource| self.get_font_info(resource)).map(|(name, _)| name);
+		#[cfg(target_arch = "wasm32")]
+		let family = None;
+		self.cjk_fallback_family = Some(family.clone());
+		family
 	}
 
 	/// Get or cache font information for the given font resource.
@@ -121,15 +186,23 @@ impl TextContext {
 	/// Create a text layout from the given font resource and typesetting configuration.
 	pub fn layout_text(&mut self, text: &str, font: &Resource, typesetting: TypesettingConfig) -> Option<Layout<()>> {
 		let (font_family, font_info) = self.get_font_info(font)?;
+		let cjk_fallback = if text.is_ascii() { None } else { self.cjk_fallback_family() };
 
 		const DISPLAY_SCALE: f32 = 1.;
 		let mut builder = self.layout_context.ranged_builder(&mut self.font_context, text, DISPLAY_SCALE, false);
 
 		builder.push_default(StyleProperty::FontSize(typesetting.font_size as f32));
 		builder.push_default(StyleProperty::LetterSpacing(typesetting.letter_spacing as f32));
-		builder.push_default(StyleProperty::FontFamily(parley::FontFamily::Single(parley::FontFamilyName::Named(std::borrow::Cow::Owned(
-			font_family,
-		)))));
+		if let Some(cjk_family) = cjk_fallback.filter(|cjk| cjk != &font_family) {
+			builder.push_default(StyleProperty::FontFamily(parley::FontFamily::List(std::borrow::Cow::Owned(vec![
+				parley::FontFamilyName::Named(std::borrow::Cow::Owned(font_family)),
+				parley::FontFamilyName::Named(std::borrow::Cow::Owned(cjk_family)),
+			]))));
+		} else {
+			builder.push_default(StyleProperty::FontFamily(parley::FontFamily::Single(parley::FontFamilyName::Named(std::borrow::Cow::Owned(
+				font_family,
+			)))));
+		}
 		builder.push_default(StyleProperty::FontWeight(font_info.weight()));
 		builder.push_default(StyleProperty::FontStyle(font_info.style()));
 		builder.push_default(StyleProperty::FontWidth(font_info.width()));
@@ -201,5 +274,28 @@ impl TextContext {
 		let Some(max_height) = typesetting.max_height else { return false };
 		let bounds = self.bounding_box(text, font, typesetting, true);
 		max_height < bounds.y
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::FALLBACK_FONT_RESOURCE;
+
+	#[test]
+	fn cjk_canvas_text_resolves_glyph_outlines_with_system_fallback() {
+		#[cfg(not(target_arch = "wasm32"))]
+		if SYSTEM_CJK_FONT_RESOURCE.is_none() {
+			return;
+		}
+		let mut context = TextContext::default();
+		let text = "中文画布测试";
+		let bounds = context.bounding_box(text, &FALLBACK_FONT_RESOURCE, TypesettingConfig::default(), false);
+		assert!(bounds.x > 0. && bounds.y > 0., "expected positive bounds for CJK text, got {bounds:?}");
+
+		let paths = context
+			.to_path(text, &FALLBACK_FONT_RESOURCE, TypesettingConfig::default(), false)
+			.expect("CJK canvas text should shape to vector paths");
+		assert!(!paths.is_empty(), "expected non-empty vector outlines for CJK canvas text");
 	}
 }

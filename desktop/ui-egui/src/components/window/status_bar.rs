@@ -1,18 +1,22 @@
-use crate::components::editor::Cx;
+use crate::components::editor::{Cx, TooltipExt};
 use crate::components::layout::atoms;
 use crate::components::widgets::widget_layout::{self, SpanClass, SpanStyle};
+use crate::i18n;
+use crate::stores::tooltip::TooltipContent;
 use crate::theme::{self, *};
 use egui::class::Classes;
 use egui::widget_style::{AtomLayoutStyle, StyleArgs, WidgetState, WidgetStyle};
-use egui::{Align2, Atom, AtomExt, AtomKind, Color32, ContainerAtom, Frame, IdSalt, IntoSizedResult, Margin, Mesh, Rect, Shape, SizedAtomKind, TextWrapMode, Ui, UiBuilder, Vec2, pos2, vec2};
+use egui::{Align2, Atom, AtomExt, AtomKind, Color32, ContainerAtom, CornerRadius, FontId, Frame, IdSalt, IntoSizedResult, Margin, Mesh, Rect, Sense, Shape, SizedAtomKind, TextWrapMode, Ui, UiBuilder, Vec2, pos2, vec2};
 use graphite_editor::messages::layout::utility_types::layout_widget::LayoutTarget;
 
 pub(crate) const HEIGHT: f32 = 24.;
 const MARGIN: f32 = 4.;
 const FADE_WIDTH: f32 = 40.;
+const LOCALE_BUTTON_WIDTH: f32 = 42.;
 
 const HINTS: &str = "hints";
 const INFO: &str = "info";
+const LOCALE: &str = "locale";
 
 #[derive(Clone, Debug)]
 pub(crate) struct StatusBarStyle {
@@ -73,10 +77,12 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 	let info_width = widget_layout::natural_row_width(ui, &cx.stores.status_bar_info_layout, span(SpanClass::StatusBarInfo));
 	let mut info_group = container(&style.layout, Align2::RIGHT_TOP);
 	info_group.push_right(slot(INFO, vec2(info_width, rect.height())));
+	info_group.push_right(slot(LOCALE, vec2(LOCALE_BUTTON_WIDTH, rect.height())));
 	let custom = info_group.measure(ui, rect.size()).paint_at(ui, rect);
 	let Some(info) = atoms::custom_rect(&custom, IdSalt::new(INFO)) else {
 		return;
 	};
+	let locale_rect = atoms::custom_rect(&custom, IdSalt::new(LOCALE));
 
 	let mut hints_layout = style.layout.clone();
 	hints_layout.frame.inner_margin.right = 0;
@@ -112,4 +118,25 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 		|stores| &mut stores.status_bar_info_layout,
 		|cx, layout| widget_layout::show_row_of_natural_width(ui, cx, info.left_top(), layout, LayoutTarget::StatusBarInfo, span(SpanClass::StatusBarInfo)),
 	);
+
+	if let Some(locale_rect) = locale_rect {
+		let button_rect = locale_rect.shrink2(vec2(3., 3.));
+		let response = ui
+			.interact(button_rect, ui.scope_id().with("locale-switcher"), Sense::click())
+			.on_hover_tooltip(|| TooltipContent::new(i18n::tr_key(ui.ctx(), "locale.switch_tooltip"), "", &None));
+		let fill = if response.hovered() { COLOR_4_DIMGRAY } else { COLOR_3_DARKGRAY };
+		ui.painter().rect_filled(button_rect, CornerRadius::same(2), fill);
+		ui.painter().text(
+			button_rect.center(),
+			Align2::CENTER_CENTER,
+			cx.stores.i18n.locale().short_label(),
+			FontId::proportional(11.),
+			if response.hovered() { COLOR_F_WHITE } else { COLOR_E_NEARWHITE },
+		);
+		if response.clicked() {
+			let next = cx.stores.i18n.toggle();
+			i18n::set_context_locale(ui.ctx(), next);
+			ui.ctx().request_repaint();
+		}
+	}
 }

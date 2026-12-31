@@ -91,7 +91,12 @@ fn line_job(text: String, font: FontId, color: Color32, line_height: f32) -> Lay
 }
 
 fn layout(ui: &Ui, label: &Props, style: &TextLabelStyle, width: f32) -> Arc<Galley> {
-	let mut job = line_job(display_text(label), style.text.font_id.clone(), style.text.color, style.line_height);
+	let text = if label.enquote {
+		display_text(label)
+	} else {
+		crate::i18n::tr_ui(ui.ctx(), &label.value).to_string()
+	};
+	let mut job = line_job(text, style.text.font_id.clone(), style.text.color, style.line_height);
 	if label.multiline {
 		job.wrap = TextWrapping::wrap_at_width(width);
 		job.break_on_newline = true;

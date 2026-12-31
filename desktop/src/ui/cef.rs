@@ -49,6 +49,7 @@ impl UiBackend for Ui {
 			UiCommand::Input(event) => cef::UiCommand::Input(event),
 			UiCommand::Resized { width, height } => cef::UiCommand::Resized { width, height },
 			UiCommand::ScaleChanged(scale) => cef::UiCommand::ScaleChanged(scale),
+			UiCommand::SetLocale(_) => return,
 			UiCommand::Refresh => cef::UiCommand::Refresh,
 			UiCommand::BeginFrame => cef::UiCommand::BeginFrame,
 			UiCommand::Message(messages) => {
