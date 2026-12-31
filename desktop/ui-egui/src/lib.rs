@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 pub mod benchmark;
 mod components;
 mod cursor;
+pub mod i18n;
 mod icons;
 mod input;
 mod instance;

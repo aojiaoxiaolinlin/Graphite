@@ -375,6 +375,7 @@ impl InputState {
 				self.modifiers = modifiers.state();
 			}
 			WindowEvent::Focused(focused) => ui_callback(InputEvent::window_focused(*focused).modifiers(self.modifiers).build()),
+			WindowEvent::Ime(ime) => ui_callback(InputEvent::ime(ime).modifiers(self.modifiers).build()),
 			WindowEvent::KeyboardInput { event, .. } => ui_callback(InputEvent::key(event).modifiers(self.modifiers).build()),
 			_ => {}
 		}
@@ -969,5 +970,43 @@ mod tests {
 
 		let beside = process(&mut state, button(500., 200., ElementState::Pressed, left));
 		assert!(matches!(beside.editor[..], [InputMessage::PointerDown { .. }]));
+	}
+
+	#[test]
+	fn ime_events_bridge_to_the_ui_without_emitting_editor_input() {
+		use graphite_desktop_ui_types::ImeAction;
+		use winit::event::Ime;
+
+		let mut state = over_the_canvas();
+		let preedit = process(&mut state, WindowEvent::Ime(Ime::Preedit("zhongwen".to_string(), Some((0, 8)))));
+		assert!(preedit.editor.is_empty(), "{:?}", preedit.editor);
+		assert!(
+			matches!(
+				&preedit.ui[..],
+				[InputEvent {
+					kind: InputEventKind::Ime(ImeAction::Preedit {
+						text,
+						cursor_range: Some((0, 8)),
+					}),
+					..
+				}] if text == "zhongwen"
+			),
+			"{:?}",
+			preedit.ui
+		);
+
+		let commit = process(&mut state, WindowEvent::Ime(Ime::Commit("中文".to_string())));
+		assert!(commit.editor.is_empty(), "{:?}", commit.editor);
+		assert!(
+			matches!(
+				&commit.ui[..],
+				[InputEvent {
+					kind: InputEventKind::Ime(ImeAction::Commit(text)),
+					..
+				}] if text == "中文"
+			),
+			"{:?}",
+			commit.ui
+		);
 	}
 }

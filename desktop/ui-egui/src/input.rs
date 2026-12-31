@@ -1,8 +1,8 @@
 use crate::managers::file_drop::IncomingDrag;
 use crate::utility_functions::keyboard_entry::{localized_scan_code, modifier_keys};
-use egui::{Event, InputState, Key as EguiKey, Modifiers as EguiModifiers, MouseWheelUnit, PointerButton, Pos2, pos2, vec2};
+use egui::{Event, ImeEvent, InputState, Key as EguiKey, Modifiers as EguiModifiers, MouseWheelUnit, PointerButton, Pos2, pos2, vec2};
 use graphite_desktop_ui_types::{
-	DragAction, InputEvent, InputEventKind, KeyAction, Modifiers, MouseButton, PINCH_ZOOM_SPEED, Pen, PointerAction, SCROLL_LINE_HEIGHT, SCROLL_LINE_WIDTH, TOUCHPAD_SCROLL_SPEED,
+	DragAction, ImeAction, InputEvent, InputEventKind, KeyAction, Modifiers, MouseButton, PINCH_ZOOM_SPEED, Pen, PointerAction, SCROLL_LINE_HEIGHT, SCROLL_LINE_WIDTH, TOUCHPAD_SCROLL_SPEED,
 };
 use graphite_editor::messages::input_mapper::utility_types::keyboard::ModifierKeys;
 use graphite_editor::messages::input_mapper::utility_types::pointer::MouseKeys;
@@ -20,6 +20,8 @@ pub(crate) struct InputTranslator {
 	modifiers: EguiModifiers,
 	pointer: Option<Pos2>,
 	buttons: MouseKeys,
+	/// True while an IME preedit composition is active, suppressing editor shortcut translation.
+	ime_composing: bool,
 }
 
 pub(crate) enum Translated {
@@ -65,6 +67,12 @@ pub(crate) enum Translated {
 }
 
 impl InputTranslator {
+	/// Returns whether an IME preedit composition is currently active.
+	#[allow(dead_code)]
+	pub(crate) fn is_ime_composing(&self) -> bool {
+		self.ime_composing
+	}
+
 	pub(crate) fn translate(&mut self, input: InputEvent, scale: f32) -> Option<Translated> {
 		let InputEvent { kind, modifiers } = input;
 		let observe_only = modifiers.num_lock;
@@ -185,6 +193,11 @@ impl InputTranslator {
 				action,
 				..
 			} => {
+				// While an IME preedit composition is active, do not route raw keys to editor
+				// shortcuts or inject duplicate Text events into egui.
+				if self.ime_composing {
+					return None;
+				}
 				let down = action != KeyAction::Release;
 				let repeat = action == KeyAction::Repeat;
 				let egui_key = egui_key(&key_without_modifiers).or_else(|| egui_key(&key));
@@ -223,6 +236,35 @@ impl InputTranslator {
 				if !focused {
 					// Egui lets go of its modifiers too
 					self.modifiers = EguiModifiers::default();
+					if std::mem::take(&mut self.ime_composing) {
+						self.events.push(Event::Ime(ImeEvent::Preedit {
+							text: String::new(),
+							active_range_chars: None,
+						}));
+					}
+				}
+				None
+			}
+			InputEventKind::Ime(action) => {
+				match action {
+					ImeAction::Enabled | ImeAction::DeleteSurrounding { .. } => {}
+					ImeAction::Preedit { text, cursor_range } => {
+						let active_range_chars = byte_range_to_char_range(&text, cursor_range);
+						self.ime_composing = !text.is_empty();
+						self.events.push(Event::Ime(ImeEvent::Preedit { text, active_range_chars }));
+					}
+					ImeAction::Commit(text) => {
+						self.ime_composing = false;
+						self.events.push(Event::Ime(ImeEvent::Commit(text)));
+					}
+					ImeAction::Disabled => {
+						if std::mem::take(&mut self.ime_composing) {
+							self.events.push(Event::Ime(ImeEvent::Preedit {
+								text: String::new(),
+								active_range_chars: None,
+							}));
+						}
+					}
 				}
 				None
 			}
@@ -338,5 +380,128 @@ fn egui_key(key: &Key) -> Option<EguiKey> {
 		},
 		Key::Character(text) => EguiKey::from_name(text),
 		_ => None,
+	}
+}
+
+/// Convert a UTF-8 byte range `(start, end)` from winit's `Ime::Preedit` into a char-index range
+/// suitable for `egui::ImeEvent::Preedit`. Returns `None` if offsets are out of bounds or not on
+/// UTF-8 character boundaries.
+pub(crate) fn byte_range_to_char_range(text: &str, byte_range: Option<(usize, usize)>) -> Option<std::ops::Range<usize>> {
+	let (start, end) = byte_range?;
+	if start > end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+		return None;
+	}
+	let start_char = text[..start].chars().count();
+	let end_char = start_char + text[start..end].chars().count();
+	Some(start_char..end_char)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use winit::keyboard::{KeyCode, KeyLocation, SmolStr};
+
+	fn key_event(code: KeyCode, ch: &str) -> InputEvent {
+		InputEvent {
+			kind: InputEventKind::Key {
+				key: Key::Character(SmolStr::new(ch)),
+				key_without_modifiers: Key::Character(SmolStr::new(ch)),
+				physical_key: PhysicalKey::Code(code),
+				location: KeyLocation::Standard,
+				text: Some(SmolStr::new(ch)),
+				action: KeyAction::Press,
+			},
+			modifiers: Modifiers::default(),
+		}
+	}
+
+	#[test]
+	fn ime_preedit_and_commit_translate_to_egui_and_guard_shortcuts() {
+		let mut translator = InputTranslator::default();
+
+		// Normal key press before IME composition routes as a shortcut key.
+		let before = translator.translate(key_event(KeyCode::KeyV, "v"), 1.0);
+		assert!(matches!(before, Some(Translated::Key { down: true, .. })));
+		translator.events.clear();
+
+		// Multi-byte UTF-8 preedit: "中文" (6 bytes, 2 chars), cursor after first char (bytes 3..6 -> chars 1..2).
+		let preedit = InputEvent::ime(ImeAction::Preedit {
+			text: "中文".to_string(),
+			cursor_range: Some((3, 6)),
+		})
+		.build();
+		assert!(translator.translate(preedit, 1.0).is_none());
+		assert!(translator.is_ime_composing());
+		assert_eq!(
+			translator.events,
+			vec![Event::Ime(ImeEvent::Preedit {
+				text: "中文".to_string(),
+				active_range_chars: Some(1..2),
+			})]
+		);
+
+		// Raw key presses while composing must not leak into editor shortcut routing.
+		translator.events.clear();
+		assert!(translator.translate(key_event(KeyCode::KeyV, "v"), 1.0).is_none());
+		assert!(translator.events.is_empty());
+
+		// Committing text ends composition and emits egui::ImeEvent::Commit.
+		let commit = InputEvent::ime(ImeAction::Commit("中文".to_string())).build();
+		assert!(translator.translate(commit, 1.0).is_none());
+		assert!(!translator.is_ime_composing());
+		assert_eq!(translator.events, vec![Event::Ime(ImeEvent::Commit("中文".to_string()))]);
+
+		// Shortcut routing resumes immediately after commit.
+		let after = translator.translate(key_event(KeyCode::KeyV, "v"), 1.0);
+		assert!(matches!(after, Some(Translated::Key { down: true, .. })));
+	}
+
+	#[test]
+	fn empty_preedit_disable_and_blur_clear_ime_composition() {
+		let mut translator = InputTranslator::default();
+
+		let start = InputEvent::ime(ImeAction::Preedit {
+			text: "nihao".to_string(),
+			cursor_range: Some((0, 5)),
+		})
+		.build();
+		translator.translate(start, 1.0);
+		assert!(translator.is_ime_composing());
+
+		// Empty preedit dismisses composition.
+		translator.translate(InputEvent::ime(ImeAction::Preedit { text: String::new(), cursor_range: None }).build(), 1.0);
+		assert!(!translator.is_ime_composing());
+
+		// Disabled clears active composition and notifies egui with empty preedit.
+		translator.translate(
+			InputEvent::ime(ImeAction::Preedit {
+				text: "ni".to_string(),
+				cursor_range: None,
+			})
+			.build(),
+			1.0,
+		);
+		translator.events.clear();
+		translator.translate(InputEvent::ime(ImeAction::Disabled).build(), 1.0);
+		assert!(!translator.is_ime_composing());
+		assert_eq!(
+			translator.events,
+			vec![Event::Ime(ImeEvent::Preedit {
+				text: String::new(),
+				active_range_chars: None,
+			})]
+		);
+
+		// Losing window focus also clears composition.
+		translator.translate(
+			InputEvent::ime(ImeAction::Preedit {
+				text: "hao".to_string(),
+				cursor_range: None,
+			})
+			.build(),
+			1.0,
+		);
+		translator.translate(InputEvent::window_focused(false).build(), 1.0);
+		assert!(!translator.is_ime_composing());
 	}
 }
