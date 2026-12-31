@@ -4,21 +4,22 @@ use self::curve_editor::{CurveDragSession, draw_curve_channel};
 use crate::components::editor::{Cx, keep_state, take_state};
 use crate::components::layout::scrollbar::{self, Look};
 use crate::i18n;
-use crate::theme::{controls, tokens, *};
+use crate::icons::WorkbenchIcon as Icon;
+use crate::theme::{controls, tokens, with_alpha};
 use crate::{SequenceExportFormat, SequenceExportRequest};
-use egui::{Align2, Color32, CornerRadius, FontId, Id, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
+use egui::{Align2, Color32, FontId, Id, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use graphite_editor::messages::animation::AnimationMessage;
-use graphite_editor::messages::animation::panel::{AnimationPanelState, ChildTrackDetail, ClipId, ClipPanelDetail, MarkerEntry, SlotTrackDetail, Target, Timebase};
+use graphite_editor::messages::animation::panel::{AnimationPanelState, ChildTrackDetail, ClipId, ClipPanelDetail, InstanceId, MarkerEntry, SlotTrackDetail, Target, Timebase};
 use graphite_editor::messages::animation::view::{AnimationView, AnimationViewOptions};
 use graphite_editor::messages::portfolio::document::utility_types::misc::DocumentId;
 use graphite_editor::messages::prelude::DocumentMessage;
 use std::collections::{HashMap, HashSet};
 
-const TOOLBAR_HEIGHT: f32 = tokens::TOOLBAR_HEIGHT;
+const TOOLBAR_HEIGHT: f32 = tokens::BUTTON_SIZE + tokens::SPACE_SM;
 const RULER_HEIGHT: f32 = tokens::RULER_HEIGHT;
 const ROW_HEIGHT: f32 = tokens::ROW_HEIGHT;
 const CHILD_RULER_HEIGHT: f32 = tokens::SUB_RULER_HEIGHT;
-const HEADER_WIDTH: f32 = 204.;
+const HEADER_WIDTH: f32 = 220.;
 const MIN_TIMELINE_WIDTH: f32 = 120.;
 const PLAYHEAD_COLOR: Color32 = tokens::PLAYHEAD;
 const CHILD_PLAYHEAD_COLOR: Color32 = tokens::CHILD_PLAYHEAD;
@@ -56,16 +57,47 @@ impl Default for SequenceDialogState {
 
 #[derive(Clone, Default)]
 struct TimelineUiState {
-	expanded_children: HashSet<Vec<u64>>,
-	selected_slot: Option<(ClipId, String)>,
+	expanded_children: HashSet<Vec<InstanceId>>,
+	selection: Option<TrackSelection>,
 	draft_attachment: String,
 	draft_start_frame: u32,
 	draft_end_frame: u32,
-	expanded_curves: HashSet<(ClipId, Target)>,
-	selected_curve_key: HashMap<(ClipId, Target), usize>,
-	selected_curve_segment: HashMap<(ClipId, Target), usize>,
+	expanded_curves: HashSet<Id>,
+	selected_curve_key: HashMap<Id, usize>,
+	selected_curve_segment: HashMap<Id, usize>,
 	active_curve_drag: Option<CurveDragSession>,
 	sequence_dialog: SequenceDialogState,
+}
+
+#[derive(Clone)]
+enum TrackSelection {
+	Slot { path: Vec<InstanceId>, clip_id: ClipId, name: String },
+	Curve { id: Id, clip_id: ClipId, target: Target },
+}
+
+impl TrackSelection {
+	/// The same clip can occur at several local times. Follow the selected placement,
+	/// including the path prefix when editing inside an instance.
+	fn slot_at<'a>(&self, clip: &'a ClipPanelDetail, tick: u64, timebase: Timebase) -> Option<(ClipId, u32, Option<u64>, &'a SlotTrackDetail)> {
+		let Self::Slot { path, clip_id, name } = self else { return None };
+		let mut children = &clip.children;
+		let mut slots = &clip.slots;
+		let mut duration = clip.duration;
+		let mut current = clip.clip_id;
+		let mut current_path = &[][..];
+		let mut local = Some(tick as f64);
+		while current_path != path {
+			let child = children.iter().find(|child| path.starts_with(&child.path))?;
+			local = local.and_then(|t| child.evaluate_local_time(t, timebase)).map(|time| time.tick);
+			current = child.clip_id;
+			duration = child.clip_duration;
+			slots = &child.slots;
+			current_path = &child.path;
+			children = &child.children;
+		}
+		let slot = slots.iter().find(|slot| current == *clip_id && slot.slot == *name)?;
+		Some((current, duration, local.map(|t| t as u64), slot))
+	}
 }
 
 #[derive(Clone, Copy)]
@@ -79,9 +111,9 @@ struct TrackLayout {
 
 impl TrackLayout {
 	fn new(panel_rect: Rect, duration: u32, ticks_per_frame: u32) -> Self {
-		let header_width = HEADER_WIDTH.min((panel_rect.width() - MIN_TIMELINE_WIDTH).max(80.));
-		let lane_min_x = panel_rect.min.x + header_width;
-		let lane_width = (panel_rect.max.x - lane_min_x).max(1.);
+		let header_width = (panel_rect.width() * 0.4).clamp(100., HEADER_WIDTH).min((panel_rect.width() - MIN_TIMELINE_WIDTH).max(80.));
+		let lane_min_x = panel_rect.min.x + header_width + tokens::SPACE_MD;
+		let lane_width = (panel_rect.max.x - lane_min_x - tokens::SPACE_MD).max(1.);
 		Self {
 			header_width,
 			lane_min_x,
@@ -92,13 +124,38 @@ impl TrackLayout {
 	}
 
 	fn x_for_tick(&self, tick: u64) -> f32 {
-		let clamped = (tick as f64 / f64::from(self.duration)).clamp(0., 1.) as f32;
+		self.x_for_time(tick as f64)
+	}
+
+	fn x_for_time(&self, tick: f64) -> f32 {
+		let clamped = (tick / f64::from(self.duration)).clamp(0., 1.) as f32;
 		self.lane_min_x + clamped * self.lane_width
 	}
 
+	fn time_for_x(&self, x: f32) -> f64 {
+		f64::from(((x - self.lane_min_x) / self.lane_width).clamp(0., 1.)) * f64::from(self.duration)
+	}
+
+	fn lane(&self, row: Rect) -> Rect {
+		Rect::from_min_max(pos2(self.lane_min_x, row.top()), pos2(self.lane_min_x + self.lane_width, row.bottom()))
+	}
+
+	fn major_step(&self) -> usize {
+		let frames = self.duration as f64 / f64::from(self.ticks_per_frame);
+		let digits = (self.duration / self.ticks_per_frame).max(1).ilog10() + 1;
+		let spacing = f64::from(digits) * 7. + 18.;
+		(frames * spacing / f64::from(self.lane_width)).ceil().max(1.) as usize
+	}
+
+	fn grid(&self, ui: &Ui, row: Rect) {
+		for frame in (0..=self.duration / self.ticks_per_frame).step_by(self.major_step()) {
+			let x = self.x_for_tick(u64::from(frame * self.ticks_per_frame));
+			ui.painter().vline(x, row.y_range(), Stroke::new(tokens::BORDER_WIDTH, tokens::GRID_LINE));
+		}
+	}
+
 	fn tick_for_x(&self, x: f32, snap_to_frame: bool) -> u64 {
-		let fraction = ((x - self.lane_min_x) / self.lane_width).clamp(0., 1.) as f64;
-		let raw = (fraction * f64::from(self.duration)).round() as u64;
+		let raw = self.time_for_x(x).round() as u64;
 		if snap_to_frame {
 			let step = u64::from(self.ticks_per_frame);
 			let frame = (raw + step / 2) / step;
@@ -113,18 +170,20 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	#[cfg(feature = "interaction-bench")]
 	let start = std::time::Instant::now();
 	let body = ui.max_rect();
+	ui.painter().rect_filled(body, 0., tokens::SURFACE_CANVAS);
 	let Some(document_id) = cx.stores.portfolio.documents.get(cx.stores.portfolio.active_document_index).map(|doc| doc.id) else {
-		draw_empty_message(ui, body, i18n::tr_key(ui.ctx(), "timeline.empty_no_doc"));
+		controls::empty_state(ui, body, i18n::tr_key(ui.ctx(), "timeline.empty_no_doc"));
 		return;
 	};
 
 	let view = cx.stores.portfolio.animation_views.get(&document_id).cloned();
 	let panel = cx.stores.portfolio.animation_panels.get(&document_id).cloned();
 	let (Some(view), Some(panel)) = (view, panel) else {
-		draw_empty_message(ui, body, i18n::tr_key(ui.ctx(), "timeline.waiting"));
+		controls::empty_state(ui, body, i18n::tr_key(ui.ctx(), "timeline.waiting"));
 		return;
 	};
 
+	let id = id.with((document_id, panel.active_clip.as_ref().map(|clip| clip.clip_id), panel.editing.as_ref().map(|edit| &edit.instance_path)));
 	let mut state: TimelineUiState = take_state(ui, id).unwrap_or_default();
 	let ticks_per_frame = view.timebase.ticks_per_frame().max(1);
 	let current_tick = view.tick;
@@ -137,7 +196,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	let content_rect = Rect::from_min_max(pos2(body.min.x, toolbar_rect.max.y), body.max);
 	let Some(clip) = panel.active_clip.as_ref() else {
 		state.sequence_dialog.open = false;
-		draw_empty_message(ui, content_rect, i18n::tr_key(ui.ctx(), "timeline.empty_no_clip"));
+		controls::empty_state(ui, content_rect, i18n::tr_key(ui.ctx(), "timeline.empty_no_clip"));
 		keep_state(ui, id, state);
 		return;
 	};
@@ -146,14 +205,18 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 		show_sequence_export_dialog(ui.ctx(), cx, id.with("seq_export_dialog"), document_id, &view, clip, ticks_per_frame, &mut state.sequence_dialog);
 	}
 
-	// Keep selected slot valid when clip switches or edits occur
-	if state.selected_slot.as_ref().is_none_or(|(cid, slot)| clip.find_slot(*cid, slot).is_none())
-		&& let Some(first_slot) = clip.slots.first()
-	{
-		select_slot(&mut state, clip.clip_id, first_slot, current_frame as u32);
+	let valid = match &state.selection {
+		Some(selection @ TrackSelection::Slot { .. }) => selection.slot_at(clip, current_tick, view.timebase).is_some(),
+		Some(TrackSelection::Curve { clip_id, target, .. }) => clip.find_curve(*clip_id, target).is_some(),
+		None => false,
+	};
+	if !valid {
+		state.selection = None;
+		if let Some(slot) = clip.slots.first() {
+			select_slot(&mut state, &[], clip.clip_id, slot, current_frame as u32);
+		}
 	}
 
-	let layout = TrackLayout::new(content_rect, clip.duration, ticks_per_frame);
 	#[cfg(feature = "interaction-bench")]
 	{
 		crate::benchmark::record("tick", current_tick);
@@ -166,16 +229,17 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 
 	// 2. Frame/tick ruler with direct click & drag scrubbing
 	let ruler_rect = Rect::from_min_size(content_rect.min, vec2(content_rect.width(), RULER_HEIGHT));
-	show_ruler(ui, cx, id.with("ruler"), ruler_rect, &layout, current_tick, clip);
 
 	// 3. Scrollable track list (markers, slots, expandable nested child tracks with parent/child local ticks)
-	let has_editable_slot = state.selected_slot.as_ref().is_some_and(|(cid, slot)| clip.find_slot(*cid, slot).is_some());
-	let editor_bar_height = if has_editable_slot { 28. } else { 0. };
-	let tracks_rect = Rect::from_min_max(pos2(content_rect.min.x, ruler_rect.max.y), pos2(content_rect.max.x, (content_rect.max.y - editor_bar_height).max(ruler_rect.max.y)));
+	let editor_bar_height = tokens::TOOLBAR_HEIGHT;
+	let tracks_rect = Rect::from_min_max(
+		pos2(content_rect.min.x, ruler_rect.max.y),
+		pos2(content_rect.max.x, (content_rect.max.y - editor_bar_height).max(ruler_rect.max.y)),
+	);
 
 	let mut tracks_ui = ui.new_child(UiBuilder::new().id_salt(id.with("tracks")).max_rect(tracks_rect));
 	tracks_ui.shrink_clip_rect(tracks_rect);
-	scrollbar::show_area(
+	let tracks = scrollbar::show_area(
 		&mut tracks_ui,
 		id.with("scroll"),
 		Look::SCROLLABLE,
@@ -189,37 +253,43 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 
 			if !clip.markers.is_empty() {
 				let row_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, ROW_HEIGHT));
-				draw_markers_row(ui, cx, id.with("markers"), row_rect, &row_layout, &clip.markers, 0, true);
+				draw_markers_row(ui, cx, id.with("markers"), row_rect, &row_layout, &clip.markers, 0, Some(current_tick as f64));
 				y += ROW_HEIGHT;
 			}
 
 			for slot in &clip.slots {
 				let row_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, ROW_HEIGHT));
-				let selected = state.selected_slot.as_ref().is_some_and(|(cid, name)| *cid == clip.clip_id && name == &slot.slot);
-				if draw_slot_row(ui, cx, id.with(("slot", clip.clip_id.0, &slot.slot)), row_rect, &row_layout, slot, current_tick as f64, 0, selected, true) {
-					select_slot(&mut state, clip.clip_id, slot, current_frame as u32);
-				}
+
+				draw_slot_row(
+					ui,
+					cx,
+					id.with(("slot", &slot.slot)),
+					row_rect,
+					&row_layout,
+					slot,
+					Some(current_tick as f64),
+					&[],
+					clip.clip_id,
+					0,
+					&mut state,
+				);
 				y += ROW_HEIGHT;
 			}
 
 			for child in &clip.children {
-				y = draw_child_subtree(ui, cx, id, origin.x, width, y, &row_layout, child, current_tick as f64, panel.timebase, 0, &mut state);
+				y = draw_child_subtree(ui, cx, id, origin.x, width, y, &row_layout, child, Some(current_tick as f64), &panel, 0, &mut state);
 			}
 
 			if !clip.curves.is_empty() {
 				let section_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, tokens::SECTION_HEADER_HEIGHT));
-				controls::section_header(
-					ui,
-					section_rect,
-					&format!("{} ({})", i18n::tr_key(ui.ctx(), "timeline.curves_section"), clip.curves.len()),
-				);
+				controls::section_header(ui, section_rect, &format!("{} ({})", i18n::tr_key(ui.ctx(), "timeline.curves_section"), clip.curves.len()));
 				y += tokens::SECTION_HEADER_HEIGHT;
 
-				for (idx, curve) in clip.curves.iter().enumerate() {
+				for curve in &clip.curves {
 					y = draw_curve_channel(
 						ui,
 						cx,
-						id.with(("curve", clip.clip_id.0, idx)),
+						id.with(("curve", &curve.target)),
 						origin.x,
 						width,
 						y,
@@ -228,37 +298,33 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 						&panel.document_revision,
 						clip.clip_id,
 						curve,
-						current_tick,
+						Some(current_tick as f64),
 						0,
 						&mut state,
 					);
 				}
 			}
 
-			// Continuous parent playhead needle across root tracks
-			let playhead_x = row_layout.x_for_tick(current_tick);
-			ui.painter().line_segment(
-				[pos2(playhead_x, origin.y), pos2(playhead_x, y.max(origin.y + tracks_rect.height()))],
-				Stroke::new(1.5, PLAYHEAD_COLOR),
-			);
-
 			ui.expand_to_include_rect(Rect::from_min_max(origin, pos2(origin.x + width, y)));
+			row_layout
 		},
 	);
-
-	// 4. Bottom exposure & single-frame redraw bar
-	if editor_bar_height > 0. {
-		let bar_rect = Rect::from_min_max(pos2(content_rect.min.x, tracks_rect.max.y), content_rect.max);
-		show_exposure_editor_bar(ui, cx, id.with("exposure_bar"), bar_rect, clip, current_tick, panel.timebase, ticks_per_frame, &mut state);
-	}
+	// Use the actual scroll client width, including when expanded channels add a scrollbar.
+	show_ruler(ui, cx, id.with("ruler"), ruler_rect, &tracks.inner, current_tick, clip, &panel);
+	let bar_rect = Rect::from_min_max(pos2(content_rect.min.x, tracks_rect.max.y), content_rect.max);
+	show_exposure_editor_bar(ui, cx, id.with("exposure_bar"), bar_rect, clip, current_tick, view.timebase, ticks_per_frame, &mut state);
 
 	keep_state(ui, id, state);
 	#[cfg(feature = "interaction-bench")]
 	crate::benchmark::elapsed("timeline", start);
 }
 
-fn select_slot(state: &mut TimelineUiState, clip_id: ClipId, slot: &SlotTrackDetail, current_frame: u32) {
-	state.selected_slot = Some((clip_id, slot.slot.clone()));
+fn select_slot(state: &mut TimelineUiState, path: &[InstanceId], clip_id: ClipId, slot: &SlotTrackDetail, current_frame: u32) {
+	state.selection = Some(TrackSelection::Slot {
+		path: path.to_vec(),
+		clip_id,
+		name: slot.slot.clone(),
+	});
 	state.draft_attachment = slot
 		.attachments
 		.iter()
@@ -284,84 +350,108 @@ fn show_toolbar(
 	state: &mut TimelineUiState,
 ) {
 	controls::panel_toolbar(ui, id, rect, false, |ui| {
-		let play_label = if panel.playing {
-			i18n::tr_key(ui.ctx(), "timeline.pause")
-		} else {
-			i18n::tr_key(ui.ctx(), "timeline.play")
-		};
-		if controls::compact_button(ui, play_label, panel.playing).clicked() {
-			cx.commands.push(AnimationMessage::ToggleLivePreview.into());
-		}
-
-		if ui.button("|<").on_hover_text(i18n::tr_key(ui.ctx(), "timeline.restart_tooltip")).clicked() {
+		let locale = i18n::context_locale(ui.ctx());
+		let tr = |key| i18n::translate(locale, key);
+		ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
+		let step = u64::from(view.timebase.ticks_per_frame().max(1));
+		let max_tick = panel.active_clip.as_ref().map_or(u64::MAX, |clip| u64::from(clip.duration));
+		if controls::icon_button(ui, Icon::Start, tr("timeline.restart_tooltip"), false).clicked() {
 			cx.commands.push(AnimationMessage::RestartAnimation.into());
 		}
-
-		let step = u64::from(view.timebase.ticks_per_frame().max(1));
-		if ui.button("<").on_hover_text(i18n::tr_key(ui.ctx(), "timeline.prev_frame_tooltip")).clicked() {
-			cx.commands.push(AnimationMessage::SetTick { tick: current_tick.saturating_sub(step) }.into());
+		if controls::icon_button(ui, Icon::Previous, tr("timeline.prev_frame_tooltip"), false).clicked() {
+			cx.commands.push(
+				AnimationMessage::SetTick {
+					tick: current_tick.saturating_sub(step),
+				}
+				.into(),
+			);
 		}
-		if ui.button(">").on_hover_text(i18n::tr_key(ui.ctx(), "timeline.next_frame_tooltip")).clicked() {
-			let max_tick = panel.active_clip.as_ref().map_or(u64::MAX, |c| u64::from(c.duration));
-			cx.commands
-				.push(AnimationMessage::SetTick { tick: current_tick.saturating_add(step).min(max_tick) }.into());
+		let (icon, label) = if panel.playing { (Icon::Pause, "timeline.pause") } else { (Icon::Play, "timeline.play") };
+		if controls::icon_button(ui, icon, tr(label), panel.playing).clicked() {
+			cx.commands.push(AnimationMessage::ToggleLivePreview.into());
 		}
-		if ui
-			.add_enabled(!panel.clips.is_empty(), egui::Button::new(i18n::tr_key(ui.ctx(), "action.export_g2da")))
-			.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.export_g2da_tooltip"))
-			.clicked()
-		{
-			cx.stores.portfolio.export_g2da = Some(document_id);
+		if controls::icon_button(ui, Icon::Next, tr("timeline.next_frame_tooltip"), false).clicked() {
+			cx.commands.push(
+				AnimationMessage::SetTick {
+					tick: current_tick.saturating_add(step).min(max_tick),
+				}
+				.into(),
+			);
 		}
-		if ui
-			.add_enabled(panel.active_clip.is_some(), egui::Button::new(i18n::tr_key(ui.ctx(), "timeline.export_sequence")))
-			.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.export_sequence_tooltip"))
-			.clicked()
-		{
-			let ticks_per_frame = view.timebase.ticks_per_frame().max(1);
-			let max_frame = panel
-				.active_clip
-				.as_ref()
-				.map_or(0, |clip| (clip.duration / ticks_per_frame).saturating_sub(1));
-			state.sequence_dialog.start_frame = 0;
-			state.sequence_dialog.end_frame = max_frame;
-			state.sequence_dialog.open = true;
-		}
-
+		ui.separator();
+		let duration = panel.active_clip.as_ref().map_or(current_tick, |clip| u64::from(clip.duration));
 		let fps = view.timebase.fps();
 		let fps_text = if fps.q == 1 { format!("{} fps", fps.p) } else { format!("{}/{} fps", fps.p, fps.q) };
-		ui.label(format!("F{current_frame} | T{current_tick} | {fps_text}"));
-
-		if let Some(active) = &panel.active_clip
-			&& panel.clips.len() > 1
-		{
-			egui::ComboBox::from_id_salt(id.with("clip_select"))
-				.selected_text(format!("{} ({})", active.name, active.clip_id.0))
-				.show_ui(ui, |ui| {
-					for entry in &panel.clips {
-						let selected = entry.clip_id == active.clip_id;
-						if ui.selectable_label(selected, format!("{} [{}]", entry.name, entry.definition_name)).clicked() && !selected {
-							let mut options: AnimationViewOptions = view.options.clone();
-							options.clip_id = Some(entry.clip_id);
-							options.editing = None;
-							cx.commands.push(AnimationMessage::SetView { document_id, options }.into());
-						}
-					}
-				});
+		controls::readout(ui, &format!("F{current_frame}"), &format!("F{}", duration / step), tokens::FONT_EMPHASIS, tokens::PLAYHEAD).on_hover_text(format!("{current_tick} tick · {fps_text}"));
+		if ui.available_width() > 180. {
+			ui.add_space(tokens::SPACE_MD);
+			controls::readout(ui, &format!("{current_tick} tick"), &format!("{duration} tick"), tokens::FONT_MD, tokens::TEXT_SECONDARY);
 		}
+		if ui.available_width() > 210. {
+			ui.add_space(tokens::SPACE_MD);
+			controls::readout(ui, &fps_text, &fps_text, tokens::FONT_MD, tokens::TEXT_MUTED);
+		}
+		if ui.available_width() > 100. && controls::icon_button(ui, Icon::Onion, tr("workbench.onion"), view.options.onion_skin.enabled).clicked() {
+			let mut options = view.options.clone();
+			options.onion_skin.enabled = !options.onion_skin.enabled;
+			cx.commands.push(AnimationMessage::SetView { document_id, options }.into());
+		}
+		let required = 245. + if panel.clips.len() > 1 { 120. } else { 0. } + if panel.editing.is_some() { 100. } else { 0. };
+		secondary_controls(ui, required, |ui| {
+			if let Some(active) = &panel.active_clip
+				&& panel.clips.len() > 1
+			{
+				egui::ComboBox::from_id_salt(id.with("clip_select"))
+					.width(112.)
+					.truncate()
+					.selected_text(&active.name)
+					.show_ui(ui, |ui| {
+						for entry in &panel.clips {
+							let selected = entry.clip_id == active.clip_id;
+							if ui.selectable_label(selected, format!("{} [{}]", entry.name, entry.definition_name)).clicked() && !selected {
+								let mut options: AnimationViewOptions = view.options.clone();
+								options.clip_id = Some(entry.clip_id);
+								options.editing = None;
+								cx.commands.push(AnimationMessage::SetView { document_id, options }.into());
+							}
+						}
+					});
+			}
 
-		if let Some(editing) = &panel.editing {
-			let def_name = panel
-				.definitions
-				.iter()
-				.find(|d| d.definition_id == editing.definition_id)
-				.map_or(i18n::tr_key(ui.ctx(), "symbols.symbol_fallback"), |d| d.name.as_str());
-			ui.colored_label(tokens::ACCENT_PRIMARY, format!("{}: {def_name}", i18n::tr_key(ui.ctx(), "timeline.editing_prefix")));
-			if ui.button(i18n::tr_key(ui.ctx(), "timeline.exit_symbol")).clicked() {
+			if panel.editing.is_some() && controls::compact_button(ui, tr("timeline.exit_symbol"), false).clicked() {
 				cx.commands.push(AnimationMessage::ExitSymbolEdit { document_id }.into());
 			}
-		}
+			if ui
+				.add_enabled(!panel.clips.is_empty(), egui::Button::new(i18n::tr_key(ui.ctx(), "action.export_g2da")))
+				.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.export_g2da_tooltip"))
+				.clicked()
+			{
+				cx.stores.portfolio.export_g2da = Some(document_id);
+			}
+			if ui
+				.add_enabled(panel.active_clip.is_some(), egui::Button::new(i18n::tr_key(ui.ctx(), "timeline.export_sequence")))
+				.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.export_sequence_tooltip"))
+				.clicked()
+			{
+				let ticks_per_frame = view.timebase.ticks_per_frame().max(1);
+				let max_frame = panel.active_clip.as_ref().map_or(0, |clip| (clip.duration / ticks_per_frame).saturating_sub(1));
+				state.sequence_dialog.start_frame = 0;
+				state.sequence_dialog.end_frame = max_frame;
+				state.sequence_dialog.open = true;
+			}
+		});
 	});
+}
+
+fn secondary_controls(ui: &mut Ui, required: f32, controls: impl FnOnce(&mut Ui)) {
+	if ui.available_width() >= required {
+		controls(ui);
+	} else {
+		ui.menu_button(i18n::tr_key(ui.ctx(), "timeline.more"), |ui| {
+			controls::style_controls(ui);
+			controls(ui);
+		});
+	}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -417,7 +507,13 @@ fn show_sequence_export_dialog(
 				ui.horizontal(|ui| {
 					ui.add(egui::DragValue::new(&mut dialog.scale).speed(0.1).range(0.1..=16.0).suffix("x").fixed_decimals(2));
 					for preset in [0.5_f32, 1.0, 2.0] {
-						let label = if preset == 0.5 { "0.5x" } else if preset == 1.0 { "1x" } else { "2x" };
+						let label = if preset == 0.5 {
+							"0.5x"
+						} else if preset == 1.0 {
+							"1x"
+						} else {
+							"2x"
+						};
 						if controls::compact_button(ui, label, (dialog.scale - preset).abs() < 1e-3).clicked() {
 							dialog.scale = preset;
 						}
@@ -461,10 +557,7 @@ fn show_sequence_export_dialog(
 				if ui.button(i18n::tr_key(ctx, "timeline.seq_cancel")).clicked() {
 					dialog.open = false;
 				}
-				if ui
-					.add_enabled(validation_error.is_none(), egui::Button::new(i18n::tr_key(ctx, "timeline.seq_choose_folder")))
-					.clicked()
-				{
+				if ui.add_enabled(validation_error.is_none(), egui::Button::new(i18n::tr_key(ctx, "timeline.seq_choose_folder"))).clicked() {
 					cx.stores.portfolio.export_sequence = Some(SequenceExportRequest {
 						document_id,
 						clip_name: clip.name.clone(),
@@ -487,25 +580,67 @@ fn show_sequence_export_dialog(
 	}
 }
 
-fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout, current_tick: u64, clip: &ClipPanelDetail) {
-	ui.painter().rect_filled(rect, CornerRadius::ZERO, COLOR_3_DARKGRAY);
-	ui.painter()
-		.line_segment([pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.max.y)], Stroke::new(1., COLOR_1_NEARBLACK));
+fn fitted_text(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) {
+	if rect.width() < tokens::SPACE_LG || !ui.is_rect_visible(rect) {
+		return;
+	}
+	let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+	job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+	let galley = ui.painter().layout_job(job);
+	ui.painter().galley(rect.left_center() - vec2(0., galley.size().y * 0.5), galley, color);
+}
 
-	let header_rect = Rect::from_min_size(rect.min, vec2(layout.header_width, rect.height()));
-	ui.painter().text(
-		pos2(header_rect.min.x + 8., header_rect.center().y),
-		Align2::LEFT_CENTER,
-		format!("{} ({})", i18n::tr_key(ui.ctx(), "timeline.tracks"), clip.name),
-		FontId::proportional(11.),
-		COLOR_B_LIGHTGRAY,
+#[allow(clippy::too_many_arguments)]
+fn track_header(ui: &mut Ui, rect: Rect, depth: usize, icon: Icon, label: &str, color: Color32, expanded: Option<bool>, badge: Option<&str>) {
+	let center = rect.center().y;
+	let mut left = rect.left() + tokens::SPACE_MD + (depth as f32 * tokens::INDENT_STEP).min(rect.width() * 0.25);
+	let mut right = rect.right() - tokens::SPACE_SM;
+	if let Some(open) = expanded {
+		let points = if open {
+			vec![pos2(left, center - 2.), pos2(left + 8., center - 2.), pos2(left + 4., center + 3.)]
+		} else {
+			vec![pos2(left + 1., center - 4.), pos2(left + 6., center), pos2(left + 1., center + 4.)]
+		};
+		ui.painter().add(egui::Shape::convex_polygon(points, tokens::TEXT_MUTED, Stroke::NONE));
+		left += tokens::SPACE_LG;
+	}
+	icon.paint(ui, pos2(left + tokens::ICON_SIZE * 0.5, center), color);
+	left += tokens::ICON_SIZE + tokens::SPACE_XS;
+	if let Some(status) = badge {
+		let width = ui.painter().layout_no_wrap(status.into(), FontId::proportional(tokens::FONT_XS), color).size().x + 2. * tokens::SPACE_SM;
+		if right - left > width + 38. {
+			let badge = Rect::from_min_size(pos2(right - width, center - 8.), vec2(width, 16.));
+			controls::badge(ui, badge, status, with_alpha(color, 0.12), with_alpha(color, 0.45), color);
+			right = badge.left() - tokens::SPACE_XS;
+		}
+	}
+	fitted_text(
+		ui,
+		Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom())),
+		label,
+		FontId::proportional(tokens::FONT_MD),
+		tokens::TEXT_PRIMARY,
 	);
-	ui.painter().line_segment(
-		[pos2(header_rect.max.x, rect.min.y), pos2(header_rect.max.x, rect.max.y)],
-		Stroke::new(1., COLOR_1_NEARBLACK),
-	);
+	ui.painter().vline(rect.right(), rect.y_range(), Stroke::new(tokens::BORDER_WIDTH, tokens::BORDER_STRONG));
+}
 
-	let lane_rect = Rect::from_min_max(pos2(layout.lane_min_x, rect.min.y), rect.max);
+fn playhead(ui: &Ui, layout: &TrackLayout, row: Rect, tick: Option<f64>, nested: bool) {
+	if let Some(tick) = tick {
+		let color = if nested { CHILD_PLAYHEAD_COLOR } else { PLAYHEAD_COLOR };
+		ui.painter().vline(layout.x_for_time(tick), row.y_range(), Stroke::new(1.5, color));
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout, current_tick: u64, clip: &ClipPanelDetail, panel: &AnimationPanelState) {
+	ui.painter().rect_filled(rect, 0., tokens::SURFACE_HEADER);
+	ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(tokens::BORDER_WIDTH, tokens::BORDER_STRONG));
+	let header = Rect::from_min_size(rect.min, vec2(layout.header_width, rect.height()));
+	let count = super::symbols::scene_counts(panel).get(&clip.definition_id).copied().unwrap_or_default();
+	let shared = format!("{} × {count}", i18n::tr_key(ui.ctx(), "workbench.shared"));
+	track_header(ui, header, 0, Icon::Symbol, &clip.name, tokens::SHARED, None, (count > 0).then_some(&shared));
+	ui.interact(header, id.with("scope"), Sense::hover()).on_hover_text(format!("{} · {shared}", clip.name));
+	let lane_rect = layout.lane(rect);
 	#[cfg(feature = "interaction-bench")]
 	if *crate::benchmark::ENABLED {
 		*crate::benchmark::RULER.lock().unwrap() = Some(lane_rect);
@@ -529,69 +664,76 @@ fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout
 		cx.commands.push(AnimationMessage::SetScrubbing { scrubbing: false }.into());
 	}
 
-	draw_frame_ticks(ui, lane_rect, layout, COLOR_8_UPPERGRAY, COLOR_C_BRIGHTGRAY);
-
+	response.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.scrub"));
+	draw_frame_ticks(ui, lane_rect, layout, Some(current_tick as f64), false);
 	for marker in &clip.markers {
 		let x = layout.x_for_tick(u64::from(marker.time));
-		let pts = vec![pos2(x, lane_rect.max.y - 2.), pos2(x - 4., lane_rect.max.y - 9.), pos2(x + 4., lane_rect.max.y - 9.)];
-		ui.painter().add(egui::Shape::convex_polygon(pts, MARKER_COLOR, Stroke::NONE));
+		if (x - layout.x_for_tick(current_tick)).abs() > 16. {
+			let y = rect.bottom();
+			ui.painter()
+				.add(egui::Shape::convex_polygon(vec![pos2(x, y), pos2(x - 4., y - 6.), pos2(x + 4., y - 6.)], MARKER_COLOR, Stroke::NONE));
+		}
 	}
-
-	let px = layout.x_for_tick(current_tick);
-	let head = Rect::from_center_size(pos2(px, lane_rect.center().y), vec2(8., 14.));
-	ui.painter().rect_filled(head, CornerRadius::same(2), PLAYHEAD_COLOR);
 }
 
-fn draw_frame_ticks(ui: &mut Ui, lane_rect: Rect, layout: &TrackLayout, tick_color: Color32, label_color: Color32) {
-	let total_frames = (layout.duration / layout.ticks_per_frame).max(1);
-	let label_step = ((total_frames as f32 / (layout.lane_width / 36.).max(1.)).ceil() as u32).max(1);
-	for frame in 0..=total_frames {
-		let tick = u64::from(frame) * u64::from(layout.ticks_per_frame);
-		let x = layout.x_for_tick(tick);
-		let major = frame % label_step == 0;
-		let tick_h = if major { 7. } else { 4. };
-		ui.painter()
-			.line_segment([pos2(x, lane_rect.max.y - tick_h), pos2(x, lane_rect.max.y)], Stroke::new(1., tick_color));
-		if major {
-			ui.painter()
-				.text(pos2(x + 2., lane_rect.min.y + 2.), Align2::LEFT_TOP, format!("{frame}"), FontId::proportional(10.), label_color);
+fn draw_frame_ticks(ui: &Ui, lane: Rect, layout: &TrackLayout, tick: Option<f64>, nested: bool) {
+	let major = layout.major_step();
+	let last = layout.duration / layout.ticks_per_frame;
+	let color = if nested { CHILD_PLAYHEAD_COLOR } else { PLAYHEAD_COLOR };
+	let font = tokens::numerals(tokens::FONT_SM);
+	let head = tick.map(|tick| {
+		let visible_tick = if nested { tick.min(f64::from(layout.duration).next_down()) } else { tick };
+		let frame = (visible_tick / f64::from(layout.ticks_per_frame)) as u64;
+		let text = ui.painter().layout_no_wrap(frame.to_string(), font.clone(), tokens::SURFACE_WINDOW);
+		let width = (text.size().x + 10.).max(24.).min(lane.width());
+		let x = layout.x_for_time(tick);
+		let left = (x - width * 0.5).max(lane.left()).min(lane.right() - width);
+		let rect = Rect::from_min_size(pos2(left, lane.top() + 1.), vec2(width, lane.height() - 2.));
+		(rect, text, x)
+	});
+	// Limit even the minor marks to visible resolution on very long clips.
+	let minor = if last as f32 * 5. > lane.width() { major } else { 1 };
+	for frame in (0..=last).step_by(minor) {
+		let x = layout.x_for_tick(u64::from(frame * layout.ticks_per_frame));
+		let labeled = (frame as usize).is_multiple_of(major);
+		let height = if labeled { 5. } else { 3. };
+		ui.painter().vline(x, lane.bottom() - height..=lane.bottom(), Stroke::new(tokens::BORDER_WIDTH, tokens::GRID_AXIS));
+		if labeled {
+			let text = ui.painter().layout_no_wrap(frame.to_string(), font.clone(), tokens::TEXT_MUTED);
+			let rect = Rect::from_center_size(pos2(x, lane.center().y - 1.), text.size());
+			if rect.right() <= lane.right() + tokens::SPACE_SM && rect.left() >= lane.left() - tokens::SPACE_SM && head.as_ref().is_none_or(|(badge, _, _)| !badge.expand(3.).intersects(rect)) {
+				ui.painter().galley(rect.min, text, tokens::TEXT_MUTED);
+			}
 		}
+	}
+	if let Some((rect, text, x)) = head {
+		ui.painter().vline(x, lane.y_range(), Stroke::new(1.5, color));
+		ui.painter().rect_filled(rect, tokens::RADIUS_MD, color);
+		ui.painter().galley(rect.center() - text.size() * 0.5, text, tokens::SURFACE_WINDOW);
 	}
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_markers_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout, markers: &[MarkerEntry], indent: usize, jump_on_click: bool) {
-	ui.painter().rect_filled(rect, CornerRadius::ZERO, COLOR_2_MILDBLACK);
-	ui.painter()
-		.line_segment([pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.max.y)], Stroke::new(1., COLOR_1_NEARBLACK));
-	ui.painter().text(
-		pos2(rect.min.x + 8. + (indent as f32 * 14.), rect.center().y),
-		Align2::LEFT_CENTER,
-		format!("{} ({})", i18n::tr_key(ui.ctx(), "timeline.markers"), markers.len()),
-		FontId::proportional(11.),
-		MARKER_COLOR,
-	);
-	ui.painter().line_segment(
-		[pos2(layout.lane_min_x, rect.min.y), pos2(layout.lane_min_x, rect.max.y)],
-		Stroke::new(1., COLOR_1_NEARBLACK),
-	);
-
+fn draw_markers_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout, markers: &[MarkerEntry], depth: usize, tick: Option<f64>) {
+	controls::list_row_bg(ui, rect, false, false, false, true);
+	layout.grid(ui, rect);
+	let label = format!("{} ({})", i18n::tr_key(ui.ctx(), "timeline.markers"), markers.len());
+	let header = Rect::from_min_size(rect.min, vec2(layout.header_width, rect.height()));
+	fitted_text(ui, header.shrink2(vec2(tokens::SPACE_MD, 0.)), &label, FontId::proportional(tokens::FONT_MD), MARKER_COLOR);
 	for (index, marker) in markers.iter().enumerate() {
 		let x = layout.x_for_tick(u64::from(marker.time));
-		let badge = Rect::from_min_size(pos2(x + 2., rect.min.y + 4.), vec2(88., rect.height() - 8.));
-		let resp = ui.interact(badge, id.with(index), Sense::click());
-		ui.painter().circle_filled(pos2(x, rect.center().y), 3.5, MARKER_COLOR);
-		ui.painter().text(
-			pos2(x + 6., rect.center().y),
-			Align2::LEFT_CENTER,
-			&marker.name,
-			FontId::proportional(11.),
-			if resp.hovered() { COLOR_F_WHITE } else { MARKER_COLOR },
-		);
-		if jump_on_click && resp.clicked() {
+		let end = markers.get(index + 1).map_or(rect.right(), |next| layout.x_for_tick(u64::from(next.time)) - 5.);
+		let badge = Rect::from_min_max(pos2(x - 4., rect.top()), pos2((x + 120.).min(end).max(x + 4.), rect.bottom()));
+		let resp = ui.interact(badge, id.with(index), if depth == 0 { Sense::click() } else { Sense::hover() });
+		let color = if resp.hovered() { tokens::TEXT_PRIMARY } else { MARKER_COLOR };
+		ui.painter().circle_filled(pos2(x, rect.center().y), 3.5, color);
+		fitted_text(ui, Rect::from_min_max(pos2(x + 7., rect.top()), badge.max), &marker.name, FontId::proportional(tokens::FONT_SM), color);
+		if resp.clicked() {
 			cx.commands.push(AnimationMessage::SetTick { tick: u64::from(marker.time) }.into());
 		}
+		resp.on_hover_text(format!("{} · {} tick", marker.name, marker.time));
 	}
+	playhead(ui, layout, rect, tick, depth > 0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -602,56 +744,58 @@ fn draw_slot_row(
 	rect: Rect,
 	layout: &TrackLayout,
 	slot: &SlotTrackDetail,
-	local_tick: f64,
-	indent: usize,
-	selected: bool,
-	jump_on_exposure_click: bool,
-) -> bool {
-	let bg = if selected { COLOR_4_DIMGRAY } else { COLOR_3_DARKGRAY };
-	ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
-	ui.painter()
-		.line_segment([pos2(rect.min.x, rect.max.y), pos2(rect.max.x, rect.max.y)], Stroke::new(1., COLOR_2_MILDBLACK));
-
-	let header_rect = Rect::from_min_size(rect.min, vec2(layout.header_width, rect.height()));
-	let header_resp = ui.interact(header_rect, id.with("hdr"), Sense::click());
-	let active_art = slot.active_attachment(local_tick).unwrap_or(i18n::tr_key(ui.ctx(), "timeline.hidden"));
-	let label = format!("{}: {active_art}", slot.slot);
-	ui.painter().text(
-		pos2(header_rect.min.x + 8. + (indent as f32 * 14.), header_rect.center().y),
-		Align2::LEFT_CENTER,
-		label,
-		FontId::proportional(11.),
-		if selected { COLOR_F_WHITE } else { COLOR_E_NEARWHITE },
-	);
-	ui.painter().line_segment(
-		[pos2(layout.lane_min_x, rect.min.y), pos2(layout.lane_min_x, rect.max.y)],
-		Stroke::new(1., COLOR_1_NEARBLACK),
-	);
-
+	tick: Option<f64>,
+	path: &[InstanceId],
+	clip_id: ClipId,
+	depth: usize,
+	state: &mut TimelineUiState,
+) {
+	let header = Rect::from_min_size(rect.min, vec2(layout.header_width, rect.height()));
+	let response = ui.interact(header, id.with("hdr"), Sense::click());
+	let selected = matches!(&state.selection,Some(TrackSelection::Slot{path:selected, name, ..}) if selected == path && name == &slot.slot);
+	controls::list_row_bg(ui, rect, selected, false, response.hovered(), false);
+	layout.grid(ui, rect);
+	let active = match tick {
+		Some(t) => slot.active_attachment(t).unwrap_or(i18n::tr_key(ui.ctx(), "timeline.hidden")),
+		None => i18n::tr_key(ui.ctx(), "timeline.inactive"),
+	};
+	let label = format!("{} · {active}", slot.slot);
+	track_header(ui, header, depth, Icon::Onion, &label, tokens::ACCENT_PRIMARY, None, None);
+	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
+	if response.on_hover_text(&label).clicked() {
+		select_slot(state, path, clip_id, slot, tick.unwrap_or_default() as u32 / layout.ticks_per_frame);
+	}
 	for (idx, span) in slot.exposures.iter().enumerate() {
-		let x0 = layout.x_for_tick(u64::from(span.start));
-		let x1 = layout.x_for_tick(u64::from(span.end)).max(x0 + 6.);
-		let bar_rect = Rect::from_min_max(pos2(x0, rect.min.y + 3.), pos2(x1, rect.max.y - 3.));
-		let is_active = local_tick >= f64::from(span.start) && local_tick < f64::from(span.end);
-		let fill = if is_active { EXPOSURE_ACTIVE_FILL } else { EXPOSURE_FILL };
-		let resp = ui.interact(bar_rect, id.with(("exp", idx)), Sense::click());
-		ui.painter().rect_filled(bar_rect, CornerRadius::same(3), fill);
-		ui.painter()
-			.rect_stroke(bar_rect, CornerRadius::same(3), Stroke::new(1., COLOR_B_LIGHTGRAY), StrokeKind::Inside);
-		let text = span.attachment.as_deref().unwrap_or("∅");
-		ui.painter().text(
-			pos2(bar_rect.min.x + 4., bar_rect.center().y),
-			Align2::LEFT_CENTER,
-			text,
-			FontId::proportional(10.),
-			COLOR_F_WHITE,
-		);
-		if jump_on_exposure_click && resp.clicked() {
-			cx.commands.push(AnimationMessage::SetTick { tick: u64::from(span.start) }.into());
+		let start = layout.x_for_tick(u64::from(span.start));
+		let end = layout.x_for_tick(u64::from(span.end));
+		let bar = Rect::from_min_max(pos2(start, rect.top() + 3.), pos2(end, rect.bottom() - 3.));
+		let active = tick.is_some_and(|t| t >= f64::from(span.start) && t < f64::from(span.end));
+		let resp = ui.interact(bar, id.with(("exp", idx)), Sense::click());
+		let border = if resp.hovered() {
+			tokens::TEXT_PRIMARY
+		} else if active {
+			tokens::ACCENT_PRIMARY
+		} else {
+			tokens::GRID_AXIS
+		};
+		ui.painter().rect_filled(bar, tokens::RADIUS_SM, if active { EXPOSURE_ACTIVE_FILL } else { EXPOSURE_FILL });
+		ui.painter().rect_stroke(bar, tokens::RADIUS_SM, Stroke::new(1., border), StrokeKind::Inside);
+		let text = span.attachment.as_deref().unwrap_or(i18n::tr_key(ui.ctx(), "timeline.hidden"));
+		fitted_text(ui, bar.shrink2(vec2(tokens::SPACE_XS, 0.)), text, FontId::proportional(tokens::FONT_SM), tokens::TEXT_PRIMARY);
+		let hint = format!("{text} · [{}..{}) tick", span.start, span.end);
+		resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &hint));
+		if resp.on_hover_text(&hint).clicked() {
+			select_slot(state, path, clip_id, slot, span.start / layout.ticks_per_frame);
+			state.draft_end_frame = span.end.div_ceil(layout.ticks_per_frame);
+			if let Some(attachment) = &span.attachment {
+				state.draft_attachment.clone_from(attachment);
+			}
+			if path.is_empty() {
+				cx.commands.push(AnimationMessage::SetTick { tick: u64::from(span.start) }.into());
+			}
 		}
 	}
-
-	header_resp.clicked()
+	playhead(ui, layout, rect, tick, !path.is_empty());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -664,166 +808,156 @@ fn draw_child_subtree(
 	mut y: f32,
 	parent_layout: &TrackLayout,
 	child: &ChildTrackDetail,
-	parent_tick: f64,
-	timebase: Timebase,
+	parent_tick: Option<f64>,
+	panel: &AnimationPanelState,
 	depth: usize,
 	state: &mut TimelineUiState,
 ) -> f32 {
-	let path_key: Vec<u64> = child.path.iter().map(|i| i.0).collect();
-	let expanded = state.expanded_children.contains(&path_key);
+	let id = id.with((&child.path, child.clip_id));
+	let expanded = state.expanded_children.contains(&child.path);
 	#[cfg(feature = "interaction-bench")]
 	let expanded = expanded || *crate::benchmark::ENABLED;
-	let local = child.evaluate_local_time(parent_tick, timebase);
-
-	let row_rect = Rect::from_min_size(pos2(origin_x, y), vec2(width, ROW_HEIGHT));
-	ui.painter().rect_filled(row_rect, CornerRadius::ZERO, COLOR_2_MILDBLACK);
-	ui.painter()
-		.line_segment([pos2(row_rect.min.x, row_rect.max.y), pos2(row_rect.max.x, row_rect.max.y)], Stroke::new(1., COLOR_1_NEARBLACK));
-
-	let indent = 8. + (depth as f32 * 14.);
-	let toggle_rect = Rect::from_min_size(pos2(origin_x + indent, y + 4.), vec2(16., 16.));
-	let toggle_resp = ui.interact(toggle_rect, id.with(("child_toggle", &path_key)), Sense::click());
-	let arrow = if expanded { "v" } else { ">" };
-	ui.painter()
-		.text(toggle_rect.center(), Align2::CENTER_CENTER, arrow, FontId::proportional(11.), COLOR_C_BRIGHTGRAY);
-	if toggle_resp.clicked() {
-		if expanded {
-			state.expanded_children.remove(&path_key);
-		} else {
-			state.expanded_children.insert(path_key.clone());
+	let local = parent_tick.and_then(|t| child.evaluate_local_time(t, panel.timebase));
+	let row = |y, height| Rect::from_min_size(pos2(origin_x, y), vec2(width, height));
+	let rect = row(y, ROW_HEIGHT);
+	let header = Rect::from_min_size(rect.min, vec2(parent_layout.header_width, ROW_HEIGHT));
+	let resp = ui.interact(rect, id.with("toggle"), Sense::click());
+	controls::list_row_bg(ui, rect, false, false, resp.hovered(), true);
+	parent_layout.grid(ui, rect);
+	let instance_override = panel
+		.instances
+		.iter()
+		.find(|instance| instance.instance_id == child.instance_id)
+		.is_some_and(super::symbols::has_local_override);
+	let (icon, color, key) = if child.override_offset.is_some() || instance_override {
+		(Icon::Override, tokens::INSTANCE_OVERRIDE, "workbench.override")
+	} else {
+		(Icon::Symbol, tokens::SHARED, "workbench.shared")
+	};
+	let status = i18n::tr_key(ui.ctx(), key);
+	track_header(ui, header, depth, icon, &child.definition_name, color, Some(expanded), Some(status));
+	let label = format!("{} #{} · {status}", child.definition_name, child.instance_id.0);
+	resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, expanded, &label));
+	let start = parent_layout.x_for_tick(u64::from(child.start));
+	let end = parent_layout.x_for_tick(u64::from(child.end.unwrap_or(parent_layout.duration)));
+	let bar = Rect::from_min_max(pos2(start, rect.top() + 3.), pos2(end, rect.bottom() - 3.));
+	ui.painter().rect_filled(bar, tokens::RADIUS_SM, CHILD_BAR_FILL);
+	ui.painter().rect_stroke(bar, tokens::RADIUS_SM, Stroke::new(1., color), StrokeKind::Inside);
+	let time = local.map_or_else(|| i18n::tr_key(ui.ctx(), "timeline.inactive").into(), |lt| format!("F{} · {} tick", lt.frame, lt.tick as u64));
+	let bar_text = format!("{}  /  {time}", child.clip_name);
+	let mut caption = bar.shrink2(vec2(tokens::SPACE_SM, 0.));
+	if let Some(tick) = parent_tick {
+		let needle = parent_layout.x_for_time(tick);
+		let text_width = ui.painter().layout_no_wrap(bar_text.clone(), tokens::numerals(tokens::FONT_SM), tokens::TEXT_PRIMARY).size().x;
+		if needle >= caption.left() && needle < caption.left() + text_width && needle + tokens::SPACE_SM + text_width <= caption.right() {
+			caption.min.x = needle + tokens::SPACE_SM;
 		}
 	}
-
-	let local_label = match local {
-		Some(lt) if lt.overridden => format!("F{} (T{}*)", lt.frame, lt.tick.round() as u64),
-		Some(lt) => format!("F{} (T{})", lt.frame, lt.tick.round() as u64),
-		None => i18n::tr_key(ui.ctx(), "timeline.inactive").to_string(),
-	};
-	ui.painter().text(
-		pos2(toggle_rect.max.x + 4., row_rect.center().y),
-		Align2::LEFT_CENTER,
-		format!("{} · {} [{}]", child.definition_name, child.clip_name, local_label),
-		FontId::proportional(11.),
-		if local.is_some() { COLOR_E_NEARWHITE } else { COLOR_8_UPPERGRAY },
+	fitted_text(ui, caption, &bar_text, tokens::numerals(tokens::FONT_SM), tokens::TEXT_PRIMARY);
+	playhead(ui, parent_layout, rect, parent_tick, depth > 0);
+	let hint = format!(
+		"{label} · {bar_text} · {} {} tick",
+		i18n::tr_key(ui.ctx(), "symbols.offset"),
+		child.override_offset.unwrap_or(child.offset)
 	);
-	ui.painter().line_segment(
-		[pos2(parent_layout.lane_min_x, row_rect.min.y), pos2(parent_layout.lane_min_x, row_rect.max.y)],
-		Stroke::new(1., COLOR_1_NEARBLACK),
-	);
-
-	// Parent-space activation bar showing local frame mapping and offset
-	let x0 = parent_layout.x_for_tick(u64::from(child.start));
-	let x1 = parent_layout.x_for_tick(u64::from(child.end.unwrap_or(parent_layout.duration))).max(x0 + 6.);
-	let bar_rect = Rect::from_min_max(pos2(x0, row_rect.min.y + 4.), pos2(x1, row_rect.max.y - 4.));
-	ui.painter().rect_filled(bar_rect, CornerRadius::same(3), CHILD_BAR_FILL);
-	let bar_text = match local {
-		Some(lt) => format!("{} local F{} (off {})", child.clip_name, lt.frame, lt.effective_offset),
-		None => format!("{} [{}..{}]", child.clip_name, child.start, child.end.unwrap_or(parent_layout.duration)),
-	};
-	ui.painter().text(
-		pos2(bar_rect.min.x + 5., bar_rect.center().y),
-		Align2::LEFT_CENTER,
-		bar_text,
-		FontId::proportional(10.),
-		COLOR_F_WHITE,
-	);
-
+	if resp.on_hover_text(hint).clicked() && !state.expanded_children.remove(&child.path) {
+		state.expanded_children.insert(child.path.clone());
+	}
 	y += ROW_HEIGHT;
-
-	if expanded {
-		#[cfg(feature = "interaction-bench")]
-		crate::benchmark::record("expanded", child.clip_id.0);
-		let child_tick = local.map_or(0., |lt| lt.tick);
-		let child_layout = TrackLayout::new(Rect::from_min_size(pos2(origin_x, y), vec2(width, CHILD_RULER_HEIGHT)), child.clip_duration, parent_layout.ticks_per_frame);
-
-		// Local frame/tick scale sub-row for this nested child clip
-		let ruler_rect = Rect::from_min_size(pos2(origin_x, y), vec2(width, CHILD_RULER_HEIGHT));
-		ui.painter().rect_filled(ruler_rect, CornerRadius::ZERO, COLOR_3_DARKGRAY);
-		ui.painter()
-			.line_segment([pos2(ruler_rect.min.x, ruler_rect.max.y), pos2(ruler_rect.max.x, ruler_rect.max.y)], Stroke::new(1., COLOR_1_NEARBLACK));
-		let parent_frame = (parent_tick.max(0.) as u64) / u64::from(parent_layout.ticks_per_frame);
-		let parent_label = i18n::tr_key(ui.ctx(), "timeline.parent_label");
-		let local_word = i18n::tr_key(ui.ctx(), "timeline.local_label");
-		let sub_label = match local {
-			Some(lt) => format!("{parent_label} F{parent_frame} → {local_word} F{} (T{})", lt.frame, lt.tick.round() as u64),
-			None => format!("{parent_label} F{parent_frame} → {local_word} {}", i18n::tr_key(ui.ctx(), "timeline.inactive")),
-		};
-		ui.painter().text(
-			pos2(origin_x + 12. + ((depth + 1) as f32 * 14.), ruler_rect.center().y),
-			Align2::LEFT_CENTER,
-			sub_label,
-			FontId::proportional(10.),
-			CHILD_PLAYHEAD_COLOR,
-		);
-		ui.painter().line_segment(
-			[pos2(child_layout.lane_min_x, ruler_rect.min.y), pos2(child_layout.lane_min_x, ruler_rect.max.y)],
-			Stroke::new(1., COLOR_1_NEARBLACK),
-		);
-		let child_lane = Rect::from_min_max(pos2(child_layout.lane_min_x, ruler_rect.min.y), ruler_rect.max);
-		draw_frame_ticks(ui, child_lane, &child_layout, COLOR_6_LOWERGRAY, CHILD_PLAYHEAD_COLOR);
-		let local_start_y = y;
-		y += CHILD_RULER_HEIGHT;
-
-		if !child.markers.is_empty() {
-			let marker_rect = Rect::from_min_size(pos2(origin_x, y), vec2(width, ROW_HEIGHT));
-			draw_markers_row(ui, cx, id.with(("child_markers", &path_key)), marker_rect, &child_layout, &child.markers, depth + 2, false);
-			y += ROW_HEIGHT;
-		}
-
-		for slot in &child.slots {
-			let slot_rect = Rect::from_min_size(pos2(origin_x, y), vec2(width, ROW_HEIGHT));
-			let selected = state.selected_slot.as_ref().is_some_and(|(cid, name)| *cid == child.clip_id && name == &slot.slot);
-			if draw_slot_row(ui, cx, id.with(("child_slot", &path_key, &slot.slot)), slot_rect, &child_layout, slot, child_tick, depth + 2, selected, false) {
-				let frame = local.map_or(0, |lt| lt.frame as u32);
-				select_slot(state, child.clip_id, slot, frame);
-			}
-			y += ROW_HEIGHT;
-		}
-
-		// Local playhead line over this child's local ruler and slot rows
-		if let Some(lt) = local {
-			let local_x = child_layout.x_for_tick(lt.tick.round() as u64);
-			ui.painter()
-				.line_segment([pos2(local_x, local_start_y), pos2(local_x, y)], Stroke::new(1.5, CHILD_PLAYHEAD_COLOR));
-		}
-
-		for nested in &child.children {
-			y = draw_child_subtree(ui, cx, id, origin_x, width, y, &child_layout, nested, child_tick, timebase, depth + 1, state);
-		}
+	if !expanded {
+		return y;
 	}
-
+	#[cfg(feature = "interaction-bench")]
+	crate::benchmark::record("expanded", child.clip_id.0);
+	let tick = local.map(|lt| lt.tick);
+	let layout = TrackLayout {
+		duration: child.clip_duration.max(1),
+		..*parent_layout
+	};
+	let ruler = row(y, CHILD_RULER_HEIGHT);
+	ui.painter().rect_filled(ruler, 0., tokens::SURFACE_INPUT);
+	let parent = parent_tick.map_or_else(|| "–".into(), |t| format!("F{}", t as u64 / u64::from(layout.ticks_per_frame)));
+	let local_label = local.map_or_else(|| i18n::tr_key(ui.ctx(), "timeline.inactive").into(), |lt| format!("F{}", lt.frame));
+	let subtitle = format!(
+		"{} {parent} / {} {local_label}",
+		i18n::tr_key(ui.ctx(), "timeline.parent_label"),
+		i18n::tr_key(ui.ctx(), "timeline.local_label")
+	);
+	let gutter = Rect::from_min_size(ruler.min, vec2(layout.header_width, CHILD_RULER_HEIGHT));
+	fitted_text(ui, gutter.shrink2(vec2(tokens::SPACE_MD, 0.)), &subtitle, tokens::numerals(tokens::FONT_XS), CHILD_PLAYHEAD_COLOR);
+	draw_frame_ticks(ui, layout.lane(ruler), &layout, tick, true);
+	y += CHILD_RULER_HEIGHT;
+	if !child.markers.is_empty() {
+		draw_markers_row(ui, cx, id.with("markers"), row(y, ROW_HEIGHT), &layout, &child.markers, depth + 1, tick);
+		y += ROW_HEIGHT;
+	}
+	for slot in &child.slots {
+		draw_slot_row(
+			ui,
+			cx,
+			id.with(("slot", &slot.slot)),
+			row(y, ROW_HEIGHT),
+			&layout,
+			slot,
+			tick,
+			&child.path,
+			child.clip_id,
+			depth + 1,
+			state,
+		);
+		y += ROW_HEIGHT;
+	}
+	for curve in &child.curves {
+		y = draw_curve_channel(
+			ui,
+			cx,
+			id.with(("curve", &curve.target)),
+			origin_x,
+			width,
+			y,
+			&layout,
+			panel.document_id,
+			&panel.document_revision,
+			child.clip_id,
+			curve,
+			tick,
+			depth + 1,
+			state,
+		);
+	}
+	for nested in &child.children {
+		y = draw_child_subtree(ui, cx, id, origin_x, width, y, &layout, nested, tick, panel, depth + 1, state);
+	}
 	y
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show_exposure_editor_bar(
-	ui: &mut Ui,
-	cx: &mut Cx,
-	id: Id,
-	rect: Rect,
-	clip: &ClipPanelDetail,
-	root_tick: u64,
-	timebase: Timebase,
-	ticks_per_frame: u32,
-	state: &mut TimelineUiState,
-) {
-	let Some((target_clip_id, slot_name)) = state.selected_slot.clone() else { return };
-	let Some((clip_duration, slot_local_tick, slot)) = clip.find_slot_at(target_clip_id, &slot_name, root_tick as f64, timebase) else {
-		return;
-	};
-
-	let active_span = slot_local_tick.and_then(|local_tick| {
-		slot.exposures
-			.iter()
-			.find(|span| local_tick >= u64::from(span.start) && local_tick < u64::from(span.end))
-			.cloned()
-	});
-
+fn show_exposure_editor_bar(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, clip: &ClipPanelDetail, root_tick: u64, timebase: Timebase, ticks_per_frame: u32, state: &mut TimelineUiState) {
 	controls::panel_toolbar(ui, id, rect, true, |ui| {
-		ui.label(format!("{}: {}", i18n::tr_key(ui.ctx(), "timeline.slot"), slot.slot));
+		ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
+		let Some((target_clip_id, clip_duration, slot_local_tick, slot)) = state.selection.as_ref().and_then(|s| s.slot_at(clip, root_tick, timebase)) else {
+			show_history(ui, cx);
+			if let Some(TrackSelection::Curve { clip_id, target, .. }) = &state.selection
+				&& let Some((_, curve)) = clip.find_curve(*clip_id, target)
+			{
+				ui.separator();
+				ui.add(egui::Label::new(egui::RichText::new(&curve.label).color(tokens::CURVE_STROKE)).truncate());
+			}
+			return;
+		};
+		let active_span = slot_local_tick.and_then(|local_tick| slot.exposures.iter().find(|span| local_tick >= u64::from(span.start) && local_tick < u64::from(span.end)).cloned());
+
+		if rect.width() >= 650. {
+			ui.add_sized(
+				[92., 20.],
+				egui::Label::new(egui::RichText::new(&slot.slot).size(tokens::FONT_MD).color(tokens::ACCENT_PRIMARY)).truncate(),
+			);
+		}
 
 		if !slot.attachments.is_empty() {
 			egui::ComboBox::from_id_salt(id.with("att_select"))
+				.width(100.)
+				.truncate()
 				.selected_text(&state.draft_attachment)
 				.show_ui(ui, |ui| {
 					for att in &slot.attachments {
@@ -837,8 +971,7 @@ fn show_exposure_editor_bar(
 			if ui
 				.button(format!("{} F{local_frame}", i18n::tr_key(ui.ctx(), "timeline.redraw")))
 				.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.redraw_tooltip"))
-				.clicked()
-				&& !state.draft_attachment.is_empty()
+				.clicked() && !state.draft_attachment.is_empty()
 			{
 				cx.commands.push(
 					AnimationMessage::RedrawFrame {
@@ -852,69 +985,79 @@ fn show_exposure_editor_bar(
 			}
 		}
 
-		ui.label(i18n::tr_key(ui.ctx(), "timeline.span"));
-		let max_frame = (clip_duration / ticks_per_frame).max(1);
-		ui.add(egui::DragValue::new(&mut state.draft_start_frame).range(0..=max_frame.saturating_sub(1)));
-		ui.label("..");
-		if state.draft_end_frame <= state.draft_start_frame {
-			state.draft_end_frame = (state.draft_start_frame + 1).min(max_frame);
-		}
-		ui.add(egui::DragValue::new(&mut state.draft_end_frame).range((state.draft_start_frame + 1)..=max_frame));
+		secondary_controls(ui, 455., |ui| {
+			ui.label(i18n::tr_key(ui.ctx(), "timeline.span"));
+			let max_frame = clip_duration.div_ceil(ticks_per_frame).max(1);
+			state.draft_start_frame = state.draft_start_frame.min(max_frame - 1);
+			ui.add(egui::DragValue::new(&mut state.draft_start_frame).range(0..=max_frame.saturating_sub(1)));
+			ui.label("–");
+			if state.draft_end_frame <= state.draft_start_frame {
+				state.draft_end_frame = (state.draft_start_frame + 1).min(max_frame);
+			}
+			ui.add(egui::DragValue::new(&mut state.draft_end_frame).range((state.draft_start_frame + 1)..=max_frame));
 
-		if ui.button(i18n::tr_key(ui.ctx(), "timeline.set_exposure")).clicked() && !state.draft_attachment.is_empty() {
-			let start = state.draft_start_frame.saturating_mul(ticks_per_frame);
-			let end = state.draft_end_frame.saturating_mul(ticks_per_frame).min(clip_duration);
-			if start < end {
+			if ui.button(i18n::tr_key(ui.ctx(), "timeline.set_exposure")).clicked() && !state.draft_attachment.is_empty() {
+				let start = state.draft_start_frame.saturating_mul(ticks_per_frame);
+				let end = state.draft_end_frame.saturating_mul(ticks_per_frame).min(clip_duration);
+				if start < end {
+					cx.commands.push(
+						AnimationMessage::SetExposure {
+							clip_id: target_clip_id,
+							slot: slot.slot.clone(),
+							start,
+							end,
+							attachment: Some(state.draft_attachment.clone()),
+						}
+						.into(),
+					);
+				}
+			}
+
+			if let Some(span) = active_span
+				&& ui
+					.button(i18n::tr_key(ui.ctx(), "timeline.clear_span"))
+					.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.clear_span_tooltip"))
+					.clicked()
+			{
 				cx.commands.push(
-					AnimationMessage::SetExposure {
+					AnimationMessage::RemoveExposure {
 						clip_id: target_clip_id,
 						slot: slot.slot.clone(),
-						start,
-						end,
-						attachment: Some(state.draft_attachment.clone()),
+						start: span.start,
+						end: span.end,
 					}
 					.into(),
 				);
 			}
-		}
 
-		if let Some(span) = active_span
-			&& ui
-				.button(i18n::tr_key(ui.ctx(), "timeline.clear_span"))
-				.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.clear_span_tooltip"))
-				.clicked()
-		{
-			cx.commands.push(
-				AnimationMessage::RemoveExposure {
-					clip_id: target_clip_id,
-					slot: slot.slot.clone(),
-					start: span.start,
-					end: span.end,
-				}
-				.into(),
-			);
-		}
-
-		if ui
-			.button(i18n::tr_key(ui.ctx(), "menu.edit.undo"))
-			.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.undo_tooltip"))
-			.clicked()
-		{
-			cx.commands.push(DocumentMessage::Undo.into());
-		}
-
-		if ui
-			.button(i18n::tr_key(ui.ctx(), "timeline.redo"))
-			.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.redo_tooltip"))
-			.clicked()
-		{
-			cx.commands.push(DocumentMessage::Redo.into());
-		}
+			show_history(ui, cx);
+		});
 	});
 }
 
-fn draw_empty_message(ui: &mut Ui, rect: Rect, text: &str) {
-	controls::empty_state(ui, rect, text);
+fn show_history(ui: &mut Ui, cx: &mut Cx) {
+	if ui
+		.button(i18n::tr_key(ui.ctx(), "menu.edit.undo"))
+		.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.undo_tooltip"))
+		.clicked()
+	{
+		cx.commands.push(DocumentMessage::Undo.into());
+	}
+
+	if ui
+		.button(i18n::tr_key(ui.ctx(), "timeline.redo"))
+		.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.redo_tooltip"))
+		.clicked()
+	{
+		cx.commands.push(DocumentMessage::Redo.into());
+	}
+}
+
+#[cfg(test)]
+pub(super) fn swing_panel() -> AnimationPanelState {
+	let project: serde_json::Value = serde_json::from_str(include_str!("../../../../../editor/src/messages/portfolio/document/storage_tests/fixtures/swing.graphite")).unwrap();
+	let animation = serde_json::from_value(project["animation"].clone()).unwrap();
+	AnimationPanelState::new(DocumentId(1), "rev-1".into(), &animation, false, Some(ClipId(101)), None)
 }
 
 #[cfg(test)]
@@ -926,7 +1069,7 @@ mod tests {
 	use egui_kittest::Harness;
 	use egui_kittest::kittest::Queryable;
 	use graphite_editor::messages::animation::contract::{CubicBezierHandles, CurveEditOperation, CurveEditorMessage};
-	use graphite_editor::messages::animation::panel::{ClipListEntry, CurveTrackDetail, DefinitionId, ExposureSpan, InstanceId, Interpolation, Mode, Property, Target};
+	use graphite_editor::messages::animation::panel::{Interpolation, Property, Target};
 	use graphite_editor::messages::animation::view::AnimationViewOptions;
 	use graphite_editor::messages::frontend::utility_types::DocumentInfo;
 	use graphite_editor::messages::prelude::Message;
@@ -965,130 +1108,7 @@ mod tests {
 				tracks: Vec::new(),
 			}),
 		);
-		let glow_child = ChildTrackDetail {
-			instance_id: InstanceId(40),
-			path: vec![InstanceId(20), InstanceId(30), InstanceId(40)],
-			definition_id: DefinitionId(4),
-			definition_name: "glow".into(),
-			clip_id: ClipId(104),
-			clip_name: "glow".into(),
-			clip_duration: 6_000,
-			joint: None,
-			start: 8_000,
-			end: None,
-			offset: 1_000,
-			override_offset: None,
-			rate: 1.,
-			mode: Mode::Loop,
-			slots: vec![SlotTrackDetail {
-				slot: "light".into(),
-				joint: None,
-				default_attachment: None,
-				attachments: vec!["lit".into()],
-				exposures: vec![ExposureSpan {
-					start: 4_000,
-					end: 6_000,
-					attachment: Some("lit".into()),
-				}],
-			}],
-			markers: Vec::new(),
-			curves: Vec::new(),
-			children: Vec::new(),
-		};
-		let sword_child = ChildTrackDetail {
-			instance_id: InstanceId(30),
-			path: vec![InstanceId(20), InstanceId(30)],
-			definition_id: DefinitionId(3),
-			definition_name: "sword".into(),
-			clip_id: ClipId(103),
-			clip_name: "sword".into(),
-			clip_duration: 24_000,
-			joint: None,
-			start: 0,
-			end: None,
-			offset: 0,
-			override_offset: None,
-			rate: 1.,
-			mode: Mode::Once,
-			slots: Vec::new(),
-			markers: Vec::new(),
-			curves: Vec::new(),
-			children: vec![glow_child],
-		};
-		let hand_child = ChildTrackDetail {
-			instance_id: InstanceId(20),
-			path: vec![InstanceId(20)],
-			definition_id: DefinitionId(2),
-			definition_name: "hand".into(),
-			clip_id: ClipId(102),
-			clip_name: "grip".into(),
-			clip_duration: 24_000,
-			joint: Some("arm".into()),
-			start: 0,
-			end: None,
-			offset: 0,
-			override_offset: None,
-			rate: 1.,
-			mode: Mode::Once,
-			slots: Vec::new(),
-			markers: Vec::new(),
-			curves: Vec::new(),
-			children: vec![sword_child],
-		};
-		host.stores.portfolio.animation_panels.insert(
-			doc_id,
-			Box::new(AnimationPanelState {
-				document_id: doc_id,
-				document_revision: "rev-1".into(),
-				playing: false,
-				timebase,
-				active_clip: Some(ClipPanelDetail {
-					clip_id: ClipId(101),
-					definition_id: DefinitionId(1),
-					name: "swing".into(),
-					duration: 24_000,
-					slots: vec![SlotTrackDetail {
-						slot: "armArt".into(),
-						joint: Some("arm".into()),
-						default_attachment: Some("sleeve".into()),
-						attachments: vec!["redrawn".into(), "sleeve".into(), "smear".into()],
-						exposures: vec![ExposureSpan {
-							start: 12_000,
-							end: 14_000,
-							attachment: Some("smear".into()),
-						}],
-					}],
-					children: vec![hand_child],
-					markers: vec![MarkerEntry {
-						time: 12_000,
-						name: "sword_pass".into(),
-					}],
-					curves: vec![CurveTrackDetail {
-						label: "arm.rotation".into(),
-						target: Target::Joint {
-							joint: "arm".into(),
-							property: Property::Rotation,
-						},
-						interpolation: Interpolation::Linear,
-						keys: vec![0, 24_000],
-						values: vec![-1., 1.],
-						handles: Vec::new(),
-						time_channel: None,
-						scale_by: None,
-					}],
-				}),
-				clips: vec![ClipListEntry {
-					clip_id: ClipId(101),
-					definition_id: DefinitionId(1),
-					definition_name: "character".into(),
-					name: "swing".into(),
-					duration: 24_000,
-				}],
-				definitions: Vec::new(),
-				instances: Vec::new(),
-				editing: None,
-			}),
-		);
+		host.stores.portfolio.animation_panels.insert(doc_id, Box::new(swing_panel()));
 		host
 	}
 
@@ -1106,8 +1126,9 @@ mod tests {
 						stores: &mut host.stores,
 						commands: &mut host.commands,
 					};
-					let mut panel = ui.new_child(UiBuilder::new().max_rect(PANEL));
-					panel.shrink_clip_rect(PANEL);
+					let rect = ui.ctx().content_rect();
+					let mut panel = ui.new_child(UiBuilder::new().max_rect(rect));
+					panel.shrink_clip_rect(rect);
 					show(&mut panel, &mut cx, Id::unique("timeline"));
 				},
 				swing_host(),
@@ -1176,35 +1197,39 @@ mod tests {
 		assert!(h.state().commands.contains(&AnimationMessage::ToggleLivePreview.into()));
 
 		h.state_mut().commands.clear();
-		h.get_by_label(">").click();
+		h.get_by_label("Next Frame").click();
 		h.step();
 		assert!(h.state().commands.contains(&AnimationMessage::SetTick { tick: 13_000 }.into()));
 
 		h.state_mut().commands.clear();
 		h.get_by_label("Redraw F12").click();
 		h.step();
-		assert!(h.state().commands.contains(
-			&AnimationMessage::RedrawFrame {
-				clip_id: ClipId(101),
-				slot: "armArt".into(),
-				tick: 12_000,
-				attachment: "redrawn".into(),
-			}
-			.into()
-		));
+		assert!(
+			h.state().commands.contains(
+				&AnimationMessage::RedrawFrame {
+					clip_id: ClipId(101),
+					slot: "armArt".into(),
+					tick: 12_000,
+					attachment: "redrawn".into(),
+				}
+				.into()
+			)
+		);
 
 		h.state_mut().commands.clear();
 		h.get_by_label("Clear Span").click();
 		h.step();
-		assert!(h.state().commands.contains(
-			&AnimationMessage::RemoveExposure {
-				clip_id: ClipId(101),
-				slot: "armArt".into(),
-				start: 12_000,
-				end: 14_000,
-			}
-			.into()
-		));
+		assert!(
+			h.state().commands.contains(
+				&AnimationMessage::RemoveExposure {
+					clip_id: ClipId(101),
+					slot: "armArt".into(),
+					start: 12_000,
+					end: 14_000,
+				}
+				.into()
+			)
+		);
 
 		h.state_mut().commands.clear();
 		h.get_by_label("Undo").click();
@@ -1293,6 +1318,148 @@ mod tests {
 	}
 
 	#[test]
+	fn bilingual_swing_transport_and_curve_controls_fit_at_each_scale() {
+		let mut h = harness();
+		for &locale in i18n::Locale::ALL {
+			i18n::set_context_locale(&h.ctx, locale);
+			let tr = |key| i18n::translate(locale, key);
+			for scale in [1., 1.25, 1.5, 2.] {
+				h.set_pixels_per_point(scale);
+				h.step();
+				for width in [320., 480., 760., 1080.] {
+					h.set_size(vec2(width, 460.));
+					h.run();
+					assert_eq!(h.output().pixels_per_point, scale);
+					let frame = h.get_by_label("F12").rect();
+					let next = h.get_by_label(tr("timeline.next_frame_tooltip")).rect();
+					assert!(next.right() < frame.left() && frame.right() < width);
+					h.get_by_role_and_label(egui::Role::Button, "arm.rotation").click();
+					h.run();
+					assert!(h.get_by_label(tr("timeline.curve_cubic_bezier")).rect().right() <= width);
+					if width >= 760. {
+						assert!(h.get_by_label(tr("timeline.export_sequence")).rect().right() <= width);
+						let tick = h.get_by_label("12000 tick").rect();
+						assert!(tick.left() > frame.right());
+					}
+					let mut bounds = Vec::new();
+					for clipped in &h.output().shapes {
+						if let egui::Shape::Text(text) = &clipped.shape {
+							let rect = text.visual_bounding_rect();
+							let label = text.galley.text();
+							assert!(rect.right() <= width + 1., "{label} {rect:?} at {width} x {scale}");
+							for (prev, other) in &bounds {
+								assert!(!rect.shrink(0.5).intersects(*other), "{label} overlaps {prev} at {width} x {scale}");
+							}
+							bounds.push((label, rect));
+						}
+					}
+					h.get_by_role_and_label(egui::Role::Button, "arm.rotation").click();
+					h.run();
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn compact_toolbar_keeps_exports_reachable_and_onion_preserves_the_view() {
+		let mut h = harness();
+		h.get_by_label("Onion skin").click();
+		h.run();
+		let mut options = h.state().stores.portfolio.animation_views[&DocumentId(1)].options.clone();
+		options.onion_skin.enabled = true;
+		assert_eq!(h.state().commands, vec![Message::from(AnimationMessage::SetView { document_id: DocumentId(1), options })]);
+		h.set_size(vec2(320., 460.));
+		h.run();
+		let more = h.query_all_by_label("More").find(|node| node.rect().top() < TOOLBAR_HEIGHT).unwrap().rect().center();
+		click_at(&mut h, more);
+		h.run();
+		h.get_by_label("Export Sequence…");
+		h.get_by_label("Export G2DA…").click();
+		h.run();
+		assert_eq!(h.state_mut().stores.portfolio.export_g2da.take(), Some(DocumentId(1)));
+	}
+
+	#[test]
+	fn exposure_click_selects_its_half_open_range_and_nested_redraw_uses_the_selected_path() {
+		let mut h = harness();
+		let panel = h.state_mut().stores.portfolio.animation_panels.get_mut(&DocumentId(1)).unwrap();
+		let sword = &mut panel.active_clip.as_mut().unwrap().children[0].children[0];
+		let mut repeated = sword.children[0].clone();
+		repeated.instance_id = InstanceId(41);
+		repeated.path[2] = repeated.instance_id;
+		repeated.override_offset = Some(0);
+		sword.children.push(repeated);
+		h.run();
+		h.get_by_label("smear · [12000..14000) tick").click();
+		h.run();
+		h.get_by_label("Set Exposure").click();
+		h.run();
+		assert!(
+			h.state().commands.contains(
+				&AnimationMessage::SetExposure {
+					clip_id: ClipId(101),
+					slot: "armArt".into(),
+					start: 12000,
+					end: 14000,
+					attachment: Some("smear".into())
+				}
+				.into()
+			)
+		);
+		for label in ["hand #20 · Shared definition", "sword #30 · Shared definition", "glow #41 · Instance override", "light · lit"] {
+			h.get_by_label(label).click();
+			h.run();
+		}
+		h.state_mut().commands.clear();
+		h.get_by_label("Redraw F4").click();
+		h.run();
+		assert_eq!(
+			h.state().commands,
+			vec![Message::from(AnimationMessage::RedrawFrame {
+				clip_id: ClipId(104),
+				slot: "light".into(),
+				tick: 4000,
+				attachment: "lit".into()
+			})]
+		);
+		h.state_mut().stores.portfolio.animation_views.get_mut(&DocumentId(1)).unwrap().tick = 7_000;
+		h.run();
+		h.get_by_label("light · inactive");
+	}
+
+	#[test]
+	fn key_drag_snaps_to_the_ruler_and_escape_finishes_the_preview() {
+		let mut h = harness();
+		h.get_by_role_and_label(egui::Role::Button, "arm.rotation").click();
+		h.run();
+		let layout = TrackLayout::new(PANEL, 24_000, 1_000);
+		let top = TOOLBAR_HEIGHT + RULER_HEIGHT + ROW_HEIGHT * 4. + tokens::SECTION_HEADER_HEIGHT + tokens::CURVE_CONTROL_HEIGHT;
+		let graph = Rect::from_min_size(pos2(layout.lane_min_x, top), vec2(layout.lane_width, tokens::CURVE_GRAPH_HEIGHT));
+		let transform = curve_editor::CurveGraphTransform::new(graph, layout, (-1.3, 1.3));
+		let start = transform.pos_for(0., -1.);
+		let target = transform.pos_for(12_300., 0.);
+		h.hover_at(start);
+		h.drag_at(start);
+		h.step();
+		h.hover_at(target);
+		h.step();
+		assert!(h.state().commands.iter().any(|msg|matches!(msg,Message::Animation(AnimationMessage::CurveEdit{message: CurveEditorMessage::Preview(preview)}) if matches!(preview.operation,CurveEditOperation::MoveKeyframe{key_index:0,tick:12000,..}))));
+		h.state_mut().commands.clear();
+		h.key_press(egui::Key::Escape);
+		h.step();
+		h.hover_at(start);
+		h.step();
+		h.drop_at(start);
+		h.step();
+		assert_eq!(
+			h.state().commands,
+			vec![Message::from(AnimationMessage::CurveEdit {
+				message: CurveEditorMessage::CancelPreview { document_id: DocumentId(1) }
+			})]
+		);
+	}
+
+	#[test]
 	fn curve_editor_mode_switch_bezier_handle_drag_and_zh_cn_i18n() {
 		let mut h = harness();
 		h.step();
@@ -1332,7 +1499,7 @@ mod tests {
 		let graph_top = TOOLBAR_HEIGHT + RULER_HEIGHT + ROW_HEIGHT * 3. + tokens::SECTION_HEADER_HEIGHT + ROW_HEIGHT + tokens::CURVE_CONTROL_HEIGHT;
 		let lane_rect = Rect::from_min_max(pos2(layout.lane_min_x, graph_top), pos2(layout.lane_min_x + layout.lane_width, graph_top + tokens::CURVE_GRAPH_HEIGHT));
 		let curve_snapshot = h.state().stores.portfolio.animation_panels[&DocumentId(1)].active_clip.as_ref().unwrap().curves[0].clone();
-		let transform = curve_editor::CurveGraphTransform::new(lane_rect, 24_000, curve_editor::compute_value_range(&curve_snapshot));
+		let transform = curve_editor::CurveGraphTransform::new(lane_rect, layout, curve_editor::compute_value_range(&curve_snapshot));
 		let handle_start = transform.pos_for(8_000., -1. + 2. / 3.);
 		let handle_target = transform.pos_for(4_000., 0.8);
 
@@ -1364,6 +1531,7 @@ mod tests {
 			)
 		});
 		assert!(saw_commit, "releasing a Bezier handle drag must emit a single CurveEditorMessage::Commit");
+		assert_eq!(h.state().commands.len(), 1);
 
 		// Switch UI locale to zh-CN and verify localized curve & timeline buttons render and respond.
 		i18n::set_context_locale(&h.ctx, i18n::Locale::ZhCn);

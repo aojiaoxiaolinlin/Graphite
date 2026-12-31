@@ -1,41 +1,85 @@
 use crate::components::editor::Cx;
 use crate::components::layout::scrollbar::{self, Look};
-use crate::i18n;
-use crate::theme::{controls, tokens};
-use egui::{Align2, FontId, Id, Pos2, Rect, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
+use crate::i18n::{self, Locale, translate};
+use crate::icons::WorkbenchIcon;
+use crate::theme::{controls, tokens, with_alpha};
+use egui::{Color32, FontId, Id, Rect, Response, RichText, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
 use graphite_editor::messages::animation::AnimationMessage;
-use graphite_editor::messages::animation::panel::{AnimationPanelState, DefinitionId, InstanceId, ParameterValue, SymbolDefinitionEntry, SymbolInstanceEntry};
+use graphite_editor::messages::animation::panel::{AnimationPanelState, DefinitionId, InstanceId, ParameterValue, SymbolInstanceEntry};
 use graphite_editor::messages::animation::view::SymbolEditPath;
-use graphite_editor::messages::portfolio::document::utility_types::misc::DocumentId;
+use std::collections::BTreeMap;
 
 const HEADER_HEIGHT: f32 = tokens::TOOLBAR_HEIGHT;
 const SECTION_HEADER_HEIGHT: f32 = tokens::SECTION_HEADER_HEIGHT;
 const ROW_HEIGHT: f32 = tokens::LIST_ROW_HEIGHT;
 
-pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
-	let body = ui.max_rect();
-	let Some(document_id) = cx.stores.portfolio.documents.get(cx.stores.portfolio.active_document_index).map(|doc| doc.id) else {
-		draw_empty(ui, body, i18n::tr_key(ui.ctx(), "symbols.empty_no_doc"));
-		return;
-	};
-	let Some(panel) = cx.stores.portfolio.animation_panels.get(&document_id).cloned() else {
-		draw_empty(ui, body, i18n::tr_key(ui.ctx(), "symbols.waiting"));
-		return;
-	};
-
-	let header_rect = Rect::from_min_size(body.min, vec2(body.width(), HEADER_HEIGHT));
-	show_header(ui, cx, id.with("header"), header_rect, document_id, &panel);
-
-	let list_rect = Rect::from_min_max(pos2(body.min.x, header_rect.max.y), body.max);
-	if panel.definitions.is_empty() && panel.instances.is_empty() {
-		draw_empty(ui, list_rect, i18n::tr_key(ui.ctx(), "symbols.empty_no_defs"));
-		return;
+/// Each placement occurs once for every occurrence of its parent. Memoize counts up the
+/// definition DAG to avoid expanding every path through a shared subtree.
+pub(super) fn scene_counts(panel: &AnimationPanelState) -> BTreeMap<DefinitionId, usize> {
+	fn count(definition: DefinitionId, parents: &BTreeMap<DefinitionId, Vec<Option<DefinitionId>>>, counts: &mut BTreeMap<DefinitionId, usize>) -> usize {
+		if let Some(&total) = counts.get(&definition) {
+			return total;
+		}
+		counts.insert(definition, 0);
+		let total = parents
+			.get(&definition)
+			.into_iter()
+			.flatten()
+			.map(|parent| parent.map_or(1, |id| count(id, parents, counts)))
+			.fold(0, usize::saturating_add);
+		counts.insert(definition, total);
+		total
 	}
 
-	let editing_def = panel.editing.as_ref().map(|e| e.definition_id);
+	let mut parents = BTreeMap::new();
+	for instance in &panel.instances {
+		parents.entry(instance.definition_id).or_insert_with(Vec::new).push(instance.parent_definition_id);
+	}
+	let mut totals = BTreeMap::new();
+	for def in &panel.definitions {
+		count(def.definition_id, &parents, &mut totals);
+	}
+	totals
+}
 
-	let mut list_ui = ui.new_child(UiBuilder::new().id_salt(id.with("list")).max_rect(list_rect));
+pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
+	let body = ui.max_rect();
+	ui.painter().rect_filled(body, 0., tokens::SURFACE_PANEL);
+	let Some(document_id) = cx.stores.portfolio.documents.get(cx.stores.portfolio.active_document_index).map(|doc| doc.id) else {
+		controls::empty_state(ui, body, i18n::tr_key(ui.ctx(), "symbols.empty_no_doc"));
+		return;
+	};
+	let Some(panel) = cx.stores.portfolio.animation_panels.get(&document_id) else {
+		controls::empty_state(ui, body, i18n::tr_key(ui.ctx(), "symbols.waiting"));
+		return;
+	};
+
+	if panel.definitions.is_empty() && panel.instances.is_empty() {
+		controls::empty_state(ui, body, i18n::tr_key(ui.ctx(), "symbols.empty_no_defs"));
+		return;
+	}
+	let locale = i18n::context_locale(ui.ctx());
+	let tr = |key| translate(locale, key);
+	let editing_def = panel.editing.as_ref().map(|e| e.definition_id);
+	let header = Rect::from_min_size(body.min, vec2(body.width(), HEADER_HEIGHT));
+	controls::panel_toolbar(ui, id.with("header"), header, false, |ui| {
+		if let Some(current) = editing_def {
+			if controls::compact_button(ui, tr("symbols.back_to_scene"), false).clicked() {
+				cx.commands.push(AnimationMessage::ExitSymbolEdit { document_id }.into());
+			}
+			if let Some(def) = panel.definitions.iter().find(|d| d.definition_id == current) {
+				let text = format!("{} · {}", tr("timeline.editing_prefix"), def.name);
+				ui.add(egui::Label::new(RichText::new(text).size(tokens::FONT_MD).color(tokens::SHARED)).truncate());
+			}
+		} else {
+			ui.label(RichText::new(tr("symbols.double_click_hint")).size(tokens::FONT_MD).color(tokens::TEXT_SECONDARY));
+		}
+	});
+	let counts = scene_counts(panel);
+	let list_rect = Rect::from_min_max(pos2(body.min.x, header.max.y), body.max);
+	let mut list_ui = ui.new_child(UiBuilder::new().id_salt(id.with("list")).max_rect(list_rect).layout(egui::Layout::top_down(egui::Align::Min)));
 	list_ui.shrink_clip_rect(list_rect);
+	let mut enter = None;
 	scrollbar::show_area(
 		&mut list_ui,
 		id.with("scroll"),
@@ -43,270 +87,140 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 		[false, true],
 		|area: ScrollArea| area.auto_shrink(false),
 		|ui| {
-			let origin = ui.cursor().min;
-			let width = ui.max_rect().width();
-			let mut y = origin.y;
-
-			// Section 1: Symbol Definitions
-			draw_section_header(
-				ui,
-				pos2(origin.x, y),
-				width,
-				&format!(
-					"{} ({}) · {}",
-					i18n::tr_key(ui.ctx(), "symbols.definitions"),
-					panel.definitions.len(),
-					i18n::tr_key(ui.ctx(), "symbols.double_click_hint")
-				),
-			);
-			y += SECTION_HEADER_HEIGHT;
-
+			ui.spacing_mut().item_spacing.y = 0.;
+			section(ui, tr("symbols.definitions"), panel.definitions.len());
 			for def in &panel.definitions {
-				let row_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, ROW_HEIGHT));
-				let is_editing = editing_def == Some(def.definition_id);
-				draw_definition_row(ui, cx, id.with(("def", def.definition_id.0)), row_rect, document_id, def, is_editing);
-				y += ROW_HEIGHT;
+				let badge = format!("{} × {}", tr("workbench.shared"), counts[&def.definition_id]);
+				let selected = editing_def == Some(def.definition_id);
+				let response = row(ui, id.with(("def", def.definition_id)), &def.name, 0, &badge, tokens::SHARED, selected, false);
+				if response.double_clicked() {
+					enter = Some(SymbolEditPath {
+						definition_id: def.definition_id,
+						instance_path: Vec::new(),
+					});
+				}
+				response.on_hover_text(format!(
+					"{} #{} · {} {} · {} {}",
+					def.name,
+					def.definition_id.0,
+					def.clip_count,
+					tr("symbols.clips"),
+					def.slot_count,
+					tr("symbols.slots")
+				));
 			}
-
-			// Section 2: Scene & Nested Instances
-			y += 6.;
-			draw_section_header(ui, pos2(origin.x, y), width, &format!("{} ({})", i18n::tr_key(ui.ctx(), "symbols.instances"), panel.instances.len()));
-			y += SECTION_HEADER_HEIGHT;
-
-			for inst in panel.instances.iter().filter(|i| i.parent_definition_id.is_none()) {
-				let row_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, ROW_HEIGHT));
-				let is_editing = panel
-					.editing
-					.as_ref()
-					.is_some_and(|e| e.definition_id == inst.definition_id && e.instance_path.first() == Some(&inst.instance_id));
-				let is_synced = !is_editing && editing_def == Some(inst.definition_id);
-				draw_instance_row(ui, cx, id.with(("inst", inst.instance_id.0)), row_rect, document_id, inst, 0, is_editing, is_synced);
-				y += ROW_HEIGHT;
-
-				y = draw_nested_instances(ui, cx, id, origin.x, width, y, document_id, &panel, inst.definition_id, vec![inst.instance_id], 1);
+			ui.add_space(tokens::SPACE_SM);
+			section(ui, tr("symbols.instances"), counts.values().copied().fold(0, usize::saturating_add));
+			for root in panel.instances.iter().filter(|i| i.parent_definition_id.is_none()) {
+				if let Some(path) = instance_tree(ui, id, panel, root, root, &mut vec![root.instance_id], locale) {
+					enter = Some(path);
+				}
 			}
-
-			ui.expand_to_include_rect(Rect::from_min_max(origin, pos2(origin.x + width, y)));
 		},
 	);
+	if let Some(path) = enter {
+		cx.commands.push(AnimationMessage::EnterSymbolEdit { document_id, path }.into());
+	}
 }
 
-fn show_header(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id: DocumentId, panel: &AnimationPanelState) {
-	controls::panel_toolbar(ui, id, rect, false, |ui| {
-		if let Some(editing) = &panel.editing {
-			let def_name = panel
-				.definitions
-				.iter()
-				.find(|d| d.definition_id == editing.definition_id)
-				.map_or(i18n::tr_key(ui.ctx(), "symbols.symbol_fallback"), |d| d.name.as_str());
-			ui.colored_label(
-				tokens::ACCENT_PRIMARY,
-				format!("{}: {def_name} (#{})", i18n::tr_key(ui.ctx(), "timeline.editing_prefix"), editing.definition_id.0),
-			);
-			if controls::compact_button(ui, i18n::tr_key(ui.ctx(), "symbols.back_to_scene"), false).clicked() {
-				cx.commands.push(AnimationMessage::ExitSymbolEdit { document_id }.into());
-			}
-		} else {
-			ui.label(format!(
-				"{} {} · {} {}",
-				panel.definitions.len(),
-				i18n::tr_key(ui.ctx(), "symbols.definitions"),
-				panel.instances.len(),
-				i18n::tr_key(ui.ctx(), "symbols.instances")
-			));
+fn section(ui: &mut Ui, title: &str, count: usize) {
+	let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SECTION_HEADER_HEIGHT), Sense::hover());
+	controls::section_header(ui, rect, &format!("{title} ({count})"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row(ui: &mut Ui, id: Id, name: &str, depth: usize, status: &str, color: Color32, selected: bool, synced: bool) -> Response {
+	let width = ui.available_width();
+	let indent = (depth as f32 * tokens::INDENT_STEP).min(width * 0.25);
+	let badge_width = ui.painter().layout_no_wrap(status.into(), FontId::proportional(tokens::FONT_XS), color).size().x + 2. * tokens::SPACE_SM;
+	let text_start = indent + tokens::ICON_SIZE + 2. * tokens::SPACE_MD;
+	let stacked = width < text_start + badge_width + 76.;
+	let text_width = width - text_start - if stacked { tokens::SPACE_MD } else { badge_width + 2. * tokens::SPACE_MD };
+	let text = ui.painter().layout(name.into(), FontId::proportional(tokens::FONT_MD), tokens::TEXT_PRIMARY, text_width.max(1.));
+	let height = (text.size().y + tokens::SPACE_MD).max(ROW_HEIGHT);
+	let (_, rect) = ui.allocate_space(vec2(width, height + if stacked { SECTION_HEADER_HEIGHT } else { 0. }));
+	let response = ui.interact(rect, id, Sense::click());
+	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, format!("{name} · {status}")));
+	if !ui.is_rect_visible(rect) {
+		return response;
+	}
+	controls::list_row_bg(ui, rect, selected, synced, response.hovered(), false);
+	let center = rect.top() + height * 0.5;
+	let icon = if color == tokens::INSTANCE_OVERRIDE { WorkbenchIcon::Override } else { WorkbenchIcon::Symbol };
+	icon.paint(ui, pos2(rect.left() + indent + tokens::SPACE_XL, center), color);
+	ui.painter().galley(pos2(rect.left() + text_start, center - text.size().y * 0.5), text, tokens::TEXT_PRIMARY);
+	let badge_pos = if stacked {
+		pos2(rect.left() + text_start, rect.top() + height)
+	} else {
+		pos2(rect.right() - tokens::SPACE_MD - badge_width, center - 9.)
+	};
+	let badge = Rect::from_min_size(badge_pos, vec2(badge_width, 18.));
+	controls::badge(ui, badge, status, with_alpha(color, 0.12), with_alpha(color, 0.45), color);
+	response
+}
+
+/// Offset bindings on a scene root affect their addressed descendants only.
+pub(super) fn has_local_override(instance: &SymbolInstanceEntry) -> bool {
+	!instance.parameter_overrides.is_empty() || instance.opacity.is_some()
+}
+
+fn instance_tree(ui: &mut Ui, id: Id, panel: &AnimationPanelState, root: &SymbolInstanceEntry, inst: &SymbolInstanceEntry, path: &mut Vec<InstanceId>, locale: Locale) -> Option<SymbolEditPath> {
+	let selected = panel.editing.as_ref().is_some_and(|e| e.instance_path == *path && e.definition_id == inst.definition_id);
+	let synced = !selected && panel.editing.as_ref().is_some_and(|e| e.definition_id == inst.definition_id);
+	// A root offset addresses the complete relative path, including explicit zero offsets.
+	let offset = root.offset_overrides.iter().find(|binding| binding.path == path[1..]);
+	let (label, color) = if offset.is_some() || has_local_override(inst) {
+		("workbench.override", tokens::INSTANCE_OVERRIDE)
+	} else if synced {
+		("symbols.synced", tokens::SHARED)
+	} else {
+		("workspace.inherited", tokens::TEXT_MUTED)
+	};
+	let name = format!("{} #{}", inst.definition_name, inst.instance_id.0);
+	let response = row(ui, id.with(("instance", &path)), &name, path.len() - 1, translate(locale, label), color, selected, synced);
+	let mut enter = response.double_clicked().then(|| SymbolEditPath {
+		definition_id: inst.definition_id,
+		instance_path: path.clone(),
+	});
+	response.on_hover_ui(|ui| {
+		ui.label(inst.clip_name.as_ref().map_or(name.clone(), |clip| format!("{name} · {clip}")));
+		if let Some(binding) = offset {
+			ui.label(format!("{} = {} ticks", translate(locale, "symbols.offset"), binding.offset));
+		}
+		if inst.has_overrides() {
+			ui.label(format_override_details(inst, locale));
 		}
 	});
-}
-
-fn draw_section_header(ui: &mut Ui, origin: Pos2, width: f32, title: &str) {
-	let rect = Rect::from_min_size(origin, vec2(width, SECTION_HEADER_HEIGHT));
-	controls::section_header(ui, rect, title);
-}
-
-fn draw_definition_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, document_id: DocumentId, def: &SymbolDefinitionEntry, is_editing: bool) {
-	let resp = ui.interact(rect, id, Sense::click());
-	controls::list_row_bg(ui, rect, is_editing, false, resp.hovered(), false);
-
-	let shared_hint = if def.instance_count > 1 {
-		format!(" · {} x{}", i18n::tr_key(ui.ctx(), "symbols.shared"), def.instance_count)
-	} else {
-		format!(" · {} {}", def.instance_count, i18n::tr_key(ui.ctx(), "symbols.inst"))
-	};
-	ui.painter().text(
-		pos2(rect.min.x + 10., rect.center().y),
-		Align2::LEFT_CENTER,
-		format!("{} (#{}){shared_hint}", def.name, def.definition_id.0),
-		FontId::proportional(tokens::FONT_MD),
-		tokens::TEXT_PRIMARY,
-	);
-
-	let meta = format!(
-		"{} {} · {} {}",
-		def.clip_count,
-		i18n::tr_key(ui.ctx(), "symbols.clips"),
-		def.slot_count,
-		i18n::tr_key(ui.ctx(), "symbols.slots")
-	);
-	ui.painter().text(
-		pos2(rect.max.x - 10., rect.center().y),
-		Align2::RIGHT_CENTER,
-		meta,
-		FontId::proportional(tokens::FONT_XS),
-		tokens::TEXT_MUTED,
-	);
-
-	if resp.double_clicked() {
-		cx.commands.push(
-			AnimationMessage::EnterSymbolEdit {
-				document_id,
-				path: SymbolEditPath {
-					definition_id: def.definition_id,
-					instance_path: Vec::new(),
-				},
-			}
-			.into(),
-		);
-	}
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_nested_instances(
-	ui: &mut Ui,
-	cx: &mut Cx,
-	id: Id,
-	origin_x: f32,
-	width: f32,
-	mut y: f32,
-	document_id: DocumentId,
-	panel: &AnimationPanelState,
-	parent_def: DefinitionId,
-	path: Vec<InstanceId>,
-	depth: usize,
-) -> f32 {
-	if depth >= 6 {
-		return y;
-	}
-	let editing_def = panel.editing.as_ref().map(|e| e.definition_id);
-	for inst in panel.instances.iter().filter(|i| i.parent_definition_id == Some(parent_def)) {
-		let mut child_path = path.clone();
-		child_path.push(inst.instance_id);
-		let row_rect = Rect::from_min_size(pos2(origin_x, y), vec2(width, ROW_HEIGHT));
-		let is_editing = panel
-			.editing
-			.as_ref()
-			.is_some_and(|e| e.definition_id == inst.definition_id && e.instance_path == child_path);
-		let is_synced = !is_editing && editing_def == Some(inst.definition_id);
-		let double_clicked = draw_instance_row(ui, cx, id.with(("nested", &child_path)), row_rect, document_id, inst, depth, is_editing, is_synced);
-		if double_clicked {
-			cx.commands.push(
-				AnimationMessage::EnterSymbolEdit {
-					document_id,
-					path: SymbolEditPath {
-						definition_id: inst.definition_id,
-						instance_path: child_path.clone(),
-					},
-				}
-				.into(),
-			);
+	for child in panel.instances.iter().filter(|i| i.parent_definition_id == Some(inst.definition_id)) {
+		if path.contains(&child.instance_id) {
+			continue;
 		}
-		y += ROW_HEIGHT;
-		y = draw_nested_instances(ui, cx, id, origin_x, width, y, document_id, panel, inst.definition_id, child_path, depth + 1);
+		path.push(child.instance_id);
+		if let Some(edit) = instance_tree(ui, id, panel, root, child, path, locale) {
+			enter = Some(edit);
+		}
+		path.pop();
 	}
-	y
+	enter
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_instance_row(
-	ui: &mut Ui,
-	cx: &mut Cx,
-	id: Id,
-	rect: Rect,
-	document_id: DocumentId,
-	inst: &SymbolInstanceEntry,
-	depth: usize,
-	is_editing: bool,
-	is_synced: bool,
-) -> bool {
-	let resp = ui.interact(rect, id, Sense::click());
-	controls::list_row_bg(ui, rect, is_editing, is_synced, resp.hovered(), false);
-
-	let indent = 10. + (depth as f32 * tokens::INDENT_STEP);
-	let clip_tag = inst.clip_name.as_deref().map_or(String::new(), |name| format!(" [{name}]"));
-	let sync_tag = if is_synced {
-		format!(" ({})", i18n::tr_key(ui.ctx(), "symbols.synced"))
-	} else {
-		String::new()
-	};
-	let label = format!("{} #{}{clip_tag}{sync_tag}", inst.definition_name, inst.instance_id.0);
-	ui.painter().text(
-		pos2(rect.min.x + indent, rect.center().y),
-		Align2::LEFT_CENTER,
-		label,
-		FontId::proportional(tokens::FONT_SM),
-		tokens::TEXT_SECONDARY,
-	);
-
-	if inst.has_overrides() {
-		let mut parts = Vec::new();
-		if !inst.parameter_overrides.is_empty() {
-			parts.push(format!("{} {}", inst.parameter_overrides.len(), i18n::tr_key(ui.ctx(), "symbols.param")));
-		}
-		if !inst.offset_overrides.is_empty() {
-			parts.push(format!("{} {}", inst.offset_overrides.len(), i18n::tr_key(ui.ctx(), "symbols.offset")));
-		}
-		if let Some(opacity) = inst.opacity {
-			parts.push(format!("{}% {}", (opacity * 100.).round() as u32, i18n::tr_key(ui.ctx(), "symbols.opacity_short")));
-		}
-		let badge_text = format!("{}: {}", i18n::tr_key(ui.ctx(), "symbols.override_prefix"), parts.join(", "));
-		let badge_rect = Rect::from_min_max(
-			pos2((rect.max.x - 154.).max(rect.min.x + indent + 80.), rect.min.y + tokens::SPACE_XS),
-			pos2(rect.max.x - tokens::SPACE_SM, rect.max.y - tokens::SPACE_XS),
-		);
-		controls::badge(ui, badge_rect, &badge_text, tokens::BADGE_WARNING_BG, tokens::MARKER, tokens::MARKER);
-	}
-
-	let double_clicked = resp.double_clicked();
-	if inst.has_overrides() {
-		let details = format_override_details(inst);
-		resp.on_hover_text(details);
-	}
-
-	if double_clicked && depth == 0 {
-		cx.commands.push(
-			AnimationMessage::EnterSymbolEdit {
-				document_id,
-				path: SymbolEditPath {
-					definition_id: inst.definition_id,
-					instance_path: vec![inst.instance_id],
-				},
-			}
-			.into(),
-		);
-	}
-	double_clicked
-}
-
-fn format_override_details(inst: &SymbolInstanceEntry) -> String {
+fn format_override_details(inst: &SymbolInstanceEntry, locale: Locale) -> String {
 	let mut lines = Vec::new();
 	for (key, value) in &inst.parameter_overrides {
 		let rendered = match value {
 			ParameterValue::Scalar(v) => format!("{v:.3}"),
 			ParameterValue::Bool(b) => b.to_string(),
 		};
-		lines.push(format!("param {key} = {rendered}"));
+		lines.push(format!("{} {key} = {rendered}", translate(locale, "symbols.param")));
 	}
 	for offset in &inst.offset_overrides {
 		let path: Vec<String> = offset.path.iter().map(|id| id.0.to_string()).collect();
-		lines.push(format!("offset [{}] = {} ticks", path.join("/"), offset.offset));
+		lines.push(format!("{} [{}] = {} ticks", translate(locale, "symbols.offset"), path.join("/"), offset.offset));
 	}
 	if let Some(opacity) = inst.opacity {
-		lines.push(format!("opacity = {}%", (opacity * 100.).round() as u32));
+		lines.push(format!("{} = {}%", translate(locale, "symbols.opacity"), (opacity * 100.).round() as u32));
 	}
 	lines.join("\n")
-}
-
-fn draw_empty(ui: &mut Ui, rect: Rect, text: &str) {
-	controls::empty_state(ui, rect, text);
 }
 
 #[cfg(test)]
@@ -314,10 +228,12 @@ mod tests {
 	use super::*;
 	use crate::stores::Stores;
 	use crate::theme;
+	use egui::Pos2;
 	use egui_kittest::Harness;
 	use egui_kittest::kittest::Queryable;
-	use graphite_editor::messages::animation::panel::{ClipId, LocalTransform, OffsetOverride, Timebase};
+	use graphite_editor::messages::animation::panel::{ClipId, LocalTransform, OffsetOverride, SymbolDefinitionEntry, Timebase};
 	use graphite_editor::messages::frontend::utility_types::DocumentInfo;
+	use graphite_editor::messages::portfolio::document::utility_types::misc::DocumentId;
 	use graphite_editor::messages::prelude::Message;
 	use std::collections::BTreeMap;
 
@@ -440,8 +356,9 @@ mod tests {
 						stores: &mut host.stores,
 						commands: &mut host.commands,
 					};
-					let mut panel = ui.new_child(UiBuilder::new().max_rect(PANEL));
-					panel.shrink_clip_rect(PANEL);
+					let rect = ui.ctx().content_rect();
+					let mut panel = ui.new_child(UiBuilder::new().max_rect(rect));
+					panel.shrink_clip_rect(rect);
 					show(&mut panel, &mut cx, Id::unique("symbols"));
 				},
 				host_with_overrides(editing),
@@ -473,16 +390,18 @@ mod tests {
 		// First definition row: y = HEADER_HEIGHT (28) + SECTION_HEADER_HEIGHT (22) = 50..76
 		let def_pos = pos2(80., 63.);
 		double_click_at(&mut h, def_pos);
-		assert!(h.state().commands.contains(
-			&AnimationMessage::EnterSymbolEdit {
-				document_id: DocumentId(1),
-				path: SymbolEditPath {
-					definition_id: DefinitionId(1),
-					instance_path: Vec::new(),
-				},
-			}
-			.into()
-		));
+		assert!(
+			h.state().commands.contains(
+				&AnimationMessage::EnterSymbolEdit {
+					document_id: DocumentId(1),
+					path: SymbolEditPath {
+						definition_id: DefinitionId(1),
+						instance_path: Vec::new(),
+					},
+				}
+				.into()
+			)
+		);
 
 		// Nested sword instance under instance #10:
 		// Defs section: 28 + 22 + 2*26 = 102; gap +6 = 108; Instances header +22 = 130;
@@ -490,16 +409,18 @@ mod tests {
 		h.state_mut().commands.clear();
 		let nested_pos = pos2(80., 169.);
 		double_click_at(&mut h, nested_pos);
-		assert!(h.state().commands.contains(
-			&AnimationMessage::EnterSymbolEdit {
-				document_id: DocumentId(1),
-				path: SymbolEditPath {
-					definition_id: DefinitionId(3),
-					instance_path: vec![InstanceId(10), InstanceId(30)],
-				},
-			}
-			.into()
-		));
+		assert!(
+			h.state().commands.contains(
+				&AnimationMessage::EnterSymbolEdit {
+					document_id: DocumentId(1),
+					path: SymbolEditPath {
+						definition_id: DefinitionId(3),
+						instance_path: vec![InstanceId(10), InstanceId(30)],
+					},
+				}
+				.into()
+			)
+		);
 
 		// Back to Scene exits symbol edit mode
 		let mut editing_harness = build_harness(Some(SymbolEditPath {
@@ -509,21 +430,61 @@ mod tests {
 		editing_harness.step();
 		editing_harness.get_by_label("Back to Scene").click();
 		editing_harness.step();
-		assert!(
-			editing_harness
-				.state()
-				.commands
-				.contains(&AnimationMessage::ExitSymbolEdit { document_id: DocumentId(1) }.into())
-		);
+		assert!(editing_harness.state().commands.contains(&AnimationMessage::ExitSymbolEdit { document_id: DocumentId(1) }.into()));
 	}
 
 	#[test]
 	fn override_details_report_parameter_and_offset_overrides() {
 		let host = host_with_overrides(None);
 		let panel = &host.stores.portfolio.animation_panels[&DocumentId(1)];
-		assert!(format_override_details(&panel.instances[0]).contains("offset [20/30/40] = 0 ticks"));
-		assert!(format_override_details(&panel.instances[1]).contains("param wind = 2.000"));
+		assert!(format_override_details(&panel.instances[0], Locale::EnUs).contains("offset [20/30/40] = 0 ticks"));
+		assert!(format_override_details(&panel.instances[1], Locale::EnUs).contains("param wind = 2.000"));
 		assert!(!panel.instances[2].has_overrides());
+	}
+
+	#[test]
+	fn swing_counts_scene_paths_and_only_marks_the_exact_override_in_both_languages() {
+		let mut h = build_harness(None);
+		let mut panel = super::super::timeline::swing_panel();
+		assert_eq!(panel.definitions[2].instance_count, 1);
+		assert_eq!(scene_counts(&panel)[&DefinitionId(3)], 2);
+		panel.instances[0].offset_overrides.push(OffsetOverride {
+			path: vec![InstanceId(20), InstanceId(30), InstanceId(40)],
+			offset: 0,
+		});
+		panel.definitions[2].name = "Sword / 长剑 · Blade highlight".into();
+		h.state_mut().stores.portfolio.animation_panels.insert(DocumentId(1), Box::new(panel));
+		for &locale in Locale::ALL {
+			i18n::set_context_locale(&h.ctx, locale);
+			let shared = translate(locale, "workbench.shared");
+			let inherited = translate(locale, "workspace.inherited");
+			let overridden = translate(locale, "workbench.override");
+			for scale in [1., 1.25, 1.5, 2.] {
+				h.set_pixels_per_point(scale);
+				h.step();
+				for width in [240., 320., 420.] {
+					h.set_size(vec2(width, 720.));
+					h.run();
+					h.get_by_label(&format!("Sword / 长剑 · Blade highlight · {shared} × 2"));
+					h.get_by_label(&format!("character #10 · {inherited}"));
+					h.get_by_label(&format!("character #11 · {overridden}"));
+					h.get_by_label(&format!("glow #40 · {overridden}"));
+					h.get_by_label(&format!("glow #40 · {inherited}"));
+					let mut bounds = Vec::new();
+					for clipped in &h.output().shapes {
+						if let egui::Shape::Text(text) = &clipped.shape {
+							let rect = text.visual_bounding_rect();
+							let label = text.galley.text();
+							assert!(!text.galley.elided && rect.right() <= width + 1., "{label} {rect:?}");
+							for (prev, other) in &bounds {
+								assert!(!rect.shrink(0.5).intersects(*other), "{label} overlaps {prev}");
+							}
+							bounds.push((label, rect));
+						}
+					}
+				}
+			}
+		}
 	}
 
 	#[test]
@@ -536,11 +497,6 @@ mod tests {
 		editing_harness.step();
 		editing_harness.get_by_label("返回场景").click();
 		editing_harness.step();
-		assert!(
-			editing_harness
-				.state()
-				.commands
-				.contains(&AnimationMessage::ExitSymbolEdit { document_id: DocumentId(1) }.into())
-		);
+		assert!(editing_harness.state().commands.contains(&AnimationMessage::ExitSymbolEdit { document_id: DocumentId(1) }.into()));
 	}
 }
