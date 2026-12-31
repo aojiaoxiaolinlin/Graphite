@@ -118,6 +118,18 @@ struct SavedPanelPosition {
 	/// When the panel was the sole tab (so the group will be pruned), a neighboring group and
 	/// whether to insert before it (`true`) or after it (`false`) to recreate the original position.
 	sibling_fallback: Option<(PanelGroupId, bool)>,
+	/// A full-width strip loses its parent column when pruning flattens the remaining row.
+	#[serde(default)]
+	full_width: bool,
+}
+
+/// Layouts saved before presets were introduced are the user's Drawing workspace.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum WorkspacePreset {
+	#[default]
+	Drawing,
+	Animation,
 }
 
 /// The complete workspace panel layout as a tree of nested rows and columns.
@@ -136,9 +148,30 @@ pub struct WorkspacePanelLayout {
 	/// Whether Focus Document mode is active, hiding all non-document panels.
 	#[serde(default)]
 	pub focus_document: bool,
+	#[serde(default)]
+	pub preset: WorkspacePreset,
+	/// Only the active layout owns the other preset. Take it out before exchanging layouts.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	inactive: Option<Box<WorkspacePanelLayout>>,
 }
 
 impl WorkspacePanelLayout {
+	pub fn switch_preset(&mut self, preset: WorkspacePreset) {
+		if preset == self.preset {
+			return;
+		}
+		let mut next = self.inactive.take().filter(|layout| layout.preset == preset).unwrap_or_else(|| Box::new(Self::new(preset)));
+		std::mem::swap(self, &mut next);
+		self.inactive = Some(next);
+	}
+
+	pub(super) fn reset_preset(&mut self) {
+		*self = Self {
+			inactive: self.inactive.take(),
+			..Self::new(self.preset)
+		};
+	}
+
 	/// Generate a new unique panel group ID.
 	pub fn next_id(&mut self) -> PanelGroupId {
 		let id = self.next_group_id;
@@ -257,6 +290,7 @@ impl WorkspacePanelLayout {
 			tab_index,
 			slot_size,
 			sibling_fallback,
+			full_width: is_sole_tab && self.root.is_full_width_strip(group_id),
 		});
 	}
 
@@ -298,7 +332,15 @@ impl WorkspacePanelLayout {
 					if sibling_contains_document { 1. - DOCUMENT_PANEL_SHARE } else { EQUAL_PANEL_SHARE }
 				}),
 			};
-			self.root.insert_adjacent_to_group(sibling_id, new_group, before_sibling);
+			if saved.full_width {
+				// The surviving sibling ID now points into a sub-column, e.g. just the canvas.
+				let row = SplitChild { subdivision: std::mem::take(&mut self.root), size: 1. - new_group.size };
+				let children = if before_sibling { vec![new_group, row] } else { vec![row, new_group] };
+				let column = SplitChild { subdivision: PanelLayoutSubdivision::Split { children }, size: 1. };
+				self.root = PanelLayoutSubdivision::Split { children: vec![column] };
+			} else {
+				self.root.insert_adjacent_to_group(sibling_id, new_group, before_sibling);
+			}
 			return;
 		}
 
@@ -395,61 +437,49 @@ impl WorkspacePanelLayout {
 
 impl Default for WorkspacePanelLayout {
 	fn default() -> Self {
-		// Default layout (sizes are recalculated by `recalculate_default_sizes` before being sent to the frontend):
-		// Row [
-		//   Column [Document]
-		//   Column [Inspector, Layers]
-		// ]
-		Self {
-			root: PanelLayoutSubdivision::Split {
-				children: vec![
-					SplitChild {
-						subdivision: PanelLayoutSubdivision::Split {
-							children: vec![SplitChild {
-								subdivision: PanelLayoutSubdivision::PanelGroup {
-									id: PanelGroupId(0),
-									state: PanelGroupState {
-										tabs: vec![PanelType::Document],
-										active_tab_index: 0,
-									},
-								},
-								size: 1.,
-							}],
-						},
-						size: DOCUMENT_PANEL_SHARE,
-					},
-					SplitChild {
-						subdivision: PanelLayoutSubdivision::Split {
-							children: vec![
-								SplitChild {
-									subdivision: PanelLayoutSubdivision::PanelGroup {
-										id: PanelGroupId(1),
-										state: PanelGroupState {
-											tabs: vec![PanelType::Inspector],
-											active_tab_index: 0,
-										},
-									},
-									size: EQUAL_PANEL_SHARE,
-								},
-								SplitChild {
-									subdivision: PanelLayoutSubdivision::PanelGroup {
-										id: PanelGroupId(2),
-										state: PanelGroupState {
-											tabs: vec![PanelType::Layers],
-											active_tab_index: 0,
-										},
-									},
-									size: EQUAL_PANEL_SHARE,
-								},
-							],
-						},
-						size: (1. - DOCUMENT_PANEL_SHARE),
-					},
-				],
+		Self::new(WorkspacePreset::Drawing)
+	}
+}
+
+impl WorkspacePanelLayout {
+	fn new(preset: WorkspacePreset) -> Self {
+		let group = |id, size, tabs| SplitChild {
+			subdivision: PanelLayoutSubdivision::PanelGroup {
+				id: PanelGroupId(id),
+				state: PanelGroupState { tabs, active_tab_index: 0 },
 			},
-			next_group_id: PanelGroupId(3),
+			size,
+		};
+		let split = |size, children| SplitChild {
+			subdivision: PanelLayoutSubdivision::Split { children },
+			size,
+		};
+
+		let document = group(0, 1., vec![PanelType::Document]);
+		let layers = group(2, EQUAL_PANEL_SHARE, vec![PanelType::Layers]);
+		let (children, next_group_id) = match preset {
+			WorkspacePreset::Drawing => {
+				let inspector = group(1, EQUAL_PANEL_SHARE, vec![PanelType::Inspector]);
+				(
+					vec![split(DOCUMENT_PANEL_SHARE, vec![document]), split(1. - DOCUMENT_PANEL_SHARE, vec![inspector, layers])],
+					PanelGroupId(3),
+				)
+			}
+			WorkspacePreset::Animation => {
+				// The root is a row. A single column lets the timeline span both the canvas and sidebar.
+				let library = group(1, EQUAL_PANEL_SHARE, vec![PanelType::Symbols, PanelType::Inspector]);
+				let top = split(0.68, vec![split(0.75, vec![document]), split(0.25, vec![library, layers])]);
+				let timeline = group(3, 0.32, vec![PanelType::Timeline]);
+				(vec![split(1., vec![top, timeline])], PanelGroupId(4))
+			}
+		};
+		Self {
+			root: PanelLayoutSubdivision::Split { children },
+			next_group_id,
 			saved_positions: Vec::new(),
 			focus_document: false,
+			preset,
+			inactive: None,
 		}
 	}
 }
@@ -464,6 +494,16 @@ fn document_split_share(old_side: &PanelLayoutSubdivision, new_side: &PanelLayou
 }
 
 impl PanelLayoutSubdivision {
+	/// A single column containing one panel and one row of panels (the Animation preset).
+	fn is_full_width_strip(&self, target: PanelGroupId) -> bool {
+		let Self::Split { children } = self else { return false };
+		let [column] = children.as_slice() else { return false };
+		let Self::Split { children } = &column.subdivision else { return false };
+		let [first, second] = children.as_slice() else { return false };
+		matches!((&first.subdivision, &second.subdivision),
+			(Self::PanelGroup { id, .. }, Self::Split { .. }) | (Self::Split { .. }, Self::PanelGroup { id, .. }) if *id == target)
+	}
+
 	/// Find the panel group state for a given ID.
 	pub fn find_group(&self, target_id: PanelGroupId) -> Option<&PanelGroupState> {
 		match self {

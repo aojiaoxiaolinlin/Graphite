@@ -161,6 +161,12 @@ pub const DEFAULT_CATALOG: StaticCatalog = StaticCatalog::new(&[
 		"If it has unsaved changes, you're asked whether to save them first.",
 		"如果有未保存的更改，系统会先询问是否保存。"
 	),
+	// Workspace presets and symbol navigation
+	entry!("workspace.drawing", "Drawing", "绘制"),
+	entry!("workspace.animation", "Animation", "动画"),
+	entry!("workspace.reset", "Reset Workspace", "重置当前工作区"),
+	entry!("workspace.edit_definition", "Edit shared definition", "编辑共享定义"),
+	entry!("workspace.inherited", "Inherited", "继承默认值"),
 	// Panel titles
 	entry!("panel.welcome", "Welcome", "欢迎"),
 	entry!("panel.document", "Document", "画布文档"),
