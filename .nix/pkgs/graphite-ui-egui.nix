@@ -66,8 +66,8 @@ let
           profile = if dev then "dev" else "release";
         in
         ''
-          cargo check --profile ${profile} --locked -p graphite-desktop-platform-linux --no-default-features --features ui_egui
-          cargo build --profile ${profile} --locked -p graphite-desktop-platform-linux --no-default-features --features ui_egui
+          cargo check --profile ${profile} --locked -p graphite-desktop-platform-linux
+          cargo build --profile ${profile} --locked -p graphite-desktop-platform-linux
 
           cargo check --locked -p third-party-licenses --no-default-features --features desktop-egui
           cargo build --locked -p third-party-licenses --no-default-features --features desktop-egui

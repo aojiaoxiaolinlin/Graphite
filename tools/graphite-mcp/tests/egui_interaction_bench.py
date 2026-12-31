@@ -372,14 +372,24 @@ def summarize(data):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    build = "cargo build --locked --profile fast-bench -p graphite-desktop -p graphite-mcp --features graphite-desktop/interaction-bench"
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=f"Build from the repository root with\n  {build}",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("project", type=Path, help="run-swing.graphite from run_and_swing_on_shared_rig")
     parser.add_argument("--output", type=Path, help="save raw JSON traces for independent analysis")
     args = parser.parse_args()
+    binaries = default_target_dir() / "fast-bench"
+    for name in ("graphite", "graphite-mcp"):
+        binary = binaries / (f"{name}.exe" if os.name == "nt" else name)
+        if not binary.is_file():
+            raise SystemExit(f"Missing benchmark binary: {binary}\nBuild both binaries with {build}")
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
     for case in RATES:
-        data = capture(case, args.project.resolve(strict=True), default_target_dir() / "fast-bench")
+        data = capture(case, args.project.resolve(strict=True), binaries)
         if args.output:
             (args.output / f"{case}.json").write_text(json.dumps(data))
         print(json.dumps(summarize(data)), flush=True)

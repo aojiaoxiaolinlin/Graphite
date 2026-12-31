@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Desktop egui IPC acceptance tests for AOJIAO-10 and AOJIAO-22.
+"""Desktop egui IPC acceptance tests.
 
-Implements the 4-step acceptance test specified in `tools/graphite-mcp/README.md#desktop-ipc-acceptance-tests`
+Implements the acceptance tests specified in `tools/graphite-mcp/README.md#desktop-ipc-acceptance-tests`
 against a live `graphite` (egui) desktop editor process and `graphite-mcp --connect`:
 
 1. Launch `graphite` (egui) with `--mcp-ipc` and open `animation_sword_sample.graphite` (18 layers).
@@ -23,6 +23,8 @@ against a live `graphite` (egui) desktop editor process and `graphite-mcp --conn
    pixel color. Then call MCP `redo` -> verify the recolor reappears in the same desktop window.
 5. Inspect swing.graphite, preview and accept an inbetween, redraw, undo and export G2DA.
 6. Interpolate two vector drawings and compare the accepted control points with the preview.
+7. Split a drawing and compare the independently filled regions in the viewport and PNG export.
+8. Exercise the Chinese workbench, IK, curve edits, sequence export and locale persistence.
 """
 
 import argparse
@@ -1656,7 +1658,12 @@ def default_target_dir() -> Path:
 
 def main():
     repo_root = Path(__file__).resolve().parents[3]
-    parser = argparse.ArgumentParser(description="Run desktop egui IPC acceptance tests for graphite-mcp.")
+    build = "cargo build --locked -p graphite-desktop -p graphite-mcp"
+    parser = argparse.ArgumentParser(
+        description="Run desktop egui IPC acceptance tests for graphite-mcp.",
+        epilog=f"Build from the repository root with\n  {build}",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--output", type=Path, help="Keep the comparison PNGs and G2DA assets here")
     parser.add_argument("--desktop-bin", type=Path, default=default_target_dir() / "debug" / "graphite")
     parser.add_argument("--mcp-bin", type=Path, default=default_target_dir() / "debug" / "graphite-mcp")
@@ -1667,9 +1674,11 @@ def main():
     )
     args = parser.parse_args()
 
-    for label, path in [("desktop binary", args.desktop_bin), ("mcp binary", args.mcp_bin), ("fixture", args.fixture)]:
+    for label, path in [("desktop binary", args.desktop_bin), ("mcp binary", args.mcp_bin)]:
         if not path.exists():
-            raise SystemExit(f"Missing {label}: {path}")
+            raise SystemExit(f"Missing {label}: {path}\nBuild both binaries with {build}")
+    if not args.fixture.exists():
+        raise SystemExit(f"Missing fixture: {args.fixture}")
 
     run_acceptance(args.desktop_bin, args.mcp_bin, args.fixture, args.output.resolve() if args.output else None)
 

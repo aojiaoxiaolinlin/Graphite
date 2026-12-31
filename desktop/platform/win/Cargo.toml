@@ -17,6 +17,7 @@ workspace = true
 [features]
 default = ["graphite-desktop/default"]
 ui_egui = ["graphite-desktop/ui_egui"]
+cef = ["graphite-desktop/cef_bundle"]
 
 [[bin]]
 name = "graphite"

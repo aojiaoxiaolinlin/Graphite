@@ -1,6 +1,6 @@
 //! Opt-in design review window. Keep trial edits local to the fixture, independent of the open document.
 //! Open Timeline or Symbols in a debug build with the following environment.
-//! GRAPHITE_DESIGN_REVIEW=1 cargo run -p graphite-desktop --no-default-features --features ui_egui
+//! GRAPHITE_DESIGN_REVIEW=1 cargo run -p graphite-desktop
 use super::{controls, tokens};
 use crate::i18n::{Locale, context_locale, translate};
 use crate::icons::WorkbenchIcon as Icon;

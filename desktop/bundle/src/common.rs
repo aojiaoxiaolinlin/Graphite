@@ -21,7 +21,8 @@ fn profile_name() -> &'static str {
 }
 
 pub(crate) fn profile_path() -> PathBuf {
-	workspace_path().join(format!("target/{}", env!("CARGO_PROFILE")))
+	let target_dir = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+	workspace_path().join(target_dir).join(env!("CARGO_PROFILE"))
 }
 
 #[cfg(feature = "cef")]
@@ -39,8 +40,8 @@ pub(crate) fn build_bin(package: &str, bin: Option<&str>, features: Option<&str>
 		args.push("--features");
 		args.push(features);
 	}
-	if cfg!(not(feature = "cef")) {
-		args.extend(["--no-default-features", "--features", "ui_egui"]);
+	if cfg!(feature = "cef") {
+		args.extend(["--no-default-features", "--features", "cef"]);
 	}
 	run_command("cargo", &args)?;
 	let profile_path = profile_path();

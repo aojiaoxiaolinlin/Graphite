@@ -71,7 +71,7 @@ git worktree add --no-track -b feature/design-system ../Graphite-DesignSystem fo
 
 日常回归基线（合入 `develop` 前按涉及范围运行）：
 - 主工作区编辑器与导出：`cargo test --locked -p document-format -p graphite-editor --lib`、`cargo test --locked -p graphite-animation-export`、`cargo test --locked -p graphite-mcp`
-- 桌面端与 egui 面板：`cargo test --locked -p graphite-desktop -p graphite-desktop-ui-egui --no-default-features --features graphite-desktop/ui_egui`、`python3 tools/graphite-mcp/tests/e2e_desktop_ipc.py`
-- 交互性能基准：`python3 -B tools/graphite-mcp/tests/egui_interaction_bench.py`
+- [桌面端与 egui 面板](desktop/README.md)先运行 `cargo test --locked -p graphite-desktop -p graphite-desktop-ui-egui`，再用 `cargo build --locked -p graphite-desktop -p graphite-mcp` 构建两个程序，运行 `python3 tools/graphite-mcp/tests/e2e_desktop_ipc.py`。
+- 交互性能基准按 `python3 -B tools/graphite-mcp/tests/egui_interaction_bench.py --help` 中的命令启用采集，传入 `run-swing.graphite` 工程。
 - 独立运行时与零依赖检查：在 `animation-runtime/` 运行 `cargo test --workspace --locked` 并确认 `cargo tree --workspace` 中无 Bevy
 - 跨端全量验收：`python3 animation-bevy/acceptance.py`
