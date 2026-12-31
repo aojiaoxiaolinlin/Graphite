@@ -356,3 +356,40 @@ fn run_swing_inspector_matches_both_exported_actors_on_every_frame() {
 		assert!(max_error < 0.5);
 	});
 }
+
+#[test]
+fn batch_exports_run_and_swing_layers_in_definition_space_without_rebinding() {
+	use graphite_animation_export::sequence::{SequenceControl, SequenceExportOptions, SequenceFormat, SequencePlan, export_project_plan, render_frame_svg};
+	run_editor_test(|| async {
+		let mut studio = Studio::new().await;
+		let swing = author(&mut studio).await;
+		let bytes = studio.save().await;
+		let mut reference = Binary::decode(&export_binary(&bytes)).unwrap();
+		reference.root = swing.definitions[0].to_string();
+		let reference = Player::compile(reference).unwrap();
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("run-swing.graphite");
+		fs::write(&path, bytes).unwrap();
+		let mut doc = graphene_cli::open_document(&path, true).await.unwrap();
+		let animation = std::mem::take(&mut doc.animation);
+		// The layered rig also has a base clip named swing. Its numeric ID selects
+		// the upper-body swing unambiguously, while run has a unique editor name.
+		let plan = SequencePlan::Batch(vec![
+			SequenceExportOptions::new("run", SequenceFormat::Svg, 1, 4),
+			SequenceExportOptions::new("106", SequenceFormat::Svg, 8, 11),
+		]);
+		let summary = export_project_plan(&animation, doc, dir.path(), &plan, &SequenceControl::default()).await.unwrap();
+		assert_eq!(summary.frame_count, 8);
+		let actor = reference.instance();
+		for (clip, expected) in summary.clips.iter().zip(["105", "106"]) {
+			assert_eq!(clip.resolved_clip, expected);
+			let options = SequenceExportOptions::new(expected, SequenceFormat::Svg, clip.start_frame, clip.end_frame);
+			for index in clip.start_frame..=clip.end_frame {
+				let frame = actor.sample(expected, f64::from(index) * 1000.).unwrap();
+				let svg = render_frame_svg(&frame, &options, 512, 512).unwrap();
+				assert!(svg.contains("<path"));
+				assert_eq!(fs::read_to_string(dir.path().join(&clip.directory).join(format!("frame-{index:06}.svg"))).unwrap(), svg);
+			}
+		}
+	});
+}

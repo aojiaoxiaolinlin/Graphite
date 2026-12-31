@@ -109,8 +109,12 @@ fn empty_clip(name: String, duration: u32) -> asset::Clip {
 }
 
 fn binding(id: InstanceId, clip: String) -> asset::Child {
+	child_binding(id.0.to_string(), clip)
+}
+
+fn child_binding(instance: String, clip: String) -> asset::Child {
 	asset::Child {
-		instance: id.0.to_string(),
+		instance,
 		clip,
 		start: 0,
 		end: None,
@@ -252,4 +256,22 @@ pub(super) fn populate(animation: &Animation, definitions: &mut Definitions, sce
 		}
 	}
 	Ok(())
+}
+
+/// A layer or nested clip can be selected without rebinding an authored placement.
+/// Add one identity placement per requested definition to the private render snapshot.
+/// These entries never enter the scene clip, editor document or exported G2DA file.
+pub(crate) fn add_local_clip(root: &mut asset::Definition, id: ClipId, clip: &doc::Clip) {
+	let instance = format!("definition/{}", clip.definition_id.0);
+	if !root.instances.iter().any(|item| item.id == instance) {
+		root.instances.push(asset::Instance {
+			id: instance.clone(),
+			definition: clip.definition_id.0.to_string(),
+			parent: None,
+			local: Default::default(),
+		});
+	}
+	let mut entry = empty_clip(id.0.to_string(), clip.duration.get());
+	entry.children.push(child_binding(instance, id.0.to_string()));
+	root.clips.push(entry);
 }

@@ -4,17 +4,25 @@
 //! rasterization semantics as `animation-render`, supporting frame ranges,
 //! resolution scaling, and transparent or opaque backgrounds.
 
+mod progress;
+mod publish;
+mod settings;
+
 use crate::Result;
+use crate::procedural_bake::{BakeDiagnostic, DiagnosticSeverity};
 use crate::project;
 use animation_asset::{Asset, FillRule, Segment, Value};
 use animation_player::{Frame, Player};
 use document_format::animation::Animation;
 use graphene_cli::OpenedDocument;
+pub use progress::{SequenceControl, SequenceProgress, SequenceState};
 use resvg::{tiny_skia::Pixmap, usvg};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 fn one() -> u32 {
 	1
@@ -223,92 +231,6 @@ pub fn validate_output_dir(output_dir: &Path) -> std::result::Result<(), String>
 	Ok(())
 }
 
-/// Export an inclusive frame range `[start_frame, end_frame]` from a compiled G2DA asset.
-///
-/// All frames are rendered into a staging directory inside `output_dir` and moved into place
-/// only after every frame succeeds, so failures never leave partial sequences behind.
-pub fn export_asset_sequence(asset: Asset, output_dir: &Path, options: &SequenceExportOptions) -> Result<SequenceExportReport> {
-	let (out_width, out_height) = options.validate_basic().map_err(std::io::Error::other)?;
-	validate_output_dir(output_dir).map_err(std::io::Error::other)?;
-
-	let player = Player::compile(asset)?;
-	let compiled = player.asset();
-	let root = compiled
-		.definitions
-		.iter()
-		.find(|d| d.id == compiled.root)
-		.ok_or_else(|| format!("missing root definition '{}'", compiled.root))?;
-	let clip = root.clips.iter().find(|c| c.name == options.clip).ok_or_else(|| format!("unknown root clip '{}'", options.clip))?;
-
-	// Each product has at most three u32 factors. Divide once per absolute frame,
-	// never accumulating a rounded step or rounding the first sample to a grid.
-	let ticks = u128::from(compiled.ticks_per_second) * u128::from(options.fps_denominator);
-	let fps = u128::from(options.fps);
-	let duration = u128::from(clip.duration) * fps;
-	if !options.looping {
-		let max_frame = duration / ticks;
-		if u128::from(options.end_frame) > max_frame {
-			return Err(format!(
-				"Invalid frame range: end frame ({}) exceeds clip '{}' length ({} frames at {}/{} fps).",
-				options.end_frame, options.clip, max_frame, options.fps, options.fps_denominator
-			)
-			.into());
-		}
-	}
-
-	let mut instance = player.instance();
-	for (name, value) in &options.parameters {
-		instance.set_parameter(name, *value)?;
-	}
-
-	fs::create_dir_all(output_dir).map_err(|err| format!("Output directory '{}' is not writable: {err}", output_dir.display()))?;
-	let staging = tempfile::tempdir_in(output_dir).map_err(|err| format!("Output directory '{}' is not writable: {err}", output_dir.display()))?;
-
-	let mut staged_names = Vec::new();
-	let mut scratch = player.scratch();
-	for frame_index in (options.start_frame..=options.end_frame).step_by(options.step as usize) {
-		let mut elapsed = u128::from(frame_index) * ticks;
-		if options.looping {
-			elapsed %= duration;
-		}
-		let tick = (elapsed / fps) as f64 + (elapsed % fps) as f64 / f64::from(options.fps);
-		let frame = instance.sample_into(&options.clip, tick, &mut scratch)?;
-		let svg = render_frame_svg(frame, options, out_width, out_height)?;
-		let file_name = format!("frame-{frame_index:06}.{}", options.format.extension());
-		let staged_path = staging.path().join(&file_name);
-		match options.format {
-			SequenceFormat::Png => {
-				let png_bytes = render_svg_to_png(&svg, out_width, out_height)?;
-				fs::write(&staged_path, png_bytes)?;
-			}
-			SequenceFormat::Svg => {
-				fs::write(&staged_path, svg)?;
-			}
-		}
-		staged_names.push(file_name);
-	}
-
-	let mut files = Vec::with_capacity(staged_names.len());
-	for file_name in staged_names {
-		let src = staging.path().join(&file_name);
-		let dst = output_dir.join(&file_name);
-		fs::rename(&src, &dst)?;
-		files.push(dst);
-	}
-
-	Ok(SequenceExportReport {
-		output_dir: output_dir.to_path_buf(),
-		clip: options.clip.clone(),
-		format: options.format,
-		start_frame: options.start_frame,
-		end_frame: options.end_frame,
-		frame_count: files.len(),
-		width: out_width,
-		height: out_height,
-		files,
-	})
-}
-
 /// Resolve an editor-visible clip name (such as `"swing"` from the timeline panel) against the
 /// compiled G2DA root definition (`scene` / `<instanceId>/<clipId>`).
 fn resolve_project_clip_name(animation: &Animation, asset: &Asset, requested: &str) -> String {
@@ -323,7 +245,7 @@ fn resolve_project_clip_name(animation: &Animation, asset: &Asset, requested: &s
 		let matching_root_clips: Vec<&str> = root
 			.clips
 			.iter()
-			.filter(|c| matching_suffixes.iter().any(|suffix| c.name.ends_with(suffix)))
+			.filter(|c| matching_suffixes.iter().any(|suffix| c.name.ends_with(suffix) || c.name == suffix[1..]))
 			.map(|c| c.name.as_str())
 			.collect();
 		if matching_root_clips.len() == 1 {
@@ -336,14 +258,266 @@ fn resolve_project_clip_name(animation: &Animation, asset: &Asset, requested: &s
 	requested.to_string()
 }
 
-/// Compile an editor project document to G2DA v1 (including post-quantization validation)
-/// and export the requested PNG or SVG frame sequence.
-pub async fn export_project_sequence(animation: &Animation, doc: OpenedDocument, output_dir: &Path, options: &SequenceExportOptions) -> Result<SequenceExportReport> {
-	options.validate_basic().map_err(std::io::Error::other)?;
-	validate_output_dir(output_dir).map_err(std::io::Error::other)?;
+/// Explicit mode keeps a one-item batch distinct from a legacy flat sequence.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "settings::Settings")]
+pub enum SequencePlan {
+	Single(SequenceExportOptions),
+	Batch(Vec<SequenceExportOptions>),
+}
 
-	let decoded = project::compiled_asset(animation, doc).await?;
-	let mut resolved = options.clone();
-	resolved.clip = resolve_project_clip_name(animation, &decoded, &options.clip);
-	export_asset_sequence(decoded, output_dir, &resolved)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipSummary {
+	pub clip: String,
+	pub resolved_clip: String,
+	pub directory: String,
+	pub format: SequenceFormat,
+	pub start_frame: u32,
+	pub end_frame: u32,
+	pub step: u32,
+	pub fps: u32,
+	pub fps_denominator: u32,
+	pub frame_count: u64,
+	pub width: u32,
+	pub height: u32,
+	pub elapsed_ms: u64,
+	pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchReport {
+	pub output_dir: PathBuf,
+	pub frame_count: u64,
+	pub elapsed_ms: u64,
+	pub clips: Vec<ClipSummary>,
+	/// Project-wide bake diagnostics apply to the shared source, not a specific frame.
+	pub diagnostics: Vec<BakeDiagnostic>,
+}
+
+impl BatchReport {
+	pub fn single_report(&self) -> SequenceExportReport {
+		let clip = &self.clips[0];
+		let files = (clip.start_frame..=clip.end_frame)
+			.step_by(clip.step as usize)
+			.map(|frame| self.output_dir.join(frame_name(frame, clip.format)))
+			.collect::<Vec<_>>();
+		SequenceExportReport {
+			output_dir: self.output_dir.clone(),
+			clip: clip.resolved_clip.clone(),
+			format: clip.format,
+			start_frame: clip.start_frame,
+			end_frame: clip.end_frame,
+			frame_count: files.len(),
+			width: clip.width,
+			height: clip.height,
+			files,
+		}
+	}
+}
+
+fn frame_name(frame: u32, format: SequenceFormat) -> String {
+	format!("frame-{frame:06}.{}", format.extension())
+}
+
+/// Escape separators and dots (including "..") and avoid Windows device names.
+fn directory(clip: &str) -> String {
+	let mut name = String::new();
+	for byte in clip.bytes() {
+		if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+			name.push(byte as char);
+		} else {
+			write!(name, "%{byte:02X}").unwrap();
+		}
+	}
+	let upper = name.to_ascii_uppercase();
+	if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (upper.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT"))) {
+		name.insert(0, '_');
+	}
+	name
+}
+
+impl SequencePlan {
+	fn entries(&self) -> &[SequenceExportOptions] {
+		match self {
+			Self::Single(options) => std::slice::from_ref(options),
+			Self::Batch(entries) => entries,
+		}
+	}
+
+	pub fn validate(&self) -> std::result::Result<u64, String> {
+		if self.entries().is_empty() {
+			return Err("Select at least one clip.".into());
+		}
+		let mut names = HashSet::new();
+		let mut total = 0;
+		for options in self.entries() {
+			options.validate_basic()?;
+			if matches!(self, Self::Batch(_)) {
+				let name = directory(&options.clip);
+				if name.len() > 255 || !names.insert(name.to_ascii_lowercase()) {
+					return Err(format!("Duplicate or too long clip directory '{name}'."));
+				}
+			}
+			total += u64::from((options.end_frame - options.start_frame) / options.step) + 1;
+		}
+		Ok(total)
+	}
+
+	fn start(&self, output_dir: &Path, control: &SequenceControl) -> Result<()> {
+		let total = self.validate()?;
+		validate_output_dir(output_dir)?;
+		let first = &self.entries()[0];
+		control.begin(total, &first.clip, first.start_frame)
+	}
+}
+
+/// Render one snapshot and stage every clip under the same temporary directory.
+fn render(mut asset: Asset, animation: Option<&Animation>, diagnostics: Vec<BakeDiagnostic>, output_dir: &Path, plan: &SequencePlan, control: &SequenceControl) -> Result<BatchReport> {
+	control.check()?;
+	if let (SequencePlan::Batch(entries), Some(animation)) = (plan, animation)
+		&& asset.root == "scene"
+	{
+		for options in entries {
+			let resolved = resolve_project_clip_name(animation, &asset, &options.clip);
+			let root = asset.definitions.iter_mut().find(|d| d.id == asset.root).ok_or("missing scene root")?;
+			if root.clips.iter().any(|c| c.name == resolved) {
+				continue;
+			}
+			let mut candidates = animation.clips.iter().filter(|(id, c)| id.0.to_string() == options.clip || c.name == options.clip);
+			if let Some((&id, clip)) = candidates.next() {
+				if candidates.next().is_some() {
+					return Err(format!("Ambiguous clip '{}'. Specify its clip ID.", options.clip).into());
+				}
+				project::add_local_clip(root, id, clip);
+			}
+		}
+	}
+	let player = Player::compile(asset)?;
+	let compiled = player.asset();
+	let root = compiled
+		.definitions
+		.iter()
+		.find(|d| d.id == compiled.root)
+		.ok_or_else(|| format!("missing root definition '{}'", compiled.root))?;
+	let batch = matches!(plan, SequencePlan::Batch(_));
+	let mut clips = Vec::new();
+	let mut files = Vec::new();
+	fs::create_dir_all(output_dir).map_err(|err| format!("Output directory '{}' is not writable: {err}", output_dir.display()))?;
+	let staging = tempfile::tempdir_in(output_dir).map_err(|err| format!("Output directory '{}' is not writable: {err}", output_dir.display()))?;
+	let mut scratch = player.scratch();
+	for options in plan.entries() {
+		control.check()?;
+		let started = Instant::now();
+		let (width, height) = options.output_dimensions()?;
+		let resolved_clip = animation.map_or_else(|| options.clip.clone(), |a| resolve_project_clip_name(a, compiled, &options.clip));
+		let clip = root.clips.iter().find(|c| c.name == resolved_clip).ok_or_else(|| format!("unknown root clip '{}'", options.clip))?;
+		// Divide once per absolute source frame, without rounding the initial sample or accumulating error.
+		let ticks = u128::from(compiled.ticks_per_second) * u128::from(options.fps_denominator);
+		let fps = u128::from(options.fps);
+		let duration = u128::from(clip.duration) * fps;
+		let max_frame = duration / ticks;
+		if !options.looping && u128::from(options.end_frame) > max_frame {
+			return Err(format!(
+				"Invalid frame range: end frame ({}) exceeds clip '{}' length ({} frames at {}/{} fps).",
+				options.end_frame, options.clip, max_frame, options.fps, options.fps_denominator
+			)
+			.into());
+		}
+		let mut instance = player.instance();
+		for (name, value) in &options.parameters {
+			instance.set_parameter(name, *value)?;
+		}
+		let dir = if batch { directory(&options.clip) } else { String::new() };
+		if batch {
+			fs::create_dir(staging.path().join(&dir))?;
+		}
+		let offset = files.len();
+		for frame_index in (options.start_frame..=options.end_frame).step_by(options.step as usize) {
+			control.sampling(&options.clip, frame_index)?;
+			let mut elapsed = u128::from(frame_index) * ticks;
+			if options.looping {
+				elapsed %= duration;
+			}
+			let tick = (elapsed / fps) as f64 + (elapsed % fps) as f64 / f64::from(options.fps);
+			let frame = instance.sample_into(&resolved_clip, tick, &mut scratch)?;
+			let svg = render_frame_svg(frame, options, width, height)?;
+			control.check()?;
+			let bytes = match options.format {
+				SequenceFormat::Png => render_svg_to_png(&svg, width, height)?,
+				SequenceFormat::Svg => svg.into_bytes(),
+			};
+			control.check()?;
+			let path = Path::new(&dir).join(frame_name(frame_index, options.format));
+			fs::write(staging.path().join(&path), bytes)?;
+			files.push(path);
+			control.staged();
+		}
+		let mut warnings: Vec<_> = diagnostics.iter().filter(|d| d.severity != DiagnosticSeverity::Info).map(|d| d.message.clone()).collect();
+		if resolved_clip == "scene" && options.clip != "scene" {
+			warnings.push("Several placements matched. Exported the whole scene.".into());
+		}
+		clips.push(ClipSummary {
+			clip: options.clip.clone(),
+			resolved_clip,
+			directory: dir,
+			format: options.format,
+			start_frame: options.start_frame,
+			end_frame: options.end_frame,
+			step: options.step,
+			fps: options.fps,
+			fps_denominator: options.fps_denominator,
+			frame_count: (files.len() - offset) as u64,
+			width,
+			height,
+			elapsed_ms: started.elapsed().as_millis() as u64,
+			warnings,
+		});
+	}
+	control.check()?;
+	let report = BatchReport {
+		output_dir: output_dir.to_owned(),
+		frame_count: files.len() as u64,
+		elapsed_ms: control.snapshot().elapsed_ms,
+		clips,
+		diagnostics,
+	};
+	if batch {
+		fs::write(staging.path().join("manifest.json"), serde_json::to_vec_pretty(&report)?)?;
+		files.push("manifest.json".into());
+	}
+	control.publishing()?;
+	publish::publish(output_dir, staging, &files)?;
+	Ok(report)
+}
+
+pub fn export_asset_plan(asset: Asset, output_dir: &Path, plan: &SequencePlan, control: &SequenceControl) -> Result<BatchReport> {
+	export_baked_plan(asset, None, Vec::new(), output_dir, plan, control)
+}
+
+/// Export an already quantized asset with its original bake diagnostics.
+pub fn export_baked_plan(asset: Asset, animation: Option<&Animation>, diagnostics: Vec<BakeDiagnostic>, output_dir: &Path, plan: &SequencePlan, control: &SequenceControl) -> Result<BatchReport> {
+	let result = plan.start(output_dir, control).and_then(|()| render(asset, animation, diagnostics, output_dir, plan, control));
+	control.finish(result)
+}
+
+pub async fn export_project_plan(animation: &Animation, doc: OpenedDocument, output_dir: &Path, plan: &SequencePlan, control: &SequenceControl) -> Result<BatchReport> {
+	let result = async {
+		plan.start(output_dir, control)?;
+		let (decoded, report) = project::compiled_with_report(animation, doc).await?;
+		render(decoded, Some(animation), report.diagnostics.diagnostics, output_dir, plan, control)
+	}
+	.await;
+	control.finish(result)
+}
+
+pub fn export_asset_sequence(asset: Asset, output_dir: &Path, options: &SequenceExportOptions) -> Result<SequenceExportReport> {
+	Ok(export_asset_plan(asset, output_dir, &SequencePlan::Single(options.clone()), &SequenceControl::default())?.single_report())
+}
+
+pub async fn export_project_sequence(animation: &Animation, doc: OpenedDocument, output_dir: &Path, options: &SequenceExportOptions) -> Result<SequenceExportReport> {
+	Ok(export_project_plan(animation, doc, output_dir, &SequencePlan::Single(options.clone()), &SequenceControl::default())
+		.await?
+		.single_report())
 }

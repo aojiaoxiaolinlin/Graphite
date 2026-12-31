@@ -1,5 +1,6 @@
 //! A synthetic scene root preserves even the outermost placement's ID and local transform.
 mod timeline;
+pub(crate) use timeline::add_local_clip;
 
 use crate::Result;
 use crate::artwork::Artwork;
@@ -34,9 +35,14 @@ fn layer_order(doc: &OpenedDocument, layers: &BTreeSet<u64>, animation: &Animati
 
 /// Use the same decoded precision for the live inspector and offline sequences.
 pub async fn compiled_asset(animation: &Animation, doc: OpenedDocument) -> Result<asset::Asset> {
+	Ok(compiled_with_report(animation, doc).await?.0)
+}
+
+pub(crate) async fn compiled_with_report(animation: &Animation, doc: OpenedDocument) -> Result<(asset::Asset, ProceduralBakeReport)> {
 	use asset::{AssetCodec, Binary};
-	let player = animation_player::Player::compile(build(animation, doc).await?)?;
-	Ok(Binary::decode(&Binary::encode(player.asset())?)?)
+	let (asset, report) = build_with_report(animation, doc).await?;
+	let player = animation_player::Player::compile(asset)?;
+	Ok((Binary::decode(&Binary::encode(player.asset())?)?, report))
 }
 
 pub async fn build(animation: &Animation, doc: OpenedDocument) -> Result<asset::Asset> {

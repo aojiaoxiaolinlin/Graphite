@@ -13,6 +13,7 @@ workspace = true
 animation-asset = { path = "../../animation-runtime/animation-asset" }
 animation-player = { path = "../../animation-runtime/animation-player" }
 clap = { workspace = true, features = ["derive"] }
+ctrlc = "3.5.1"
 document-format.workspace = true
 graphene-cli = { path = "../../node-graph/graphene-cli" }
 graphene-std.workspace = true

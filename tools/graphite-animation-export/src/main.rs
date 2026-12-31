@@ -5,6 +5,7 @@ use animation_player::Player;
 use clap::Parser;
 use graphite_animation_export::artwork::Artwork;
 use graphite_animation_export::procedural_bake::{DiagnosticReport, ProceduralBakeReport, SharedGeometryPool, analyze_network};
+use graphite_animation_export::sequence::{SequenceControl, SequencePlan, export_baked_plan};
 use graphite_animation_export::{Result, project, skin};
 use serde::Deserialize;
 use std::io::Write;
@@ -20,6 +21,9 @@ struct Args {
 	/// Optional path to write structured procedural bake & G2DA v1 diagnostics JSON report.
 	#[arg(long)]
 	diagnostics: Option<PathBuf>,
+	/// JSON sequence settings. OUTPUT becomes a frame directory. Ctrl+C cancels before publication.
+	#[arg(long, conflicts_with = "diagnostics")]
+	sequence: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -154,7 +158,22 @@ async fn run() -> Result<()> {
 			}
 		}
 	}
+	let sequence = if let Some(settings) = args.sequence {
+		let plan: SequencePlan = serde_json::from_slice(&std::fs::read(settings)?)?;
+		plan.validate()?;
+		let control = SequenceControl::default();
+		let token = control.clone();
+		ctrlc::set_handler(move || token.cancel())?;
+		Some((
+			plan,
+			control.observe(|p| eprintln!("{} / {} · {} · frame {} · {} ms", p.completed, p.total, p.clip, p.source_frame, p.elapsed_ms)),
+		))
+	} else {
+		None
+	};
 	let mut doc = graphene_cli::open_document(&args.project, true).await?;
+	let animation = std::mem::take(&mut doc.animation);
+	let embedded = args.manifest.is_none();
 	let (asset, report) = if let Some(path) = args.manifest {
 		let manifest: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
 		let mut diagnostics = DiagnosticReport::default();
@@ -172,10 +191,14 @@ async fn run() -> Result<()> {
 			},
 		)
 	} else {
-		let animation = std::mem::take(&mut doc.animation);
 		project::build_with_report(&animation, doc).await?
 	};
 	let bytes = encode(asset)?;
+	if let Some((plan, control)) = sequence {
+		let summary = export_baked_plan(Binary::decode(&bytes)?, embedded.then_some(&animation), report.diagnostics.diagnostics, &args.output, &plan, &control)?;
+		println!("{}", serde_json::to_string(&summary)?);
+		return Ok(());
+	}
 	let directory = args.output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
 	std::fs::create_dir_all(directory)?;
 	let mut staging = tempfile::NamedTempFile::new_in(directory)?;
