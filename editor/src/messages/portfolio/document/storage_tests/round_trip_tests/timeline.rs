@@ -226,3 +226,151 @@ async fn explicit_marker_intervals_are_independent_of_preview_and_lap_count() {
 	assert_eq!(hits(u64::MAX - 6, u64::MAX), [(u64::MAX - 5, "end"), (u64::MAX - 5, "start")]);
 	assert!(hits(20, 10).is_empty());
 }
+
+#[tokio::test]
+async fn timeline_panel_scrub_redraw_undo_and_shared_symbol_sync() {
+	use crate::messages::animation::panel::AnimationPanelState;
+	use crate::messages::animation::view::SymbolEditPath;
+	use crate::selection::{EditSymbol, WriteOutcome};
+	use document_format::animation::DefinitionId;
+
+	let mut editor = open_project(SWING.to_vec());
+	let panel_from = |messages: Vec<FrontendMessage>| {
+		messages
+			.into_iter()
+			.rev()
+			.find_map(|message| match message {
+				FrontendMessage::UpdateAnimationPanel { state } => Some(*state),
+				_ => None,
+			})
+	};
+
+	let panel: AnimationPanelState = panel_from(editor.dispatch(AnimationMessage::SubscribeView)).expect("subscribed panel state");
+	let doc_id = panel.document_id;
+	let clip = panel.active_clip.as_ref().expect("swing active clip");
+	assert_eq!(clip.clip_id, ClipId(101));
+	assert_eq!(clip.markers.len(), 1);
+	assert_eq!(clip.markers[0].name, "sword_pass");
+	assert_eq!(clip.markers[0].time, 12_000);
+
+	// 1. Scrub frames 11 / 12 / 13 / 14 / 20: only UpdateAnimationPlayhead is emitted (no full graph/panel resend),
+	//    and both panel nested local-frame math and editor sample_timeline match the acceptance table.
+	let rows = [
+		(11u64, "sleeve", 4_000.0, 4u64),
+		(12, "smear", 5_000.0, 5),
+		(13, "smear", 0.0, 0),
+		(14, "sleeve", 1_000.0, 1),
+		(20, "sleeve", 1_000.0, 1),
+	];
+	let hand = &clip.children[0];
+	let sword = &hand.children[0];
+	let glow = &sword.children[0];
+	for (frame, expected_art, expected_glow_tick, expected_glow_frame) in rows {
+		let tick = frame * 1_000;
+		let msgs = editor.dispatch(AnimationMessage::SetTick { tick });
+		assert!(
+			!msgs
+				.iter()
+				.any(|m| matches!(m, FrontendMessage::UpdateAnimationView { .. } | FrontendMessage::UpdateAnimationPanel { .. })),
+			"scrubbing must stay incremental"
+		);
+		assert!(msgs.contains(&FrontendMessage::UpdateAnimationPlayhead { document_id: doc_id, tick }));
+
+		// Panel local evaluation
+		assert_eq!(clip.slots[0].active_attachment(tick as f64), Some(expected_art));
+		let hand_lt = hand.evaluate_local_time(tick as f64, panel.timebase).unwrap();
+		let sword_lt = sword.evaluate_local_time(hand_lt.tick, panel.timebase).unwrap();
+		let glow_lt = glow.evaluate_local_time(sword_lt.tick, panel.timebase).unwrap();
+		assert_eq!(glow_lt.tick, expected_glow_tick);
+		assert_eq!(glow_lt.frame, expected_glow_frame);
+
+		// Editor kernel sample agrees
+		let pose = sample(&editor, 10, None);
+		assert_eq!(pose[0].frame, frame);
+		assert_eq!(pose[0].slots[0].attachment.as_deref(), Some(expected_art));
+		assert_eq!(pose[3].tick, expected_glow_tick);
+		assert_eq!(pose[3].frame, expected_glow_frame);
+	}
+
+	// 2. Redraw frame 12 via AnimationMessage::RedrawFrame, verify frame 13 remains "smear", then single Undo restores original.
+	let before_animation = editor.active_document().animation.clone();
+	let redraw_msgs = editor.dispatch(AnimationMessage::RedrawFrame {
+		clip_id: ClipId(101),
+		slot: "armArt".into(),
+		tick: 12_000,
+		attachment: "redrawn".into(),
+	});
+	let updated_panel = panel_from(redraw_msgs).expect("panel refreshes after redraw");
+	let updated_slot = &updated_panel.active_clip.as_ref().unwrap().slots[0];
+	assert_eq!(updated_slot.active_attachment(11_000.), Some("sleeve"));
+	assert_eq!(updated_slot.active_attachment(12_000.), Some("redrawn"));
+	assert_eq!(updated_slot.active_attachment(13_000.), Some("smear"));
+	assert_eq!(updated_slot.active_attachment(14_000.), Some("sleeve"));
+	assert_eq!(sample(&editor, 10, Some(12_000))[0].slots[0].attachment.as_deref(), Some("redrawn"));
+	assert_eq!(sample(&editor, 10, Some(13_000))[0].slots[0].attachment.as_deref(), Some("smear"));
+
+	editor.handle_message(DocumentMessage::Undo).await;
+	assert_eq!(editor.active_document().animation, before_animation);
+	assert_eq!(sample(&editor, 10, Some(12_000))[0].slots[0].attachment.as_deref(), Some("smear"));
+
+	// 3. Enter/Exit symbol definition editing updates panel state without mutating document history.
+	let enter_msgs = editor.dispatch(AnimationMessage::EnterSymbolEdit {
+		document_id: doc_id,
+		path: SymbolEditPath {
+			definition_id: DefinitionId(3),
+			instance_path: vec![InstanceId(10), InstanceId(20), InstanceId(30)],
+		},
+	});
+	let sym_panel = panel_from(enter_msgs).expect("panel updates on EnterSymbolEdit");
+	assert_eq!(sym_panel.editing.as_ref().unwrap().definition_id, DefinitionId(3));
+	assert_eq!(sym_panel.active_clip.as_ref().unwrap().clip_id, ClipId(103));
+	// Instance 11 carries parameter override wind=2, surfaced in panel instances list.
+	let inst11 = sym_panel.instances.iter().find(|i| i.instance_id == InstanceId(11)).unwrap();
+	assert!(inst11.has_overrides());
+	assert!(inst11.parameter_overrides.contains_key("wind"));
+
+	let exit_msgs = editor.dispatch(AnimationMessage::ExitSymbolEdit { document_id: doc_id });
+	let root_panel = panel_from(exit_msgs).expect("panel updates on ExitSymbolEdit");
+	assert!(root_panel.editing.is_none());
+	assert_eq!(editor.active_document().animation, before_animation);
+
+	// 4. Shared symbol definition edit syncs both placed instances in viewport & panel state.
+	async fn edit_sym(editor: &mut EditorTestUtils, operation: Value) -> WriteOutcome {
+		let snapshot = editor.editor.read_symbols().unwrap();
+		let request = EditSymbol {
+			document_id: snapshot.document_id,
+			revision: snapshot.revision,
+			request_id: None,
+			operation: serde_json::from_value(operation).unwrap(),
+		};
+		let (_, outcome) = editor.editor.edit_symbol(&request).unwrap();
+		editor.eval_graph_until_finished().await.unwrap();
+		outcome
+	}
+
+	let mut sword_editor = open_project(std::fs::read("../tools/graphite-mcp/examples/animation_sword_sample.graphite").unwrap());
+	sword_editor.eval_graph_until_finished().await.unwrap();
+	sword_editor.dispatch(AnimationMessage::SubscribeView);
+	let layers = sword_editor.editor.document_snapshot().unwrap().layers;
+	let find = |name| layers.iter().find(|l| l.name == name).unwrap().id.clone();
+	let sword_layer = find("sword");
+	let blade_layer = find("blade");
+	let created = edit_sym(&mut sword_editor, json!({"op":"createDefinition", "layerId":sword_layer, "origin":[0,120]})).await;
+	let def_id = created.refs["definitionId"].clone();
+	let left = edit_sym(&mut sword_editor, json!({"op":"placeInstance", "definitionId":def_id, "transform":{"translation":[-400,0]}})).await;
+	let right = edit_sym(&mut sword_editor, json!({"op":"placeInstance", "definitionId":def_id, "transform":{"translation":[400,0]}})).await;
+
+	let bounds_of = |ed: &EditorTestUtils| {
+		let snap = ed.editor.document_snapshot().unwrap();
+		[&left, &right].map(|out| snap.layers.iter().find(|l| l.id == out.created_layer_ids[0]).unwrap().document_bounds.unwrap()[0])
+	};
+	let before_bounds = bounds_of(&sword_editor);
+	edit_sym(
+		&mut sword_editor,
+		json!({"op":"editDefinition", "definitionId":def_id, "edits":[{"layerId":blade_layer, "transform":{"translate":[0,-20]}}]}),
+	)
+	.await;
+	let after_bounds = bounds_of(&sword_editor);
+	assert_eq!(after_bounds[0], [before_bounds[0][0], before_bounds[0][1] - 20.]);
+	assert_eq!(after_bounds[1], [before_bounds[1][0], before_bounds[1][1] - 20.]);
+}

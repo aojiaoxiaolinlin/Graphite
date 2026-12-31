@@ -329,6 +329,8 @@ impl Dispatcher {
 					menu_bar_message_handler.data_panel_open = layout.is_panel_present(PanelType::Data);
 					menu_bar_message_handler.collaboration_panel_open = layout.is_panel_present(PanelType::Collaboration);
 					menu_bar_message_handler.history_panel_open = layout.is_panel_present(PanelType::History);
+					menu_bar_message_handler.timeline_panel_open = layout.is_panel_present(PanelType::Timeline);
+					menu_bar_message_handler.symbols_panel_open = layout.is_panel_present(PanelType::Symbols);
 					menu_bar_message_handler.layers_panel_open = layout.is_panel_present(PanelType::Layers);
 					menu_bar_message_handler.inspector_open = layout.is_panel_present(PanelType::Inspector);
 					menu_bar_message_handler.message_logging_verbosity = self.message_handlers.debug_message_handler.message_logging_verbosity;

@@ -2794,7 +2794,12 @@ impl DocumentMessageHandler {
 		let Some(storage) = self.history.storage() else { return };
 
 		match storage.animation() {
-			Ok(animation) => self.animation = animation,
+			Ok(animation) => {
+				if self.animation != animation {
+					self.animation = animation;
+					responses.add(AnimationMessage::RefreshView);
+				}
+			}
 			Err(error) => log::error!("Reading document animation failed: {error}"),
 		}
 		if self.guides.read_from(storage.registry()) {

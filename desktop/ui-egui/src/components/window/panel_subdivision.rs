@@ -461,6 +461,8 @@ fn panel_name(panel: PanelType) -> &'static str {
 		PanelType::Data => "Data",
 		PanelType::Collaboration => "Collaboration",
 		PanelType::History => "History",
+		PanelType::Timeline => "Timeline",
+		PanelType::Symbols => "Symbols",
 	}
 }
 
