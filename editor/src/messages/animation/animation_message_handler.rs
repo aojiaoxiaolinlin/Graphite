@@ -6,6 +6,7 @@ use document_format::animation::{Tick, TimeError, Timebase};
 use crate::messages::prelude::*;
 
 use super::TimingInformation;
+use super::contract::CurveEditorMessage;
 use super::panel::AnimationPanelState;
 use super::view::{AnimationView, AnimationViewOptions};
 use graph_craft::document::NodeId;
@@ -159,6 +160,8 @@ pub struct AnimationMessageHandler {
 	view_options: HashMap<DocumentId, AnimationViewOptions>,
 	last_view: Option<AnimationView>,
 	last_panel: Option<AnimationPanelState>,
+	/// Pre-preview `(document_id, committed_revision, baseline_animation)` held while dragging a curve handle/keyframe.
+	curve_preview_baseline: Option<(DocumentId, String, document_format::animation::Animation)>,
 }
 impl AnimationMessageHandler {
 	fn refresh_view(&mut self, portfolio: &PortfolioMessageHandler, responses: &mut VecDeque<Message>) {
@@ -171,12 +174,19 @@ impl AnimationMessageHandler {
 			self.last_view = None;
 			self.last_panel = None;
 			self.scrubbing.clear();
+			self.curve_preview_baseline = None;
 			return;
 		};
 		if self.last_view.as_ref().is_some_and(|prev| prev.document_id != id) {
 			self.scrubbing.clear();
+			self.curve_preview_baseline = None;
 		}
-		let animation = &portfolio.documents[&id].animation;
+		let document = &portfolio.documents[&id];
+		let animation = &document.animation;
+		let document_revision = match &self.curve_preview_baseline {
+			Some((preview_doc, baseline_rev, _)) if *preview_doc == id => baseline_rev.clone(),
+			_ => document.current_hash().to_string(),
+		};
 		let tick = self.playback_position(Some(id), animation.timebase).tick;
 		let options = self.view_options.get(&id).cloned().unwrap_or_default();
 		let view = AnimationView::new(id, animation, tick, options);
@@ -187,10 +197,103 @@ impl AnimationMessageHandler {
 			responses.add(FrontendMessage::UpdateAnimationView { view: Box::new(view) });
 			responses.add(OverlaysMessage::Draw);
 		}
-		let panel = AnimationPanelState::new(id, animation, self.is_playing(Some(id)), active_clip, editing);
+		let panel = AnimationPanelState::new(id, document_revision, animation, self.is_playing(Some(id)), active_clip, editing);
 		if self.last_panel.as_ref() != Some(&panel) {
 			self.last_panel = Some(panel.clone());
 			responses.add(FrontendMessage::UpdateAnimationPanel { state: Box::new(panel) });
+		}
+	}
+
+	fn handle_curve_edit(&mut self, portfolio: &PortfolioMessageHandler, message: CurveEditorMessage, responses: &mut VecDeque<Message>) {
+		if let Err(error) = message.validate() {
+			responses.add(DialogMessage::DisplayDialogError {
+				title: "Edit Animation Curve Failed".into(),
+				description: error,
+			});
+			return;
+		}
+		let Some(active_id) = portfolio.active_document_id.filter(|id| portfolio.documents.contains_key(id)) else {
+			return;
+		};
+		let document = &portfolio.documents[&active_id];
+
+		match message {
+			CurveEditorMessage::Preview(preview) => {
+				if preview.document_id != active_id {
+					return;
+				}
+				if self.curve_preview_baseline.as_ref().is_none_or(|(doc_id, _, _)| *doc_id != active_id) {
+					self.curve_preview_baseline = Some((active_id, document.current_hash().to_string(), document.animation.clone()));
+				}
+				let Some((_, _, baseline)) = self.curve_preview_baseline.as_ref() else { return };
+				let mut next = baseline.clone();
+				if crate::selection::timeline::apply_curve_operations(&mut next, preview.clip_id, &preview.target, &[preview.operation]).is_ok()
+					&& next.attribute_delta().is_ok()
+				{
+					responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(next) });
+				}
+			}
+			CurveEditorMessage::CancelPreview { document_id } => {
+				if self.curve_preview_baseline.as_ref().is_some_and(|(doc_id, _, _)| *doc_id == document_id)
+					&& let Some((_, _, baseline)) = self.curve_preview_baseline.take()
+				{
+					responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(baseline) });
+				}
+			}
+			CurveEditorMessage::Commit(commit) => {
+				if commit.transaction.document_id != active_id.0.to_string() {
+					return;
+				}
+				let (baseline_rev, baseline, had_preview) = match self.curve_preview_baseline.take() {
+					Some((doc_id, rev, anim)) if doc_id == active_id => (rev, anim, true),
+					_ => (document.current_hash().to_string(), document.animation.clone(), false),
+				};
+				if commit.transaction.revision != baseline_rev {
+					if had_preview {
+						responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(baseline) });
+					}
+					responses.add(DialogMessage::DisplayDialogError {
+						title: "Edit Animation Curve Failed".into(),
+						description: "StaleDocument: animation changed before curve commit".into(),
+					});
+					return;
+				}
+				let mut next = baseline.clone();
+				if let Err(error) = crate::selection::timeline::apply_curve_operations(&mut next, commit.clip_id, &commit.target, &commit.operations) {
+					if had_preview {
+						responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(baseline) });
+					}
+					responses.add(DialogMessage::DisplayDialogError {
+						title: "Edit Animation Curve Failed".into(),
+						description: error.to_string(),
+					});
+					return;
+				}
+				match crate::selection::timeline::prepare_animation_delta_from(document, &baseline, &next) {
+					Ok(Some(delta)) => {
+						responses.add(DocumentMessage::CommitDocumentAttributes {
+							deltas: vec![delta],
+							action: "Edit Animation Curve".into(),
+						});
+						responses.add(PortfolioMessage::SubmitActiveGraphRender);
+						responses.add(OverlaysMessage::Draw);
+					}
+					Ok(None) => {
+						if had_preview && document.animation != baseline {
+							responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(baseline) });
+						}
+					}
+					Err(error) => {
+						if had_preview {
+							responses.add(DocumentMessage::SetAnimationPreview { animation: Box::new(baseline) });
+						}
+						responses.add(DialogMessage::DisplayDialogError {
+							title: "Edit Animation Curve Failed".into(),
+							description: error.to_string(),
+						});
+					}
+				}
+			}
 		}
 	}
 
@@ -386,6 +489,9 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				self.commit_animation_edit(portfolio, responses, "Remove Exposure", |animation| {
 					crate::selection::timeline::apply_remove_exposure(animation, clip_id, &slot, start, end)
 				});
+			}
+			AnimationMessage::CurveEdit { message } => {
+				self.handle_curve_edit(portfolio, message, responses);
 			}
 			AnimationMessage::ToggleLivePreview => match self.playback(portfolio.active_document_id).animation_state {
 				AnimationState::Stopped => responses.add(AnimationMessage::EnableLivePreview),

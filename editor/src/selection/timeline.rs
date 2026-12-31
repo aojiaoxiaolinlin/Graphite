@@ -11,8 +11,11 @@ pub use skin::ContourPose;
 
 use super::{IdempotencyCache, SelectionError, WriteOutcome};
 use crate::application::Editor;
+use crate::messages::animation::contract::{CubicBezierHandles, CurveEditOperation};
 use crate::messages::prelude::{DocumentMessage, FrontendMessage};
-use document_format::animation::{Animation, AnimationError, Clip, ClipId, DefinitionId, Exposure, InstanceId, OffsetOverride, ParameterValue, Rig, TimeError, TimelineError};
+use document_format::animation::{
+	Animation, AnimationError, Clip, ClipId, DefinitionId, Exposure, InstanceId, Interpolation, OffsetOverride, ParameterValue, Rig, Source, Target, TimeError, TimelineError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -229,12 +232,129 @@ pub(crate) fn apply_remove_exposure(animation: &mut Animation, clip_id: ClipId, 
 	Ok(())
 }
 
+/// Apply one or more incremental curve editor operations to the sampler bound to `(clip_id, target)`.
+///
+/// If multiple channels share the same sampler index, the sampler is cloned first so edits stay
+/// isolated to `target`.
+pub(crate) fn apply_curve_operations(animation: &mut Animation, clip_id: ClipId, target: &Target, operations: &[CurveEditOperation]) -> Result<(), Error> {
+	let clip = animation.clips.get_mut(&clip_id).ok_or_else(|| TimelineError::reference("clip", clip_id.0))?;
+	let duration = clip.duration.get();
+	let channel_index = clip
+		.timeline
+		.channels
+		.iter()
+		.position(|channel| &channel.target == target && matches!(channel.source, Source::Sampler(_)))
+		.ok_or_else(|| TimelineError::reference("curve channel", format!("{target:?}")))?;
+	let Source::Sampler(mut sampler_index) = clip.timeline.channels[channel_index].source else {
+		unreachable!();
+	};
+	if sampler_index >= clip.timeline.samplers.len() {
+		return Err(TimelineError::reference("sampler", sampler_index).into());
+	}
+
+	// Clone shared samplers so editing one curve never mutates another channel.
+	let shared_count = clip
+		.timeline
+		.channels
+		.iter()
+		.filter(|channel| channel.source == Source::Sampler(sampler_index))
+		.count();
+	if shared_count > 1 {
+		let cloned = clip.timeline.samplers[sampler_index].clone();
+		sampler_index = clip.timeline.samplers.len();
+		clip.timeline.samplers.push(cloned);
+		clip.timeline.channels[channel_index].source = Source::Sampler(sampler_index);
+	}
+
+	let sampler = &mut clip.timeline.samplers[sampler_index];
+	for op in operations {
+		op.validate().map_err(|_| TimelineError::Sampler(clip_id, sampler_index))?;
+		match op {
+			CurveEditOperation::SetInterpolation { interpolation } => {
+				sampler.interpolation = *interpolation;
+				match interpolation {
+					Interpolation::CubicBezier => {
+						let needed = sampler.keys.len().saturating_sub(1);
+						if sampler.handles.len() != needed {
+							sampler.handles.resize(needed, CubicBezierHandles::LINEAR.to_sampler_pair());
+						}
+					}
+					Interpolation::Hold | Interpolation::Linear => {
+						sampler.handles.clear();
+					}
+				}
+			}
+			CurveEditOperation::SetSegmentHandles { segment_index, handles } => {
+				if sampler.interpolation != Interpolation::CubicBezier {
+					sampler.interpolation = Interpolation::CubicBezier;
+					let needed = sampler.keys.len().saturating_sub(1);
+					sampler.handles.resize(needed, CubicBezierHandles::LINEAR.to_sampler_pair());
+				}
+				let slot = sampler.handles.get_mut(*segment_index).ok_or(TimelineError::Sampler(clip_id, sampler_index))?;
+				*slot = handles.to_sampler_pair();
+			}
+			CurveEditOperation::MoveKeyframe { key_index, tick, value } => {
+				if *key_index >= sampler.keys.len() || *tick > duration || !value.is_finite() {
+					return Err(TimelineError::Sampler(clip_id, sampler_index).into());
+				}
+				if *key_index > 0 && *tick <= sampler.keys[*key_index - 1] {
+					return Err(TimelineError::Sampler(clip_id, sampler_index).into());
+				}
+				if *key_index + 1 < sampler.keys.len() && *tick >= sampler.keys[*key_index + 1] {
+					return Err(TimelineError::Sampler(clip_id, sampler_index).into());
+				}
+				sampler.keys[*key_index] = *tick;
+				sampler.values[*key_index] = *value;
+			}
+			CurveEditOperation::InsertKeyframe { tick, value } => {
+				if *tick > duration || !value.is_finite() {
+					return Err(TimelineError::Sampler(clip_id, sampler_index).into());
+				}
+				match sampler.keys.binary_search(tick) {
+					Ok(existing) => {
+						sampler.values[existing] = *value;
+					}
+					Err(insert_pos) => {
+						sampler.keys.insert(insert_pos, *tick);
+						sampler.values.insert(insert_pos, *value);
+						if sampler.interpolation == Interpolation::CubicBezier && sampler.keys.len() >= 2 {
+							let handle_pos = insert_pos.min(sampler.handles.len());
+							sampler.handles.insert(handle_pos, CubicBezierHandles::LINEAR.to_sampler_pair());
+						}
+					}
+				}
+			}
+			CurveEditOperation::DeleteKeyframe { key_index } => {
+				if sampler.keys.len() <= 1 || *key_index >= sampler.keys.len() {
+					return Err(TimelineError::Sampler(clip_id, sampler_index).into());
+				}
+				sampler.keys.remove(*key_index);
+				sampler.values.remove(*key_index);
+				if sampler.interpolation == Interpolation::CubicBezier && !sampler.handles.is_empty() {
+					let handle_pos = (*key_index).min(sampler.handles.len() - 1);
+					sampler.handles.remove(handle_pos);
+				}
+			}
+		}
+	}
+	Ok(())
+}
+
 /// Validate a proposed animation mutation against document layers and deformation sources, returning the GDD attribute delta.
 pub(crate) fn prepare_animation_delta(
 	document: &crate::messages::portfolio::document::DocumentMessageHandler,
 	next: &Animation,
 ) -> Result<Option<document_graph_storage::AttributeDelta>, Error> {
-	if *next == document.animation {
+	prepare_animation_delta_from(document, &document.animation, next)
+}
+
+/// Validate a proposed animation mutation against an explicit baseline (used when committing after a transient preview).
+pub(crate) fn prepare_animation_delta_from(
+	document: &crate::messages::portfolio::document::DocumentMessageHandler,
+	baseline: &Animation,
+	next: &Animation,
+) -> Result<Option<document_graph_storage::AttributeDelta>, Error> {
+	if *next == *baseline {
 		return Ok(None);
 	}
 	let delta = next.attribute_delta()?;

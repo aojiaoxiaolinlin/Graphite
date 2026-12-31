@@ -299,6 +299,29 @@ pub const DEFAULT_CATALOG: StaticCatalog = StaticCatalog::new(&[
 	entry!("timeline.hidden", "hidden", "隐藏"),
 	entry!("timeline.parent_label", "Parent", "父级"),
 	entry!("timeline.local_label", "Local", "局部"),
+	entry!("timeline.curves", "Curves", "曲线"),
+	entry!("timeline.curves_section", "Curves", "曲线通道"),
+	entry!("timeline.curve_hold", "Hold", "阶梯"),
+	entry!("timeline.curve_linear", "Linear", "线性"),
+	entry!("timeline.curve_cubic_bezier", "Cubic Bezier", "贝塞尔"),
+	entry!("timeline.curve_bezier_short", "Bezier", "贝塞尔"),
+	entry!("timeline.curve_ease", "Ease", "缓动"),
+	entry!("timeline.curve_ease_in_out", "Ease In-Out", "缓入缓出"),
+	entry!("timeline.curve_add_key", "+ Key", "+ 关键帧"),
+	entry!("timeline.curve_del_key", "- Key", "- 关键帧"),
+	entry!(
+		"timeline.curve_add_key_tooltip",
+		"Insert a keyframe at the current playhead tick",
+		"在当前播放头刻度插入关键帧"
+	),
+	entry!(
+		"timeline.curve_del_key_tooltip",
+		"Delete the selected keyframe",
+		"删除当前选中的关键帧"
+	),
+	entry!("timeline.curve_keys", "keys", "关键帧"),
+	entry!("timeline.redo", "Redo", "重做"),
+	entry!("timeline.redo_tooltip", "Redo last undone timeline edit", "重做上一次撤销的时间轴操作"),
 	// Symbols panel
 	entry!("symbols.empty_no_doc", "Open a document to browse symbols.", "请打开文档以浏览元件库。"),
 	entry!("symbols.waiting", "Waiting for symbol library state...", "正在等待元件库状态…"),
@@ -312,6 +335,11 @@ pub const DEFAULT_CATALOG: StaticCatalog = StaticCatalog::new(&[
 	entry!("symbols.clips", "clips", "片段"),
 	entry!("symbols.slots", "slots", "插槽"),
 	entry!("symbols.symbol_fallback", "Symbol", "元件"),
+	entry!("symbols.synced", "synced", "同步"),
+	entry!("symbols.override_prefix", "Override", "覆写"),
+	entry!("symbols.param", "param", "参数"),
+	entry!("symbols.offset", "offset", "偏移"),
+	entry!("symbols.opacity_short", "op", "不透明"),
 	// Export & common dialogs
 	entry!("dialog.export", "Export", "导出"),
 	entry!("dialog.export_document", "Export Document", "导出文档"),
