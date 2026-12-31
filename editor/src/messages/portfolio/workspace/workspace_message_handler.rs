@@ -328,8 +328,15 @@ impl MessageHandler<WorkspaceMessage, WorkspaceMessageContext> for WorkspaceMess
 				responses.add(FrontendMessage::UpdateWorkspacePanelLayout { panel_layout });
 				responses.add(PersistentStateMessage::WriteState);
 			}
-			WorkspaceMessage::SwitchWorkspace { preset } if preset == self.panel_layout.preset => return,
-			WorkspaceMessage::SwitchWorkspace { .. } | WorkspaceMessage::ResetWorkspaceLayout => {
+			WorkspaceMessage::SwitchWorkspace { .. } | WorkspaceMessage::SwitchDesktopWorkspace { .. } | WorkspaceMessage::ResetWorkspaceLayout => {
+				let target = match message {
+					WorkspaceMessage::SwitchWorkspace { preset } => Some(preset.into()),
+					WorkspaceMessage::SwitchDesktopWorkspace { preset } => Some(preset),
+					_ => None,
+				};
+				if target == Some(self.panel_layout.desktop_workspace()) {
+					return;
+				}
 				// Destroy layouts for all currently visible non-document panels
 				for &panel_type in PanelType::non_document_panels() {
 					if self.panel_layout.is_panel_present(panel_type) {
@@ -337,10 +344,12 @@ impl MessageHandler<WorkspaceMessage, WorkspaceMessageContext> for WorkspaceMess
 					}
 				}
 
-				if let WorkspaceMessage::SwitchWorkspace { preset } = message {
-					self.panel_layout.switch_preset(preset);
+				if let Some(preset) = target {
+					if let Err(error) = self.panel_layout.switch_desktop_workspace(preset) {
+						log::error!("Failed to switch workspace: {error}");
+					}
 				} else {
-					self.panel_layout.reset_preset();
+					self.panel_layout.reset_desktop_workspace();
 				}
 				responses.add(WorkspaceMessage::UpdatePanelsLayout);
 
@@ -488,6 +497,7 @@ impl WorkspaceMessageHandler {
 
 #[cfg(test)]
 mod tests {
+	use super::super::DesktopWorkspace;
 	use super::*;
 	use crate::messages::portfolio::utility_types::{DockingSplitDirection, PanelGroupId, WorkspacePreset};
 	use crate::test_utils::EditorTestUtils;
@@ -581,6 +591,43 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn four_docks_round_trip_without_losing_size_visibility_or_focus() {
+		use DesktopWorkspace::*;
+		let switch = |preset| WorkspaceMessage::SwitchDesktopWorkspace { preset };
+		let mut editor = EditorTestUtils::create();
+		editor.dispatch(WorkspaceMessage::ToggleHistoryPanelOpen);
+		editor.dispatch(switch(Animation));
+		editor.dispatch(WorkspaceMessage::ToggleFocusDocument);
+		editor.dispatch(switch(Rigging));
+		editor.dispatch(WorkspaceMessage::SetPanelGroupSizes {
+			split_path: vec![],
+			sizes: vec![0.55, 0.45],
+		});
+		editor.dispatch(WorkspaceMessage::ToggleTimelinePanelOpen);
+		let rig = editor.portfolio_message_handler().workspace.panel_layout.root.clone();
+		editor.dispatch(switch(Export));
+		editor.dispatch(WorkspaceMessage::ToggleInspectorOpen);
+		let saved = editor.portfolio_message_handler().persisted_state_snapshot();
+		let mut reopened = EditorTestUtils::create();
+		reopened.dispatch(PersistentStateMessage::LoadState {
+			state: serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap(),
+		});
+		assert_eq!(reopened.portfolio_message_handler().workspace.panel_layout.desktop_workspace(), Export);
+		assert!(!reopened.portfolio_message_handler().workspace.panel_layout.is_panel_present(PanelType::Inspector));
+		reopened.dispatch(WorkspaceMessage::ResetWorkspaceLayout);
+		assert_eq!(reopened.portfolio_message_handler().workspace.panel_layout.desktop_workspace(), Export);
+		assert!(reopened.portfolio_message_handler().workspace.panel_layout.is_panel_visible(PanelType::Inspector));
+		reopened.dispatch(switch(Animation));
+		assert!(reopened.portfolio_message_handler().workspace.panel_layout.focus_document);
+		reopened.dispatch(WorkspaceMessage::SwitchWorkspace { preset: WorkspacePreset::Drawing });
+		assert!(reopened.portfolio_message_handler().workspace.panel_layout.is_panel_present(PanelType::History));
+		reopened.dispatch(switch(Rigging));
+		assert_eq!(reopened.portfolio_message_handler().workspace.panel_layout.root, rig);
+		reopened.dispatch(WorkspaceMessage::ResetWorkspaceLayout);
+		assert!(reopened.portfolio_message_handler().workspace.panel_layout.is_panel_visible(PanelType::Timeline));
+	}
+
+	#[tokio::test]
 	async fn switching_and_resizing_preserves_the_swing_editor_view() {
 		use crate::messages::animation::view::{AnimationViewOptions, SymbolEditPath};
 		use document_format::animation::{ClipId, DefinitionId, InstanceId};
@@ -614,8 +661,16 @@ mod tests {
 		});
 		editor.dispatch(AnimationMessage::SetTick { tick: 12_000 });
 		let revision = editor.active_document().current_hash();
-		for (preset, height) in [(WorkspacePreset::Animation, 450.), (WorkspacePreset::Drawing, 700.)] {
-			editor.dispatch(WorkspaceMessage::SwitchWorkspace { preset });
+		let history = editor.active_document().storage().map(|gdd| (gdd.session().history_len(), gdd.session().head_rev()));
+		assert!(editor.active_document().can_undo());
+		for (preset, height) in [
+			(DesktopWorkspace::Animation, 450.),
+			(DesktopWorkspace::Rigging, 580.),
+			(DesktopWorkspace::Export, 500.),
+			(DesktopWorkspace::Drawing, 700.),
+		] {
+			editor.dispatch(WorkspaceMessage::SwitchDesktopWorkspace { preset });
+			assert_eq!(editor.portfolio_message_handler().workspace.panel_layout.desktop_workspace(), preset);
 			editor.dispatch(ViewportMessage::Update {
 				x: 30.,
 				y: 90.,
@@ -628,6 +683,8 @@ mod tests {
 			assert_eq!(doc.document_ptz, ptz);
 			assert_eq!(doc.network_interface.selected_nodes(), selection);
 			assert_eq!(doc.current_hash(), revision);
+			assert!(doc.can_undo());
+			assert_eq!(doc.storage().map(|gdd| (gdd.session().history_len(), gdd.session().head_rev())), history);
 			let animation = &editor.editor.dispatcher.message_handlers.animation_message_handler;
 			assert_eq!(animation.view_options(document_id), options);
 			assert_eq!(animation.playback_position(Some(document_id), doc.animation.timebase).tick, 12_000);

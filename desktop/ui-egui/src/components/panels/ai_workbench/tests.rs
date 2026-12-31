@@ -11,7 +11,8 @@ use graphite_editor::messages::frontend::utility_types::DocumentInfo;
 use graphite_editor::messages::layout::utility_types::layout_widget::{Layout, LayoutGroup};
 use graphite_editor::messages::layout::utility_types::widgets::button_widgets::TextButton;
 use graphite_editor::messages::portfolio::history::utility_types::{HistoryPanelState, HistoryRow};
-use graphite_editor::messages::portfolio::utility_types::{PanelType, WorkspacePreset};
+use graphite_editor::messages::portfolio::utility_types::PanelType;
+use graphite_editor::messages::portfolio::workspace::DesktopWorkspace;
 use graphite_editor::messages::prelude::{DocumentId, DocumentMessage, Message};
 use graphite_wasm_wrapper::EditorCommand;
 
@@ -173,15 +174,13 @@ fn ai_workbench_toggles_across_workspaces_and_handles_candidate_and_history_acti
 	h.get_by_label(translate(Locale::EnUs, "ai.candidates.accept"));
 	h.get_by_label(translate(Locale::EnUs, "ai.candidates.reject"));
 
-	// Switching between Drawing and Animation presets keeps the AI workbench open.
-	h.state_mut().stores.portfolio.panel_layout.switch_preset(WorkspacePreset::Animation);
-	h.step();
-	h.run();
-	assert!(h.state().stores.ai_workbench.open);
-	h.state_mut().stores.portfolio.panel_layout.switch_preset(WorkspacePreset::Drawing);
-	h.step();
-	h.run();
-	assert!(h.state().stores.ai_workbench.open);
+	for preset in [DesktopWorkspace::Animation, DesktopWorkspace::Rigging, DesktopWorkspace::Export, DesktopWorkspace::Drawing] {
+		h.state_mut().stores.portfolio.panel_layout.switch_desktop_workspace(preset).unwrap();
+		h.step();
+		h.run();
+		assert!(h.state().stores.ai_workbench.open);
+		h.get_by_label(translate(Locale::EnUs, "ai.candidates.accept"));
+	}
 
 	// Clicking Accept queues AcceptCandidate with the candidate ID.
 	h.get_by_label(translate(Locale::EnUs, "ai.candidates.accept")).click();

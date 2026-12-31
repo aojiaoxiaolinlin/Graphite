@@ -6,7 +6,7 @@ mod tab_bar;
 
 use crate::components::editor::{self, Cx, Unmount, keep_mounted};
 use crate::components::layout::atoms;
-use crate::components::panels::{collaboration, data, document, history, inspector, layers, symbols, timeline, welcome};
+use crate::components::panels::{collaboration, data, document, history, inspector, layers, symbols, timeline, welcome, workbench};
 use crate::theme;
 use containers::{layout, panel_column};
 use docking::show_docking_ghost;
@@ -15,6 +15,7 @@ use egui::widget_style::WidgetState;
 use egui::{ContainerAtom, Id, IdSalt, Rect, Ui, UiBuilder};
 use graphite_editor::messages::frontend::utility_types::SessionStatus;
 use graphite_editor::messages::portfolio::utility_types::{DockingSplitDirection, PanelType};
+use graphite_editor::messages::portfolio::workspace::DesktopWorkspace;
 use style::{PanelStyle, Styles};
 use tab_bar::show_tab_bar;
 
@@ -121,10 +122,13 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, props: PanelProps) -> PanelOutput {
 			PanelType::Welcome => welcome::show(&mut body_ui, cx, body_id),
 			PanelType::Document => document::show(&mut body_ui, cx, body_id),
 			PanelType::Layers => layers::show(&mut body_ui, cx, body_id),
-			PanelType::Inspector => inspector::show(&mut body_ui, cx, body_id),
+			PanelType::Inspector => match cx.stores.portfolio.panel_layout.desktop_workspace() {
+				DesktopWorkspace::Rigging | DesktopWorkspace::Export => workbench::show(&mut body_ui, cx),
+				_ => inspector::show(&mut body_ui, cx, body_id),
+			},
 			PanelType::Data => data::show(&mut body_ui, cx, body_id),
 			PanelType::History => history::show(&mut body_ui, cx, body_id),
-			PanelType::Timeline => timeline::show(&mut body_ui, cx, body_id),
+			PanelType::Timeline => timeline::show(&mut body_ui, cx, Id::unique("document-timeline")),
 			PanelType::Symbols => symbols::show(&mut body_ui, cx, body_id),
 			PanelType::Collaboration => collaboration::show(&mut body_ui, cx, body_id),
 		}

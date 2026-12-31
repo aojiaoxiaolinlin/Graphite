@@ -8,3 +8,4 @@ pub(crate) mod layers;
 pub(crate) mod symbols;
 pub(crate) mod timeline;
 pub(crate) mod welcome;
+pub(crate) mod workbench;

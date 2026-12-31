@@ -4,8 +4,10 @@
 
 use super::view::SymbolEditPath;
 use crate::messages::prelude::DocumentId;
+pub use animation_rig::{Bone, solve_two_bone};
 use document_format::animation::{Animation, Clip, Source};
 pub use document_format::animation::{ClipId, DefinitionId, InstanceId, Interpolation, LocalTransform, Mode, OffsetOverride, ParameterValue, Property, Target, Timebase};
+pub use document_format::animation::{Influence, Joint, Parameter, TwoBoneIk};
 use kurbo::{CubicBez, ParamCurve, common::solve_itp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,11 +50,135 @@ pub struct ClipPanelDetail {
 	pub definition_id: DefinitionId,
 	pub name: String,
 	pub duration: u32,
+	#[serde(default)]
+	#[cfg_attr(feature = "wasm", tsify(type = "unknown"))]
+	pub rig: std::sync::Arc<RigPanelDetail>,
 	pub slots: Vec<SlotTrackDetail>,
 	pub children: Vec<ChildTrackDetail>,
 	pub markers: Vec<MarkerEntry>,
 	#[serde(default)]
 	pub curves: Vec<CurveTrackDetail>,
+}
+
+/// Only the active definition contributes rig data. Source artwork, morph pools and
+/// animation samplers stay in the document or in the existing curve tracks. A shared
+/// snapshot avoids duplicating mesh samples in the timeline's per-frame panel clone.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RigPanelDetail {
+	pub joints: Vec<Joint>,
+	pub sockets: BTreeSet<String>,
+	pub ik: Vec<TwoBoneIk>,
+	pub parameters: BTreeMap<String, Parameter>,
+	pub skins: BTreeMap<String, BTreeMap<String, String>>,
+	pub parameter_channels: Vec<(String, Target, Option<String>)>,
+	pub meshes: Vec<MeshSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshSummary {
+	pub slot: String,
+	pub attachment: String,
+	pub points: u32,
+	pub vertices: usize,
+	/// With explicit control-point rows the editor has no bind geometry in this snapshot.
+	pub weight_strip: bool,
+	pub triangles: usize,
+	/// Sparse preview of the bind mesh, indexed by the original joint IDs.
+	pub sample: Vec<([f64; 2], Vec<Influence>)>,
+	pub faces: Vec<[u32; 3]>,
+	pub joints: Vec<(String, [f64; 6])>,
+}
+
+fn rig_detail(animation: &Animation, clip: &Clip) -> RigPanelDetail {
+	let Some(definition) = animation.definitions.get(&clip.definition_id) else {
+		return RigPanelDetail::default();
+	};
+	let rig = &definition.rig;
+	let joints: Vec<_> = rig.joint_order(clip.definition_id).unwrap_or_default().into_iter().cloned().collect();
+	// Match the viewport's named, unattached leaf convention.
+	let occupied: BTreeSet<_> = rig
+		.joints
+		.iter()
+		.filter_map(|j| j.parent.as_ref())
+		.chain(rig.slots.iter().filter_map(|s| s.joint.as_ref()))
+		.chain(
+			animation
+				.clips
+				.values()
+				.filter(|c| c.definition_id == clip.definition_id)
+				.flat_map(|c| &c.timeline.children)
+				.filter_map(|c| c.joint.as_ref()),
+		)
+		.collect();
+	let sockets = joints
+		.iter()
+		.filter(|joint| joint.parent.is_some() && !occupied.contains(&joint.id) && (joint.id == "tip" || joint.id.starts_with("socket") || joint.id.ends_with("_socket")))
+		.map(|j| j.id.clone())
+		.collect();
+	let parameter_channels = clip
+		.timeline
+		.channels
+		.iter()
+		.filter_map(|channel| {
+			let Source::Parameter(source) = &channel.source else { return None };
+			Some((source.clone(), channel.target.clone(), channel.scale_by.clone()))
+		})
+		.collect();
+
+	let mut meshes = Vec::new();
+	for slot in &rig.slots {
+		for (attachment, deformation) in &slot.deformations {
+			let Some(skin) = &deformation.skin else { continue };
+			let mut summary = MeshSummary {
+				slot: slot.id.clone(),
+				attachment: attachment.clone(),
+				points: deformation.point_count,
+				vertices: 0,
+				weight_strip: skin.mesh.is_none() && skin.bend.is_none(),
+				triangles: 0,
+				sample: Vec::new(),
+				faces: Vec::new(),
+				joints: rig.joints.iter().zip(&skin.inverse_bind).map(|(j, m)| (j.id.clone(), *m)).collect(),
+			};
+			// Keep the thumbnail bounded even for production meshes.
+			if let Some(mesh) = &skin.mesh {
+				summary.vertices = mesh.vertices.len();
+				summary.triangles = mesh.triangles.iter().map(Vec::len).sum();
+				for (i, &point) in mesh.vertices.iter().take(128).enumerate() {
+					let weights = mesh.weights.get(i).cloned().unwrap_or_else(|| skin.bend.into_iter().flat_map(|b| b.influences(point)).collect());
+					summary.sample.push((point, weights));
+				}
+				summary.faces = mesh
+					.triangles
+					.iter()
+					.flatten()
+					.take(192)
+					.filter(|face| face.iter().all(|&i| (i as usize) < summary.sample.len()))
+					.copied()
+					.collect();
+			} else if let Some(bend) = skin.bend {
+				for i in 0..=16 {
+					let point = std::array::from_fn(|axis| bend.from[axis] + (bend.to[axis] - bend.from[axis]) * f64::from(i) / 16.);
+					summary.sample.push((point, bend.influences(point).collect()));
+				}
+			} else {
+				// Point rows have no geometry in the panel snapshot. Plot as a weight strip.
+				summary.sample = skin.weights.iter().take(128).enumerate().map(|(i, row)| ([i as f64, 0.], row.clone())).collect();
+			}
+			meshes.push(summary);
+		}
+	}
+	RigPanelDetail {
+		joints,
+		sockets,
+		ik: rig.two_bone_ik.clone(),
+		parameters: rig.parameters.clone(),
+		skins: rig.skins.clone(),
+		parameter_channels,
+		meshes,
+	}
 }
 
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify), tsify(large_number_types_as_bigints))]
@@ -443,6 +569,7 @@ fn build_clip_detail(animation: &Animation, clip_id: ClipId, clip: &Clip, root_o
 		definition_id: clip.definition_id,
 		name: clip.name.clone(),
 		duration: clip.duration.get(),
+		rig: std::sync::Arc::new(rig_detail(animation, clip)),
 		slots,
 		children,
 		markers,
