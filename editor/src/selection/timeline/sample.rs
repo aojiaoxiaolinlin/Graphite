@@ -140,6 +140,47 @@ fn validate_clocks(animation: &Animation, root: ClipId, clocks: &BTreeMap<String
 }
 
 impl Pose {
+	fn rest(rig: &Rig, definition_id: DefinitionId, instance_id: InstanceId, clip_id: ClipId, path: Vec<InstanceId>, tick: f64) -> Self {
+		let parameters: BTreeMap<_, _> = rig.parameters.iter().map(|(name, parameter)| (name.clone(), parameter.default_value())).collect();
+		Pose {
+			path,
+			instance_id,
+			definition_id,
+			clip_id,
+			tick,
+			frame: 0,
+			parameters,
+			local: LocalTransform::default(),
+			world: DAffine2::IDENTITY,
+			opacity: 1.,
+			joints: rig
+				.joints
+				.iter()
+				.map(|joint| {
+					(
+						joint.id.clone(),
+						JointPose {
+							local: joint.rest,
+							world: DAffine2::IDENTITY,
+						},
+					)
+				})
+				.collect(),
+			slots: Vec::new(),
+		}
+	}
+
+	/// A clip edit belongs to its definition, independent of scene placements and their overrides.
+	pub(super) fn clip_slot(animation: &Animation, network: &NodeNetworkInterface, clip_id: ClipId, slot: &str, tick: u32) -> Result<SlotPose, Error> {
+		let clip = &animation.clips[&clip_id];
+		let definition = &animation.definitions[&clip.definition_id];
+		let mut pose = Self::rest(&definition.rig, clip.definition_id, InstanceId(0), clip_id, Vec::new(), f64::from(tick));
+		let morphs = pose.apply_channels(clip, &BTreeMap::new(), &mut BTreeMap::new())?;
+		pose.solve(&definition.rig, clip, pose.tick.min(f64::from(clip.duration.get()).next_down()))?;
+		pose.deform(definition, network, &morphs)?;
+		pose.slots.into_iter().find(|drawing| drawing.id == slot).ok_or_else(|| TimelineError::reference("slot", slot).into())
+	}
+
 	fn apply_channels<'a>(&mut self, clip: &'a Clip, clocks: &BTreeMap<String, f64>, children: &mut BTreeMap<InstanceId, Pose>) -> Result<MorphWeights<'a>, TimelineError> {
 		let mut morphs = MorphWeights::new();
 		let samples: Vec<_> = clip
@@ -241,34 +282,11 @@ impl Evaluation<'_> {
 	fn pose(&self, instance_id: InstanceId, clip_id: ClipId, path: Vec<InstanceId>, tick: f64) -> Pose {
 		let instance = &self.animation.instances[&instance_id];
 		let rig = &self.animation.definitions[&instance.definition_id].rig;
-		let mut parameters: BTreeMap<_, _> = rig.parameters.iter().map(|(name, parameter)| (name.clone(), parameter.default_value())).collect();
-		parameters.extend(instance.overrides.parameters.clone());
-		Pose {
-			path,
-			instance_id,
-			definition_id: instance.definition_id,
-			clip_id,
-			tick,
-			frame: 0,
-			parameters,
-			local: instance.transform,
-			world: DAffine2::IDENTITY,
-			opacity: instance.opacity.unwrap_or(1.),
-			joints: rig
-				.joints
-				.iter()
-				.map(|joint| {
-					(
-						joint.id.clone(),
-						JointPose {
-							local: joint.rest,
-							world: DAffine2::IDENTITY,
-						},
-					)
-				})
-				.collect(),
-			slots: Vec::new(),
-		}
+		let mut pose = Pose::rest(rig, instance.definition_id, instance_id, clip_id, path, tick);
+		pose.parameters.extend(instance.overrides.parameters.clone());
+		pose.local = instance.transform;
+		pose.opacity = instance.opacity.unwrap_or(1.);
+		pose
 	}
 
 	fn child_pose(&self, parent: &Pose, child: &Child) -> Pose {

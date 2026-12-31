@@ -4,6 +4,7 @@ use super::SelectionError;
 use crate::messages::prelude::DocumentId;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 const MAX_CACHE_ENTRIES: usize = 512;
 
@@ -16,9 +17,15 @@ pub struct IdempotentRecord {
 	pub refs: HashMap<String, String>,
 }
 
+#[derive(Debug)]
+pub(super) enum Cached {
+	Edit(IdempotentRecord),
+	Proposal(Arc<super::timeline::Inbetween>),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct IdempotencyCache {
-	entries: HashMap<(DocumentId, String), IdempotentRecord>,
+	entries: HashMap<(DocumentId, String), Cached>,
 	order: VecDeque<(DocumentId, String)>,
 }
 
@@ -31,11 +38,15 @@ impl IdempotencyCache {
 		}
 	}
 
-	pub(crate) fn get(&self, document_id: DocumentId, request_id: &str) -> Option<&IdempotentRecord> {
+	pub(super) fn get(&self, document_id: DocumentId, request_id: &str) -> Option<&Cached> {
 		self.entries.get(&(document_id, request_id.to_owned()))
 	}
 
 	pub(crate) fn insert(&mut self, document_id: DocumentId, request_id: String, record: IdempotentRecord) {
+		self.cache(document_id, request_id, Cached::Edit(record));
+	}
+
+	pub(super) fn cache(&mut self, document_id: DocumentId, request_id: String, record: Cached) {
 		let key = (document_id, request_id);
 		if !self.entries.contains_key(&key) {
 			if self.order.len() >= MAX_CACHE_ENTRIES
