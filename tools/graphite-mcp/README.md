@@ -230,4 +230,4 @@ python3 tools/graphite-mcp/tests/e2e_desktop_ipc.py
 5. Read swing keyframes, preview, accept and redraw a frame. Check the animation view update, window presentation, replay, export and single-step undo.
 6. Compare the proposed and accepted cubic contours and undo both the rig and exposure changes together.
 7. Split a vector shape, edit the two fills independently and compare the displayed colors with the PNG export.
-8. Switch to Chinese, exercise workspace presets, IK and curve edits, export PNG/SVG sequences and verify the locale after restart. Set `ANIMATION_RENDER_BIN` to compare the export with the standalone renderer.
+8. Switch to Chinese and cycle through Animation, Rigging, Export and Drawing. Check that the document revision, view, playhead, selection, symbol path and undo history stay intact. Drag an IK target in Rigging, edit a curve in Animation, export frames 11–14 in Export and verify the locale after restart. Set `ANIMATION_RENDER_BIN` to the standalone renderer's path to compare PNG pixels and SVG bytes for every frame.
