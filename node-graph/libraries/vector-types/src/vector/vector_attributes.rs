@@ -441,7 +441,7 @@ impl SegmentGraph {
 				side_to_orbit[FaceSideSet::index_of(side)] = orbit_index;
 			}
 			let path = self.face_path(sides);
-			areas.push(kurbo::Shape::area(&path));
+			areas.push(local_signed_area(&path));
 			paths.push(path);
 		}
 
@@ -539,7 +539,7 @@ impl SegmentGraph {
 		let mut kept_faces: Vec<(FaceRegion, HashSet<usize>)> = Vec::new();
 		let mut negative_regions: Vec<(kurbo::BezPath, HashSet<usize>)> = Vec::new();
 		for orbit_index in 0..orbits.face_count() {
-			if orbits.areas[orbit_index] > 0. {
+			if orbits.areas[orbit_index] >= -1e-12 {
 				continue;
 			}
 			let sides = orbits.face_sides(orbit_index);
@@ -614,6 +614,15 @@ impl SegmentGraph {
 	pub fn construct_faces(&self) -> Vec<kurbo::BezPath> {
 		self.construct_face_regions().into_iter().map(|region| region.path).collect()
 	}
+}
+
+/// Computes the signed area of a closed path translated to its first point so that small faces
+/// located far from the origin do not lose precision to floating-point cancellation.
+fn local_signed_area(path: &kurbo::BezPath) -> f64 {
+	let Some(origin) = path.elements().first().and_then(|element| element.end_point()) else {
+		return 0.;
+	};
+	kurbo::Shape::area(&(kurbo::Affine::translate(-origin.to_vec2()) * path.clone()))
 }
 
 impl Vector {

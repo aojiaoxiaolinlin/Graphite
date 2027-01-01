@@ -70,7 +70,23 @@ fn is_degenerate_segment(segment: PathSeg, tolerance: f64) -> bool {
 	if max_ctrl_dist <= tolerance {
 		return true;
 	}
-	segment.arclen(1e-3) <= tolerance
+	segment.arclen((tolerance * 0.1).min(1e-6)) <= tolerance
+}
+
+/// Computes an effective spatial tolerance that scales gracefully with coordinate magnitude
+/// far from the origin (aligned with upstream `sweep_epsilon`), preventing hash/equality underflow.
+fn effective_tolerance(working: &WorkingVector, requested_tol: f64) -> f64 {
+	let base = if requested_tol.is_finite() && requested_tol > 0.0 {
+		requested_tol
+	} else {
+		DEFAULT_TOPOLOGY_TOLERANCE
+	};
+	let max_coord = working
+		.point_positions
+		.iter()
+		.filter(|p| p.is_finite())
+		.fold(0.0_f64, |acc, p| acc.max(p.x.abs()).max(p.y.abs()));
+	base.max(max_coord * f64::EPSILON * 64.0)
 }
 
 /// Builds a `PathSeg` from working endpoints and absolute handles.
@@ -237,6 +253,10 @@ impl SpatialVertexPool {
 	/// Inserts an existing vertex (keeping its `PointId`) or merges into a nearby existing vertex.
 	/// Returns `(vertex_index, was_merged)`.
 	fn intern(&mut self, position: DVec2, preferred_id: Option<PointId>) -> (usize, bool) {
+		let position = DVec2::new(
+			if position.x == 0.0 { 0.0 } else { position.x },
+			if position.y == 0.0 { 0.0 } else { position.y },
+		);
 		let (cx, cy) = self.cell(position);
 		let tol_sq = self.tolerance * self.tolerance;
 		let mut best: Option<(usize, f64)> = None;
@@ -360,27 +380,36 @@ fn refine_curve_intersection(seg_a: PathSeg, seg_b: PathSeg, mut ta: f64, mut tb
 	(best_ta, best_tb)
 }
 
-/// Splits all intersecting and self-intersecting segments in `(vector, paths)` into shared vertices
-/// and shared edges so adjacent closed regions share exact half-edges.
-///
-/// - Handles curve-curve, line-line, line-curve, self-intersection, multi-way crossings, T-junctions,
-///   and endpoint touches within `tolerance`.
-/// - Preserves original `PointId`s for unmerged anchors and original `SegmentId`s for untouched segments.
-/// - Never emits NaN/infinite coordinates, zero-length degenerate segments, or duplicate coincident edges.
-pub fn split_at_intersections(vector: &mut Vector, paths: &mut List<Path>, tolerance: f64) -> TopologySplitResult {
-	let tol = if tolerance.is_finite() && tolerance > 0.0 {
-		tolerance
-	} else {
-		DEFAULT_TOPOLOGY_TOLERANCE
-	};
+/// Internal result of splitting a flattened [`WorkingVector`] at all geometric intersections.
+struct SplitGraphOutput {
+	intersection_count: usize,
+	intersection_points: Vec<DVec2>,
+	working: Option<WorkingVector>,
+}
 
-	let working = WorkingVector::flatten(vector, paths);
+fn split_working_graph(working: &WorkingVector, tolerance: f64) -> SplitGraphOutput {
+	let tol = effective_tolerance(working, tolerance);
 	let seg_count = working.segment_ids.len();
 	if seg_count == 0 {
-		return TopologySplitResult::default();
+		return SplitGraphOutput {
+			intersection_count: 0,
+			intersection_points: Vec::new(),
+			working: None,
+		};
 	}
 
-	let segments: Vec<Option<PathSeg>> = (0..seg_count).map(|i| working_segment(&working, i)).collect();
+	// Assign a subpath index to each input segment so crossing classification can distinguish
+	// true crossings/overlaps from a single subpath's own smooth degree-2 anchors.
+	let mut segment_subpath: Vec<u32> = Vec::with_capacity(seg_count);
+	let mut current_subpath: u32 = 0;
+	for i in 0..seg_count {
+		if i > 0 && working.segment_begins_path.get(i).copied().unwrap_or(false) {
+			current_subpath = current_subpath.saturating_add(1);
+		}
+		segment_subpath.push(current_subpath);
+	}
+
+	let segments: Vec<Option<PathSeg>> = (0..seg_count).map(|i| working_segment(working, i)).collect();
 	let bboxes: Vec<Option<Rect>> = segments.iter().map(|seg| seg.map(|s| expanded_control_box(s, tol))).collect();
 
 	// Collect split t-parameters per segment.
@@ -490,6 +519,8 @@ pub fn split_at_intersections(vector: &mut Vector, paths: &mut List<Path>, toler
 	let mut out_seg_handles: Vec<BezierHandles> = Vec::new();
 	let mut out_seg_begins: Vec<bool> = Vec::new();
 	let mut out_pathsegs: Vec<PathSeg> = Vec::new();
+	// Subpath IDs (kept with repeats) running along each emitted edge, for crossing classification.
+	let mut out_edge_subpaths: Vec<Vec<u32>> = Vec::new();
 	// Map unordered endpoint pairs -> emitted segment indices for fast duplicate edge filtering.
 	let mut edge_buckets: FxHashMap<(usize, usize), Vec<usize>> = FxHashMap::default();
 	// Track old -> new segment IDs for smooth-pair preservation on unsplit ends.
@@ -518,6 +549,7 @@ pub fn split_at_intersections(vector: &mut Vector, paths: &mut List<Path>, toler
 			continue;
 		}
 
+		let subpath_id = segment_subpath[i];
 		let ts = &split_params[i];
 		let piece_count = ts.len() + 1;
 		let mut piece_ids: Vec<SegmentId> = Vec::with_capacity(piece_count);
@@ -596,10 +628,11 @@ pub fn split_at_intersections(vector: &mut Vector, paths: &mut List<Path>, toler
 				} else {
 					(part_end_v, part_start_v)
 				};
-				if edge_buckets
+				if let Some(&existing_idx) = edge_buckets
 					.get(&key)
-					.is_some_and(|existing| existing.iter().any(|&other| segments_coincide(out_pathsegs[other], part_seg, tol)))
+					.and_then(|existing| existing.iter().find(|&&other| segments_coincide(out_pathsegs[other], part_seg, tol)))
 				{
+					out_edge_subpaths[existing_idx].push(subpath_id);
 					dropped_or_deduped = true;
 					continue;
 				}
@@ -616,6 +649,7 @@ pub fn split_at_intersections(vector: &mut Vector, paths: &mut List<Path>, toler
 				out_seg_handles.push(part_handles);
 				out_seg_begins.push(piece_idx == 0 && part_idx == 0 && orig_begins);
 				out_pathsegs.push(part_seg);
+				out_edge_subpaths.push(vec![subpath_id]);
 				edge_buckets.entry(key).or_default().push(out_idx);
 				piece_ids.push(piece_id);
 			}
@@ -629,13 +663,43 @@ pub fn split_at_intersections(vector: &mut Vector, paths: &mut List<Path>, toler
 		}
 	}
 
+	// Classify true intersection points using the same topological criterion as upstream PR #5315:
+	// a vertex is a crossing/touch/overlap endpoint when incident edges don't all belong to the same
+	// subpath multiset, when more than 2 edge ends meet there, or when coincident subpaths terminate together.
+	struct Meeting {
+		position: DVec2,
+		subpaths_of_first: Vec<u32>,
+		all_alike: bool,
+		pieces: usize,
+	}
+	let mut meetings: Vec<Option<Meeting>> = (0..pool.positions.len()).map(|_| None).collect();
+	for (edge_idx, subpaths) in out_edge_subpaths.iter_mut().enumerate() {
+		subpaths.sort_unstable();
+		for &v in &[out_seg_starts[edge_idx], out_seg_ends[edge_idx]] {
+			let entry = meetings[v].get_or_insert_with(|| Meeting {
+				position: pool.positions[v],
+				subpaths_of_first: subpaths.clone(),
+				all_alike: true,
+				pieces: 0,
+			});
+			entry.all_alike &= entry.subpaths_of_first == *subpaths;
+			entry.pieces += 1;
+		}
+	}
+	let mut intersection_points: Vec<DVec2> = meetings
+		.into_iter()
+		.flatten()
+		.filter(|m| !m.all_alike || m.pieces > 2 || (m.pieces == 1 && m.subpaths_of_first.len() > 1))
+		.map(|m| m.position)
+		.collect();
+	intersection_points.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+
 	let modified = any_split || merged_vertices > 0 || dropped_or_deduped;
 	if !modified {
-		let regions = vector.construct_face_regions(paths);
-		return TopologySplitResult {
-			modified: false,
+		return SplitGraphOutput {
 			intersection_count: 0,
-			regions,
+			intersection_points,
+			working: None,
 		};
 	}
 
@@ -673,16 +737,49 @@ pub fn split_at_intersections(vector: &mut Vector, paths: &mut List<Path>, toler
 		.filter_map(|&[a, b]| Some([remap_handle(a)?, remap_handle(b)?]))
 		.collect();
 
-	let out_working = WorkingVector {
-		point_ids: final_point_ids,
-		point_positions: final_point_positions,
-		segment_ids: out_seg_ids,
-		segment_start: out_seg_starts,
-		segment_end: out_seg_ends,
-		segment_handles: out_seg_handles,
-		segment_begins_path: out_seg_begins,
-		smooth_pairs,
+	SplitGraphOutput {
+		intersection_count: created_intersections.len() + merged_vertices,
+		intersection_points,
+		working: Some(WorkingVector {
+			point_ids: final_point_ids,
+			point_positions: final_point_positions,
+			segment_ids: out_seg_ids,
+			segment_start: out_seg_starts,
+			segment_end: out_seg_ends,
+			segment_handles: out_seg_handles,
+			segment_begins_path: out_seg_begins,
+			smooth_pairs,
+		}),
+	}
+}
+
+/// Lists all geometric intersection points (crossings, self-intersections, T-junctions, and
+/// endpoints of overlapping stretches) in `(vector, paths)` in sweep order (top-to-bottom,
+/// then left-to-right), without modifying the vector or counting a shape's own smooth corners.
+pub fn find_intersection_points(vector: &Vector, paths: &List<Path>, tolerance: f64) -> Vec<DVec2> {
+	let working = WorkingVector::flatten(vector, paths);
+	split_working_graph(&working, tolerance).intersection_points
+}
+
+/// Splits all intersecting and self-intersecting segments in `(vector, paths)` into shared vertices
+/// and shared edges so adjacent closed regions share exact half-edges.
+///
+/// - Handles curve-curve, line-line, line-curve, self-intersection, multi-way crossings, T-junctions,
+///   and endpoint touches within `tolerance`.
+/// - Preserves original `PointId`s for unmerged anchors and original `SegmentId`s for untouched segments.
+/// - Never emits NaN/infinite coordinates, zero-length degenerate segments, or duplicate coincident edges.
+pub fn split_at_intersections(vector: &mut Vector, paths: &mut List<Path>, tolerance: f64) -> TopologySplitResult {
+	let working = WorkingVector::flatten(vector, paths);
+	let split = split_working_graph(&working, tolerance);
+	let Some(out_working) = split.working else {
+		let regions = vector.construct_face_regions(paths);
+		return TopologySplitResult {
+			modified: false,
+			intersection_count: 0,
+			regions,
+		};
 	};
+
 	out_working.reweave(vector, paths);
 
 	// Normalize winding for simple loops so face construction is deterministic.
@@ -693,7 +790,7 @@ pub fn split_at_intersections(vector: &mut Vector, paths: &mut List<Path>, toler
 	let regions = vector.construct_face_regions(paths);
 	TopologySplitResult {
 		modified: true,
-		intersection_count: created_intersections.len() + merged_vertices,
+		intersection_count: split.intersection_count,
 		regions,
 	}
 }
@@ -1026,5 +1123,57 @@ mod tests {
 		restored.apply(&mut restored_vector, &mut restored_paths);
 		assert_eq!(restored_vector.construct_face_regions(&restored_paths).len(), 2);
 		assert!(max_shared_boundary_gap(&restored_vector, &restored_paths) < 1e-12);
+	}
+
+	#[test]
+	fn find_intersection_points_matches_crossing_and_overlap_semantics() {
+		// Shape's own anchors are not crossings
+		let (rect_vec, rect_paths) = build_vector_from_paths(&[rect_path(0., 0., 100., 100.)]);
+		assert!(find_intersection_points(&rect_vec, &rect_paths, DEFAULT_TOPOLOGY_TOLERANCE).is_empty());
+
+		// Two crossing lines
+		let (cross_vec, cross_paths) = build_vector_from_paths(&[line_path(0., 0., 100., 100.), line_path(0., 100., 100., 0.)]);
+		let pts = find_intersection_points(&cross_vec, &cross_paths, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert_eq!(pts.len(), 1);
+		assert!(pts[0].distance(DVec2::new(50., 50.)) < 1e-6);
+
+		// Coincident open lines return the two ends of the shared stretch
+		let (coinc_vec, coinc_paths) = build_vector_from_paths(&[line_path(0., 0., 100., 0.), line_path(0., 0., 50., 0.)]);
+		let pts = find_intersection_points(&coinc_vec, &coinc_paths, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert_eq!(pts.len(), 2);
+		assert!(pts[0].distance(DVec2::new(0., 0.)) < 1e-6 && pts[1].distance(DVec2::new(50., 0.)) < 1e-6);
+
+		// Path running along itself lists the two ends of the overlapped stretch
+		let mut self_overlap = BezPath::new();
+		self_overlap.move_to(Point::new(30., 0.));
+		self_overlap.line_to(Point::new(100., 0.));
+		self_overlap.line_to(Point::new(100., 50.));
+		self_overlap.line_to(Point::new(0., 50.));
+		self_overlap.line_to(Point::new(0., 0.));
+		self_overlap.line_to(Point::new(70., 0.));
+		let (so_vec, so_paths) = build_vector_from_paths(&[self_overlap]);
+		let pts = find_intersection_points(&so_vec, &so_paths, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert_eq!(pts.len(), 2, "expected 2 overlap-stretch endpoints, got {pts:?}");
+		assert!(pts[0].distance(DVec2::new(30., 0.)) < 1e-6 && pts[1].distance(DVec2::new(70., 0.)) < 1e-6);
+
+		// T-junction
+		let (tj_vec, tj_paths) = build_vector_from_paths(&[line_path(0., 0., 100., 0.), line_path(50., 0., 50., 50.)]);
+		let pts = find_intersection_points(&tj_vec, &tj_paths, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert_eq!(pts.len(), 1);
+		assert!(pts[0].distance(DVec2::new(50., 0.)) < 1e-6);
+	}
+
+	#[test]
+	fn far_from_origin_split_preserves_local_area_accuracy_and_zero_gap() {
+		let ox = 1_000_000.0;
+		let oy = 1_000_000.0;
+		let (mut vector, mut paths) = build_vector_from_paths(&[rect_path(ox, oy, ox + 10., oy + 10.), line_path(ox + 5., oy - 2., ox + 5., oy + 12.)]);
+		let result = split_at_intersections(&mut vector, &mut paths, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert!(result.modified);
+		assert_eq!(result.regions.len(), 2);
+		for region in &result.regions {
+			assert!((region.area - 50.0).abs() < 1e-6, "expected area 50.0, got {}", region.area);
+		}
+		assert!(max_shared_boundary_gap(&vector, &paths) < 1e-12);
 	}
 }
