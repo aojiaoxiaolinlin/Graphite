@@ -267,6 +267,7 @@ mod tests {
 				active_clip: None,
 				unclipped_rig: None,
 				rig_canvas: None,
+				skin_canvas: None,
 				clips: Vec::new(),
 				definitions: Vec::new(),
 				instances: Vec::new(),

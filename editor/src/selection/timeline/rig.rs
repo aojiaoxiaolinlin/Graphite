@@ -60,7 +60,7 @@ fn joint_index(rig: &Rig, name: &str) -> Result<usize, Error> {
 	rig.joints.iter().position(|j| j.id == name).ok_or_else(|| TimelineError::reference("joint", name).into())
 }
 
-fn bind_world(rig: &Rig, id: DefinitionId) -> Result<Vec<DAffine2>, Error> {
+pub(super) fn bind_world(rig: &Rig, id: DefinitionId) -> Result<Vec<DAffine2>, Error> {
 	let mut matrices = BTreeMap::new();
 	for joint in rig.joint_order(id)? {
 		let parent = joint.parent.as_ref().map_or(DAffine2::IDENTITY, |key| matrices[key]);

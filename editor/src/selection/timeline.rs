@@ -10,6 +10,7 @@ pub use inbetween::Inbetween;
 pub(crate) use sample::evaluate_timeline;
 pub use sample::{JointPose, LayerInput, Pose, RigInputs, SampleTimeline, SlotPose};
 pub use skin::ContourPose;
+pub(crate) use skin::{pose_canvas, weight_canvas};
 
 use super::{IdempotencyCache, SelectionError, WriteOutcome};
 use crate::application::Editor;

@@ -1,5 +1,8 @@
 //! Resolve the selected drawing after channel evaluation, exposure selection and joint solving.
+pub(super) mod edit;
+mod mesh;
 use super::{Pose, RigInputs};
+use crate::messages::animation::{contract::authoring::AttachmentRef, panel::SkinCanvas};
 use crate::messages::portfolio::document::utility_types::document_metadata::{DocumentMetadata, LayerNodeIdentifier};
 use crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface;
 use crate::selection::symbols::placement_matrix;
@@ -285,4 +288,43 @@ impl Pose {
 		}
 		Ok(())
 	}
+}
+
+pub(crate) fn weight_canvas(def: &Definition, network: &NodeNetworkInterface, binding: &AttachmentRef) -> Option<SkinCanvas> {
+	let slot = def.rig.slots.iter().find(|s| s.id == binding.slot)?;
+	let name = &binding.attachment;
+	let d = slot.deformations.get(name)?;
+	let skin = d.skin.as_ref()?;
+	let (layer, vector) = source(network, *slot.attachments.get(name)?, name, d).ok()?;
+	let transform = attachment_transform(layer, def, network);
+	let points: Vec<_> = vector.positions().map(|p| transform.transform_point2(p)).collect();
+	let curves = outlines(&vector, None, name, &mut []).ok()?;
+	let mut canvas = SkinCanvas {
+		contours: mesh::flatten_contours(&points, &curves),
+		points: points.into_iter().map(|p| p.to_array()).collect(),
+		point_weights: skin.weights.clone(),
+		..Default::default()
+	};
+	if let Some(mesh) = &skin.mesh {
+		canvas.vertices.clone_from(&mesh.vertices);
+		canvas.mesh_weights.clone_from(&mesh.weights);
+		canvas.faces = mesh.triangles.iter().flatten().copied().collect();
+	}
+	Some(canvas)
+}
+
+pub(crate) fn pose_canvas(pose: &Pose) -> SkinCanvas {
+	let mut canvas = SkinCanvas::default();
+	for slot in pose.slots.iter().filter(|s| !s.points.is_empty()) {
+		let rings = mesh::flatten_contours(&slot.points, &slot.contours);
+		if slot.contours.iter().all(|c| c.closed)
+			&& let Some(mesh) = mesh::tessellate(&rings)
+		{
+			let base = canvas.vertices.len() as u32;
+			canvas.vertices.extend(mesh.vertices);
+			canvas.faces.extend(mesh.triangles.iter().map(|face| face.map(|i| i + base)));
+		}
+		canvas.contours.extend(rings);
+	}
+	canvas
 }

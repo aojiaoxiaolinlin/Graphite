@@ -26,7 +26,14 @@ pub enum AnimationMessage {
 	/// Incremental timeline curve editor preview, single-undo commit, or preview cancellation (Phase 5 contract).
 	CurveEdit { message: super::contract::CurveEditorMessage },
 	/// Viewport-local transform for a rest-pose overlay. Navigation does not edit the document.
-	RequestRigCanvas { document_id: DocumentId, key: u64, center: [f64; 2], path: Vec<document_format::animation::InstanceId> },
+	RequestRigCanvas {
+		document_id: DocumentId,
+		key: u64,
+		center: [f64; 2],
+		path: Vec<document_format::animation::InstanceId>,
+		#[serde(default)]
+		skin: Option<super::panel::SkinRequest>,
+	},
 	/// One mouse release or explicit apply. Previews remain local to the originating UI.
 	CommitRig { commit: Box<super::contract::authoring::AuthoringCommit> },
 	/// Incremental viewport rig/IK gizmo drag, live preview, single-undo commit, or cancellation (Phase 5 contract).

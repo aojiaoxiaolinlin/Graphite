@@ -16,6 +16,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CHILD_DEPTH: usize = 8;
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SkinRequest {
+	Weights(AttachmentRef),
+	Pose,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SkinCanvas {
+	pub contours: Vec<Vec<[f64; 2]>>,
+	pub vertices: Vec<[f64; 2]>,
+	pub faces: Vec<[u32; 3]>,
+	pub mesh_weights: Vec<Vec<Influence>>,
+	pub points: Vec<[f64; 2]>,
+	pub point_weights: Vec<Vec<Influence>>,
+}
+
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify), tsify(large_number_types_as_bigints))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +44,10 @@ pub struct AnimationPanelState {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[cfg_attr(feature = "wasm", tsify(type = "unknown"))]
 	pub rig_canvas: Option<(u64, [f64; 6])>,
+	/// Full rows are returned only to the active brush, never in routine timeline snapshots.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[cfg_attr(feature = "wasm", tsify(type = "unknown"))]
+	pub skin_canvas: Option<std::sync::Arc<SkinCanvas>>,
 	#[cfg_attr(feature = "wasm", tsify(type = "{ ticksPerSecond: number, fps: { p: number, q: number } }"))]
 	pub timebase: Timebase,
 	pub active_clip: Option<ClipPanelDetail>,
@@ -629,6 +649,7 @@ impl AnimationPanelState {
 			document_revision,
 			playing,
 			rig_canvas: None,
+			skin_canvas: None,
 			timebase: animation.timebase,
 			unclipped_rig: editing
 				.as_ref()
