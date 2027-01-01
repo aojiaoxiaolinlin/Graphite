@@ -85,7 +85,8 @@ pub(crate) fn process(state: &mut InputState, browser: &Browser, event: &InputEv
 				}
 			}
 		}
-		// The window's focus, drops, and IME bridge events aren't passed on to the browser
+		// The browser handles focus, drops, composition and keyboard state itself.
+		InputEventKind::ModifiersChanged | InputEventKind::HeldKey { .. } => {}
 		InputEventKind::WindowFocused(_) | InputEventKind::Drag(_) | InputEventKind::Ime(_) => {}
 		InputEventKind::Key {
 			key,
