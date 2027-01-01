@@ -320,34 +320,10 @@ fn collect_pose_tree_reused(
 			let binding = if let Some(existing) = slots_comp.slots.get_mut(&eval_scratch.slot_key) {
 				existing
 			} else {
-				let handle = meshes.add(empty_mesh());
-				let child = if config.spawn_slot_entities {
-					Some(
-						commands
-							.spawn((
-								Mesh2d(handle.clone()),
-								Transform::from_xyz(0.0, 0.0, z_offset),
-								AnimationSlotSurface {
-									source: owner_entity,
-									pose_path: eval_scratch.path.clone(),
-									slot_id: slot.id.to_owned(),
-									draw_order: order,
-									attachment: slot.attachment.map(str::to_owned),
-									mesh_mode: SlotMeshMode::Empty,
-									fill_color: None,
-									stroke_color: None,
-									visible: false,
-								},
-							))
-							.id(),
-					)
-				} else {
-					None
-				};
 				let key = eval_scratch.slot_key.clone();
 				slots_comp.slots.entry(key).or_insert(SlotRenderBinding {
-					mesh: handle,
-					entity: child,
+					mesh: meshes.add(empty_mesh()),
+					entity: None,
 					draw_order: order,
 					attachment: None,
 					mesh_mode: SlotMeshMode::Empty,
@@ -383,7 +359,21 @@ fn collect_pose_tree_reused(
 			binding.vertex_count = built.vertex_count;
 			binding.triangle_count = built.triangle_count;
 
-			if let Some(slot_entity) = binding.entity
+			if binding.entity.is_none() && config.spawn_slot_entities {
+				// Commands are deferred, so the query below cannot populate a new surface this frame.
+				let surface = AnimationSlotSurface {
+					source: owner_entity,
+					pose_path: eval_scratch.path.clone(),
+					slot_id: slot.id.to_owned(),
+					draw_order: order,
+					attachment: binding.attachment.clone(),
+					mesh_mode: built.mode,
+					fill_color: built.fill_color,
+					stroke_color: built.stroke_color,
+					visible,
+				};
+				binding.entity = Some(commands.spawn((Mesh2d(binding.mesh.clone()), Transform::from_xyz(0.0, 0.0, z_offset), surface)).id());
+			} else if let Some(slot_entity) = binding.entity
 				&& let Ok((mut surface, mut transform)) = surface_query.get_mut(slot_entity)
 			{
 				surface.draw_order = order;
