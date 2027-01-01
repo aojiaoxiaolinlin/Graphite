@@ -1,10 +1,12 @@
 mod actions;
+mod authoring;
 use crate::components::editor::Cx;
 use crate::components::layout::scrollbar::{self, Look};
 use crate::i18n::{self, Locale, translate};
 use crate::icons::WorkbenchIcon;
 use crate::theme::{controls, tokens, with_alpha};
 pub(crate) use actions::{override_dialog, restore_button, scope_badge, symbol_menu};
+pub(crate) use authoring::selection_button;
 use egui::{Color32, FontId, Id, Rect, Response, RichText, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
 use graphite_editor::messages::animation::AnimationMessage;
 use graphite_editor::messages::animation::panel::{AnimationPanelState, DefinitionId, InstanceId, ParameterValue, SymbolInstanceEntry};
@@ -57,10 +59,6 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 		return;
 	};
 
-	if panel.definitions.is_empty() && panel.instances.is_empty() {
-		controls::empty_state(ui, body, i18n::tr_key(ui.ctx(), "symbols.empty_no_defs"));
-		return;
-	}
 	let locale = i18n::context_locale(ui.ctx());
 	let tr = |key| translate(locale, key);
 	let editing_def = panel.editing.as_ref().map(|e| e.definition_id);
@@ -75,9 +73,16 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 				ui.add(egui::Label::new(RichText::new(text).size(tokens::FONT_MD).color(tokens::SHARED)).truncate());
 			}
 		} else {
-			ui.label(RichText::new(tr("symbols.double_click_hint")).size(tokens::FONT_MD).color(tokens::TEXT_SECONDARY));
+			selection_button(ui, cx.stores, cx.commands, false);
+			if ui.available_width() > 135. {
+				ui.label(RichText::new(tr("symbols.double_click_hint")).size(tokens::FONT_MD).color(tokens::TEXT_SECONDARY));
+			}
 		}
 	});
+	if panel.definitions.is_empty() && panel.instances.is_empty() {
+		controls::empty_state(ui, body.with_min_y(header.bottom()), tr("symbols.empty_no_defs"));
+		return;
+	}
 	let counts = scene_counts(panel);
 	let list_rect = Rect::from_min_max(pos2(body.min.x, header.max.y), body.max);
 	let mut list_ui = ui.new_child(UiBuilder::new().id_salt(id.with("list")).max_rect(list_rect).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -95,7 +100,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 			for def in &panel.definitions {
 				let badge = format!("{} × {}", tr("workbench.shared"), counts[&def.definition_id]);
 				let selected = editing_def == Some(def.definition_id);
-				let response = row(ui, id.with(("def", def.definition_id)), &def.name, 0, &badge, tokens::SHARED, selected, false);
+				let response = row(ui, id.with(("def", def.definition_id, &panel.document_revision)), &def.name, 0, &badge, tokens::SHARED, selected, false);
 				symbol_menu(
 					&response,
 					cx.commands,
@@ -199,7 +204,16 @@ fn instance_tree(
 		("workspace.inherited", tokens::TEXT_MUTED)
 	};
 	let name = format!("{} #{}", inst.definition_name, inst.instance_id.0);
-	let response = row(ui, id.with(("instance", &path)), &name, path.len() - 1, translate(locale, label), color, selected, synced);
+	let response = row(
+		ui,
+		id.with(("instance", &path, &panel.document_revision)),
+		&name,
+		path.len() - 1,
+		translate(locale, label),
+		color,
+		selected,
+		synced,
+	);
 	let target = SymbolEditPath {
 		definition_id: inst.definition_id,
 		instance_path: path.clone(),
@@ -390,6 +404,63 @@ mod tests {
 				},
 				host_with_overrides(editing),
 			)
+	}
+
+	#[test]
+	fn convert_even_with_empty_library_then_place_and_duplicate_in_both_locales() {
+		use graph_craft::document::NodeId;
+		use graphite_editor::messages::animation::contract::authoring::{AuthoringEdit, SymbolEdit};
+		for &locale in Locale::ALL {
+			let mut h = build_harness(None);
+			let tr = |key| translate(locale, key);
+			i18n::set_context_locale(&h.ctx, locale);
+			let stores = &mut h.state_mut().stores;
+			let panel = stores.portfolio.animation_panels.get_mut(&DocumentId(1)).unwrap();
+			panel.instances.clear();
+			panel.definitions.clear();
+			stores.node_graph.selected.extend([NodeId(3), NodeId(5)]);
+			h.run();
+			h.get_by_label(tr("symbols.convert")).click();
+			h.run();
+			let [Message::Animation(AnimationMessage::CommitAuthoring { commit })] = &h.state().commands[..] else {
+				panic!("expected one conversion")
+			};
+			assert_eq!(commit.transaction.revision, "rev-1");
+			assert!(
+				matches!(&commit.edit, AuthoringEdit::Symbol { operation: SymbolEdit::ConvertToSymbol { layer_ids, .. } } if layer_ids.len() == 2 && layer_ids.contains(&3) && layer_ids.contains(&5))
+			);
+			*h.state_mut() = host_with_overrides(None);
+			let panel = h.state_mut().stores.portfolio.animation_panels.get_mut(&DocumentId(1)).unwrap();
+			panel.definitions[0].layer_id = Some(50);
+			panel.instances[1].layer_id = Some(51);
+			h.run();
+			h.get_by_label(&format!("character · {} × 2", tr("workbench.shared"))).click_secondary();
+			h.run();
+			h.get_by_label(tr("symbols.place")).click();
+			h.run();
+			let [Message::Animation(AnimationMessage::CommitAuthoring { commit })] = &h.state().commands[..] else {
+				panic!("expected one placement")
+			};
+			assert!(matches!(
+				&commit.edit,
+				AuthoringEdit::Symbol {
+					operation: SymbolEdit::PlaceInstance {
+						definition_id: DefinitionId(1),
+						parent_layer_id: None,
+						..
+					}
+				}
+			));
+			h.state_mut().commands.clear();
+			h.get_by_label(&format!("character #11 · {}", tr("workbench.override"))).click_secondary();
+			h.run();
+			h.get_by_label(tr("symbols.duplicate")).click();
+			h.run();
+			let [Message::Animation(AnimationMessage::CommitAuthoring { commit })] = &h.state().commands[..] else {
+				panic!("expected one copy")
+			};
+			assert!(matches!(&commit.edit, AuthoringEdit::Symbol { operation: SymbolEdit::DuplicateInstance { instance_id: InstanceId(11), transform } } if transform.translation == [124.,24.]));
+		}
 	}
 
 	fn double_click_at(harness: &mut Harness<'_, SymbolsHost>, position: Pos2) {

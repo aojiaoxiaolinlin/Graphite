@@ -29,7 +29,7 @@ pub(super) fn exposure_menu(
 	clip_id: ClipId,
 	state: &mut TimelineUiState,
 ) {
-	if !response.secondary_clicked() && !response.context_menu_opened() {
+	if state.exposure_lock.is_none() || (!response.secondary_clicked() && !response.context_menu_opened()) {
 		return;
 	}
 	let tick = menu_tick(response, layout, playhead).map(|tick| span.map_or(tick, |span| tick.clamp(span.start, span.end.saturating_sub(1))));
@@ -44,6 +44,33 @@ pub(super) fn exposure_menu(
 			return;
 		};
 		let step = layout.ticks_per_frame;
+		if path.is_empty()
+			&& span.is_none()
+			&& let Some(panel) = cx
+				.stores
+				.portfolio
+				.documents
+				.get(cx.stores.portfolio.active_document_index)
+				.and_then(|d| cx.stores.portfolio.animation_panels.get(&d.id))
+			&& let Some(clip) = panel.active_clip.as_ref().filter(|c| c.clip_id == clip_id)
+		{
+			if ui.button(tr("timeline.add_exposure")).clicked() {
+				authoring::open(ui, panel, authoring::exposure(slot, clip_id, layout.duration, u64::from(tick), step));
+				ui.close();
+			}
+			if ui.button(tr("timeline.delete_slot")).clicked() {
+				authoring::open(
+					ui,
+					panel,
+					TimelineEdit::DeleteSlot {
+						definition_id: clip.definition_id,
+						slot: slot.slot.clone(),
+					},
+				);
+				ui.close();
+			}
+			ui.separator();
+		}
 		let frame = tick / step;
 		let redraw = format!("{} F{frame} · {}", tr("timeline.redraw"), state.draft_attachment);
 		if ui.add_enabled(!state.draft_attachment.is_empty(), egui::Button::new(redraw)).clicked() {
@@ -76,27 +103,31 @@ pub(super) fn exposure_menu(
 			None
 		};
 		if let Some((start, end)) = range {
-			cx.commands.push(
-				AnimationMessage::SetExposure {
+			authoring::submit(
+				cx.commands,
+				state.exposure_lock.clone(),
+				TimelineEdit::SetExposure {
 					clip_id,
-					slot: slot.slot.clone(),
-					start,
-					end,
-					attachment: span.attachment.clone(),
-				}
-				.into(),
+					exposure: Exposure {
+						slot: slot.slot.clone(),
+						start,
+						end,
+						attachment: span.attachment.clone(),
+					},
+				},
 			);
 			ui.close();
 		}
 		if ui.button(tr("timeline.clear_span")).clicked() {
-			cx.commands.push(
-				AnimationMessage::RemoveExposure {
+			authoring::submit(
+				cx.commands,
+				state.exposure_lock.clone(),
+				TimelineEdit::RemoveExposure {
 					clip_id,
 					slot: slot.slot.clone(),
 					start: span.start,
 					end: span.end,
-				}
-				.into(),
+				},
 			);
 			ui.close();
 		}

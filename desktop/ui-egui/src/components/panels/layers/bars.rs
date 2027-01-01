@@ -106,6 +106,22 @@ pub(super) fn show_control_bar(ui: &mut Ui, cx: &mut Cx, state: &mut LayersState
 
 	let mut bar_ui = ui.new_child(UiBuilder::new().id_salt("layers-control-bar").max_rect(bar));
 	bar_ui.shrink_clip_rect(bar);
+	let bar = if cx
+		.stores
+		.portfolio
+		.documents
+		.get(cx.stores.portfolio.active_document_index)
+		.is_some_and(|doc| cx.stores.portfolio.animation_panels.contains_key(&doc.id))
+	{
+		let edge = bar.right() - crate::theme::tokens::BUTTON_SIZE;
+		let mut actions = bar_ui.new_child(UiBuilder::new().max_rect(bar.with_min_x(edge)));
+		super::super::symbols::selection_button(&mut actions, cx.stores, cx.commands, true);
+		let rest = bar.with_max_x(edge - style.bar_gap);
+		bar_ui.shrink_clip_rect(rest);
+		rest
+	} else {
+		bar
+	};
 	let scroll = &mut state.control_bar_scroll;
 	cx.with_layout(
 		|stores| &mut stores.portfolio.layers_panel_control_bar_left_layout,
