@@ -162,7 +162,7 @@ python3 tools/graphite-mcp/examples/generate_animation_sample.py \
 
 ## Live `desktop` (egui) Same-Canvas IPC
 
-In addition to the default in-process `HeadlessBackend`, `graphite-mcp` supports connecting to a running `desktop` (`egui`) window over a local Unix Domain Socket (`DesktopIpcBackend`), so the artist and AI share the exact same live canvas, selection, and undo/redo history.
+In addition to the default in-process `HeadlessBackend`, `graphite-mcp` supports connecting to a running `desktop` (`egui`) window over a Unix domain socket or IPv4 loopback TCP (`DesktopIpcBackend`), so the artist and AI share the exact same live canvas, selection, and undo/redo history.
 
 ### 1. Build the desktop and MCP binaries
 
@@ -179,16 +179,22 @@ cargo build --locked -p graphite-desktop -p graphite-mcp
   tools/graphite-mcp/examples/animation_sword_sample.graphite --mcp-ipc
 ```
 
-Supported desktop IPC flags:
+On Windows, run these commands in separate PowerShell terminals with the same build and temporary directories.
 
-- `--mcp-ipc [SOCKET_PATH]`: enable the local Unix Domain Socket IPC listener. When `SOCKET_PATH` is omitted, binds to `$XDG_RUNTIME_DIR/graphite-desktop-<pid>.sock` (or `/tmp/graphite-desktop-<pid>.sock`).
-- `--mcp-ipc-discovery <JSON_PATH>`: path for the `{ "pid", "socketPath", "token" }` discovery JSON (default: `$XDG_RUNTIME_DIR/graphite-desktop.json`). Both the socket and discovery JSON are restricted to `0600` (current user only) and cleaned up on exit.
-- `--mcp-ipc-token <TOKEN>`: optional explicit session bearer token; when omitted, a random 256-bit hex token is generated and written to the discovery JSON.
-- `--no-single-instance`: bypass the desktop single-instance file lock (useful for isolated automated test runs).
+```powershell
+& "$env:CARGO_TARGET_DIR/debug/graphite.exe" --mcp-socket tcp://127.0.0.1:0 --mcp-ipc-discovery "$env:TEMP/graphite-desktop.json"
+& "$env:CARGO_TARGET_DIR/debug/graphite-mcp.exe" --connect "$env:TEMP/graphite-desktop.json"
+```
+
+- `--mcp-ipc` and `--mcp-socket` accept the same optional endpoint. On Unix the default is `$XDG_RUNTIME_DIR/graphite-desktop-<pid>.sock` (falling back to the temporary directory). A path selects a Unix socket. On Windows the default is `tcp://127.0.0.1:0` and a path selects the discovery file, regardless of extension.
+- On either platform, `tcp://127.0.0.1:PORT` selects TCP. Only the literal address `127.0.0.1` is accepted. Port `0` asks the OS for an available port. The desktop publishes the actual URI as `socketPath`.
+- `--mcp-ipc-discovery <JSON_PATH>` writes a discovery file with `pid`, `socketPath` and the session `token`. The default is `graphite-desktop.json` in `XDG_RUNTIME_DIR` or the temporary directory. On Windows a path passed as the endpoint takes its place. Supplying both paths publishes both files. Unix socket and discovery file permissions are `0600`. Use a private directory on Windows.
+- `--mcp-ipc-token <TOKEN>` sets an explicit bearer token. By default the desktop generates a random 128-bit token per session.
+- `--no-single-instance` bypasses the desktop single-instance lock for isolated sessions.
 
 ### 3. Connect `graphite-mcp` to the running desktop
 
-Pass either the discovery JSON file or the socket path to `--connect` (with optional `--token` override):
+Pass a discovery file, socket path or published TCP URI to `--connect`. A direct URI uses the matching default discovery token when available. For a custom discovery path, use that file or supply `--token` explicitly.
 
 ```sh
 "${CARGO_TARGET_DIR:-target}/debug/graphite-mcp" \
@@ -210,7 +216,8 @@ Or in an MCP client config:
 
 ### IPC Wire Protocol & Concurrency Semantics
 
-- **Transport**: local Unix Domain Socket (`0600`), newline-delimited JSON frames (`1` request line → `1` response line per call).
+- **Transport** uses newline-delimited JSON frames on both socket types (`1` request line → `1` response line per call).
+- After a timeout or transport failure the bridge opens a new connection to the same endpoint for the next call. The caller decides whether to retry a write. If the desktop restarts with a new port or token, restart the bridge with the discovery file.
 - **Request frame**: `{"id": 1, "token": "<bearer>", "method": "<tool_name>", "params": { ... }}`.
 - **Response frame**: `{"id": 1, "ok": true, "result": ...}` or `{"id": 1, "ok": false, "error": {"code": "<ErrorCode>", "message": "..."}}`.
 - **Thread & render safety**: the desktop tokio listener pushes incoming requests onto an `mpsc` channel and wakes the `winit` event loop via `EventLoopProxy::send_event`. Every `Editor` mutation runs strictly on the desktop owning thread and triggers normal `egui` / `wgpu` canvas redraws with zero changes to `editor/`.
@@ -263,10 +270,11 @@ The exporter writes frame progress to stderr and the JSON report to stdout. Pres
 
 ### Desktop IPC acceptance tests
 
-After building both binaries, run the suite in a Linux graphical session. It starts its own egui window with the [layered sword](examples/animation_sword_sample.graphite), swing clip and editable vector drawings. Use `--desktop-bin` and `--mcp-bin` to select custom binaries or `--output <directory>` to keep the comparison PNGs and G2DA assets.
+After building both binaries, run the suite in a Windows or Linux/WSL graphical session. The interaction benchmark additionally uses `psutil` on Windows. It starts its own egui window with the [layered sword](examples/animation_sword_sample.graphite), swing clip and editable vector drawings. Use `--desktop-bin` and `--mcp-bin` to select custom binaries or `--output <directory>` to keep the comparison PNGs and G2DA assets.
 
 ```sh
-python3 tools/graphite-mcp/tests/e2e_desktop_ipc.py
+cargo build --locked --manifest-path animation-runtime/Cargo.toml -p animation-render
+python -B tools/graphite-mcp/tests/e2e_desktop_ipc.py
 ```
 
 [Desktop IPC acceptance test](tests/e2e_desktop_ipc.py) · [Headless regression suite](tests/e2e_mcp.py) · [Layered sword fixture](examples/animation_sword_sample.graphite)

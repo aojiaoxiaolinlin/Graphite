@@ -10,14 +10,13 @@ import math
 import os
 from pathlib import Path
 import statistics
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
 
 from e2e_desktop_ipc import (
-    BETWEEN, McpStdioClient, RawDesktopIpcClient, default_target_dir, version,
-    wait_for_discovery, wait_for_document_ready, wait_geometry_settled,
+    BETWEEN, McpStdioClient, RawDesktopIpcClient, default_target_dir, desktop_environment, executable, version,
+    desktop_session, wait_for_document_ready, wait_geometry_settled,
 )
 
 
@@ -28,7 +27,6 @@ CASES = [*RATES, "ai_pen", "ai_scrub"]
 
 if os.name == "nt":
     import ctypes
-    import socket
     import psutil
 
     # Python < 3.13 uses the coarse system clock. Match Rust SystemTime's precise FILETIME.
@@ -37,20 +35,8 @@ if os.name == "nt":
         ctypes.windll.kernel32.GetSystemTimePreciseAsFileTime(ctypes.byref(timestamp))
         return (timestamp.value - 116444736000000000) * 100
 
-    class WindowsBenchClient(RawDesktopIpcClient):
-        """The isolated Windows benchmark build publishes a loopback port in the socket file."""
-
-        def __init__(self, socket_path, token):
-            self.token = token
-            self.sock = socket.create_connection(("127.0.0.1", int(socket_path.read_text())), timeout=30)
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self.rfile = self.sock.makefile("r", encoding="utf-8")
-            self.wfile = self.sock.makefile("w", encoding="utf-8", newline="\n")
-            self._next_id = 1
-
     def configure_window(directory):
-        # The fixture maps XDG_DATA_HOME into the temporary directory, including on Windows.
-        profile = directory / "data" / "Graphite"
+        profile = directory / "data" / "AppData" / "Roaming" / "Graphite"
         profile.mkdir(parents=True)
         ctypes.windll.user32.SetProcessDPIAware()
         scale = 96 / ctypes.windll.user32.GetDpiForSystem()
@@ -212,38 +198,21 @@ def drive(case, pid, desktop, mcp):
 
 
 def capture(case, project, binaries):
-    # Windows can stall before publishing the endpoint. Retry only that cold start,
-    # with a fresh process and profile. Never retry a measured input or an assertion.
-    attempts = 2 if os.name == "nt" else 1
-    for attempt in range(attempts):
-        with ExitStack() as stack:
-            directory = Path(stack.enter_context(TemporaryDirectory(prefix="graphite-bench-")))
-            discovery = directory / "discovery.json"
-            sock = directory / "desktop.sock"
-            client = RawDesktopIpcClient
-            if os.name == "nt":
-                configure_window(directory)
-                client = WindowsBenchClient
-            mode = "ai" if case.startswith("ai_") else "1"
-            env = dict(os.environ, GRAPHITE_INTERACTION_BENCH=mode, XDG_DATA_HOME=str(directory / "data"), XDG_CONFIG_HOME=str(directory / "config"))
-            if sys.platform == "linux":
-                env["GRAPHITE_BENCH_MONOTONIC"] = "1"
-            process = stack.enter_context(subprocess.Popen([
-                binaries / "graphite", "--no-single-instance", "--mcp-ipc", sock, "--mcp-ipc-discovery", discovery, project,
-            ], env=env, stdout=subprocess.DEVNULL))
-            stack.callback(process.terminate)
-            try:
-                server = wait_for_discovery(discovery, process)
-            except TimeoutError:
-                if attempt + 1 == attempts:
-                    raise
-                print(f"{case}: desktop discovery timed out, retrying startup", file=sys.stderr)
-                continue
-            desktop = stack.enter_context(closing(client(sock, server["token"])))
-            mcp = stack.enter_context(closing(McpStdioClient(binaries / "graphite-mcp", discovery)))
-            mcp.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "egui-bench", "version": "1"}})
-            mcp.notify("notifications/initialized")
-            return drive(case, process.pid, desktop, mcp)
+    with ExitStack() as stack:
+        directory = Path(stack.enter_context(TemporaryDirectory(prefix="graphite-bench-")))
+        if os.name == "nt":
+            configure_window(directory)
+        mode = "ai" if case.startswith("ai_") else "1"
+        env = dict(desktop_environment(directory), GRAPHITE_INTERACTION_BENCH=mode)
+        if sys.platform == "linux":
+            env["GRAPHITE_BENCH_MONOTONIC"] = "1"
+        session = desktop_session(binaries / executable("graphite"), project, directory, env)
+        process, server, _, discovery = stack.enter_context(session)
+        desktop = stack.enter_context(closing(RawDesktopIpcClient(server["socketPath"], server["token"])))
+        mcp = stack.enter_context(closing(McpStdioClient(binaries / executable("graphite-mcp"), discovery)))
+        mcp.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "egui-bench", "version": "1"}})
+        mcp.notify("notifications/initialized")
+        return drive(case, process.pid, desktop, mcp)
 
 
 def presentations(trace, *, require_preview_since=None):
@@ -419,7 +388,7 @@ def main():
     args = parser.parse_args()
     binaries = default_target_dir() / "fast-bench"
     for name in ("graphite", "graphite-mcp"):
-        binary = binaries / (f"{name}.exe" if os.name == "nt" else name)
+        binary = binaries / executable(name)
         if not binary.is_file():
             raise SystemExit(f"Missing benchmark binary: {binary}\nBuild both binaries with {build}")
     if args.output:

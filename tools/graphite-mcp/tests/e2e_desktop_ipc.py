@@ -5,7 +5,7 @@ Implements the acceptance tests specified in `tools/graphite-mcp/README.md#deskt
 against a live `graphite` (egui) desktop editor process and `graphite-mcp --connect`:
 
 1. Launch `graphite` (egui) with `--mcp-ipc` and open `animation_sword_sample.graphite` (18 layers).
-   Verify socket permissions (`0600`), discovery file `{ pid, socketPath, token }`, and bearer-token auth.
+   Verify IPv4 loopback or Unix socket permissions (`0600`), discovery file `{ pid, socketPath, token }`, and bearer-token auth.
    Select `blade`, record `documentId`, `revision`, and `hilt_core` fill via MCP `read_document`.
    Start dragging `blade`'s tip with the Path tool in the desktop window and hold the pointer down
    (keeping the edit transaction active).
@@ -32,6 +32,7 @@ import base64
 import json
 import math
 import os
+import re
 import socket
 import stat
 import struct
@@ -39,6 +40,7 @@ import subprocess
 import sys
 import time
 import zlib
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -158,17 +160,46 @@ def draw_desktop_stroke(desktop: "RawDesktopIpcClient", points: list[tuple[list[
     desktop.call_ok("desktop_pointer_step", {"action": "up", "position": last_pos, "leftPressed": False, "pressure": last_pressure, "shift": shift})
 
 
-class RawDesktopIpcClient:
-    """Direct Unix-socket client to the desktop `--mcp-ipc` listener for desktop-side interactions."""
+def executable(name: str) -> str:
+    return name + ".exe" if os.name == "nt" else name
 
-    def __init__(self, socket_path: Path, token: str | None):
-        self.socket_path = socket_path
+
+def desktop_environment(directory: Path) -> dict:
+    """Give each desktop its own autosave, preferences and locale, including after restart."""
+    data = directory / "data"
+    env = dict(os.environ, XDG_DATA_HOME=str(data), XDG_CONFIG_HOME=str(directory / "config"))
+    if os.name == "nt":
+        # Windows resolves FOLDERID_RoamingAppData relative to the child user profile.
+        roaming = data / "AppData" / "Roaming"
+        roaming.mkdir(parents=True, exist_ok=True)
+        env.update(USERPROFILE=str(data), APPDATA=str(roaming))
+    return env
+
+
+def tcp_port(endpoint: str) -> int | None:
+    if "://" not in endpoint:
+        return None
+    match = re.fullmatch(r"tcp://127\.0\.0\.1:([0-9]{1,5})", endpoint)
+    if not match or not 1 <= int(match[1]) <= 65535:
+        raise ValueError(f"Invalid desktop loopback endpoint: {endpoint}")
+    return int(match[1])
+
+
+class RawDesktopIpcClient:
+    """Direct client for the desktop Unix socket or loopback TCP endpoint."""
+
+    def __init__(self, socket_path: str | Path, token: str | None):
         self.token = token
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(30.0)
-        self.sock.connect(str(socket_path))
+        port = tcp_port(str(socket_path))
+        if port is not None:
+            self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        else:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(30.0)
+            self.sock.connect(str(socket_path))
         self.rfile = self.sock.makefile("r", encoding="utf-8")
-        self.wfile = self.sock.makefile("w", encoding="utf-8")
+        self.wfile = self.sock.makefile("w", encoding="utf-8", newline="\n")
         self._next_id = 1
 
     def close(self):
@@ -280,14 +311,11 @@ def wait_for_discovery(
                 f"graphite desktop exited prematurely with code {desktop_proc.returncode}.\n"
                 f"stdout:\n{stdout}\nstderr:\n{stderr}"
             )
-        if discovery_path.exists():
-            try:
-                data = json.loads(discovery_path.read_text(encoding="utf-8"))
-                sock_path = Path(data["socketPath"])
-                if sock_path.exists():
-                    return data
-            except Exception:
-                pass
+        if discovery_path.is_file():
+            data = json.loads(discovery_path.read_text(encoding="utf-8"))
+            endpoint = data["socketPath"]
+            if data["pid"] == desktop_proc.pid and (tcp_port(endpoint) or Path(endpoint).is_socket()):
+                return data
         time.sleep(0.1)
     raise TimeoutError(f"Timed out waiting for desktop IPC discovery file at {discovery_path}")
 
@@ -317,6 +345,20 @@ def wait_geometry_settled(mcp: McpStdioClient, timeout_s: float = 20.0) -> dict:
             return snap
         time.sleep(0.1)
     raise TimeoutError("Timed out waiting for geometryPending to clear")
+
+
+def save_and_reopen(mcp: McpStdioClient, desktop: RawDesktopIpcClient, path: Path) -> dict:
+    saved = mcp.call_tool("save_document", {"path": str(path)})
+    desktop.call_ok("desktop_reopen_file", {"path": str(path)})
+    # Closing the old tab can briefly activate a different, already settled document.
+    # Wait for the saved revision in a fresh tab before using any layer or timeline IDs.
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        doc = mcp.call_tool("read_document")
+        if doc["documentId"] != saved["documentId"] and doc["revision"] == saved["revision"] and not doc["geometryPending"]:
+            return doc
+        time.sleep(0.05)
+    raise TimeoutError(f"Timed out reopening {path.name} at revision {saved['revision']}")
 
 
 def find_layer(snapshot: dict, name: str) -> dict:
@@ -696,9 +738,7 @@ def check_swing(mcp, desktop, output):
     saved_c = output / "swing_redrawn_c.graphite"
     # First save migrates legacy JSON swing.graphite into a GDD archive (setting commit_hash on reopen);
     # subsequent GDD save -> reopen -> save must be strictly byte-for-byte identical.
-    mcp.call_tool("save_document", {"path": str(saved_a)})
-    desktop.call_ok("desktop_reopen_file", {"path": str(saved_a)})
-    wait_geometry_settled(mcp)
+    save_and_reopen(mcp, desktop, saved_a)
     assert sample(12000, 10)[0]["slots"][0]["attachment"] == "redrawn"
     assert sample(13000, 10)[0]["slots"][0]["attachment"] == "smear"
     tl_f11_reopened = desktop.call_ok("desktop_set_timeline", {"frame": 11, "onionSkin": onion_cfg})
@@ -706,9 +746,7 @@ def check_swing(mcp, desktop, output):
         c["pathSvg"] for c in tl_f11_reopened["onionContours"] if c["instancePath"] == [10] and c["frameOffset"] == 1
     )
     assert smear_onion_reopened == smear_onion_after, "Reopened project must preserve exact onion-skin contour"
-    mcp.call_tool("save_document", {"path": str(saved_b)})
-    desktop.call_ok("desktop_reopen_file", {"path": str(saved_b)})
-    wait_geometry_settled(mcp)
+    save_and_reopen(mcp, desktop, saved_b)
     mcp.call_tool("save_document", {"path": str(saved_c)})
     bytes_b = saved_b.read_bytes()
     bytes_c = saved_c.read_bytes()
@@ -876,9 +914,7 @@ def check_vector_topology_desktop(mcp: McpStdioClient, desktop: RawDesktopIpcCli
 
     # 6. Save -> reopen -> verify preserved topology, region fills, and live point-by-point editability after reopen!
     topo_path = output / "vector_topology.graphite"
-    mcp.call_tool("save_document", {"path": str(topo_path)})
-    desktop.call_ok("desktop_reopen_file", {"path": str(topo_path)})
-    doc_reopened = wait_geometry_settled(mcp)
+    doc_reopened = save_and_reopen(mcp, desktop, topo_path)
     reopened_layer_id = doc_reopened["layers"][0]["id"]
     topo_reopened = desktop.call_ok("desktop_inspect_topology", {"layerId": reopened_layer_id})
     assert topo_reopened["regionCount"] == 2 and topo_reopened["maxSharedBoundaryGap"] < 1e-12, topo_reopened
@@ -915,9 +951,11 @@ def resolve_animation_render_bin() -> Path | None:
     if env_bin:
         return Path(env_bin).resolve(strict=True)
     for candidate in [
+        default_target_dir() / "debug" / executable("animation-render"),
+        default_target_dir() / "release" / executable("animation-render"),
         Path("/home/linlin/.cache/graphite-anim-target/debug/animation-render"),
         Path("/home/linlin/.cache/graphite-anim-target/release/animation-render"),
-        Path(__file__).resolve().parents[3] / "animation-runtime" / "target" / "debug" / "animation-render",
+        Path(__file__).resolve().parents[3] / "animation-runtime" / "target" / "debug" / executable("animation-render"),
     ]:
         if candidate.exists():
             return candidate
@@ -1055,9 +1093,7 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
         },
     )
     zh_path = output / "workbench_zh_roundtrip.graphite"
-    mcp.call_tool("save_document", {"path": str(zh_path)})
-    desktop.call_ok("desktop_reopen_file", {"path": str(zh_path)})
-    doc_reopened_zh = wait_geometry_settled(mcp)
+    doc_reopened_zh = save_and_reopen(mcp, desktop, zh_path)
     assert find_layer(doc_reopened_zh, zh_layer_name)["id"] == focus_id
     syms_reopened = mcp.call_tool("read_symbols")
     zh_def_entry = next(d for d in syms_reopened["definitions"] if int(d["id"]) == zh_def_id)
@@ -1192,9 +1228,7 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
     assert abs(rot_redone_mid - rot_bezier_mid) < 1e-9, (rot_bezier_mid, rot_redone_mid)
 
     curve_path = output / "workbench_ik_curve.graphite"
-    mcp.call_tool("save_document", {"path": str(curve_path)})
-    desktop.call_ok("desktop_reopen_file", {"path": str(curve_path)})
-    wait_geometry_settled(mcp)
+    save_and_reopen(mcp, desktop, curve_path)
     rot_reopened_mid = mcp.call_tool("sample_timeline", {"instanceId": 10, "tick": 6000, "rigs": ik_off})[0]["joints"]["arm"]["local"]["rotation"]
     assert abs(rot_reopened_mid - rot_bezier_mid) < 1e-9, (rot_bezier_mid, rot_reopened_mid)
     print(f"[Step 8d] Viewport 2-bone IK drag (Busy + 1-undo) & Curve Editor CubicBezier (mid={rot_linear_mid:.4f} -> {rot_bezier_mid:.4f} rad, 1-undo & GDD round-trip) verified")
@@ -1345,7 +1379,7 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
         "startFrame": 3, "endFrame": 22, "step": 5,
         "clips": [{"clip": "scene"}, {"clip": "11/101", "startFrame": 11, "endFrame": 14, "step": 2}],
     })
-    manifest = json.loads((batch_dir / "manifest.json").read_text())
+    manifest = json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8"))
     assert version(batch) == version(seq_ready) and batch["clips"] == manifest["clips"]
     assert manifest["frameCount"] == 6 and [c["frameCount"] for c in batch["clips"]] == [4, 2]
     assert all(c["width"] == c["height"] == 512 and "warnings" in c and c["elapsedMs"] >= 0 for c in batch["clips"])
@@ -1379,6 +1413,7 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         assert ar_run.returncode == 0, f"animation-render failed: {ar_run.stderr}"
@@ -1404,96 +1439,77 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
         print("[Step 8e] Offline PNG/SVG sequence (frames 11..=14) exported & validated (animation-render binary not found for parity)")
 
 
-def verify_locale_persists_after_restart(desktop_bin: Path, fixture: Path, data_dir: Path, config_dir: Path, tmp_dir: Path):
-    """Launch a fresh desktop instance sharing XDG_DATA_HOME/XDG_CONFIG_HOME and assert zh-CN persisted."""
-    sock2 = tmp_dir / "graphite-desktop-restart.sock"
-    disc2 = tmp_dir / "graphite-desktop-restart.json"
-    out2 = tmp_dir / "desktop-restart.stdout.log"
-    err2 = tmp_dir / "desktop-restart.stderr.log"
-    with out2.open("w", encoding="utf-8") as stdout_f, err2.open("w", encoding="utf-8") as stderr_f:
-        proc2 = subprocess.Popen(
-            [
-                str(desktop_bin),
-                "--no-single-instance",
-                "--mcp-ipc",
-                str(sock2),
-                "--mcp-ipc-discovery",
-                str(disc2),
-                str(fixture),
-            ],
-            env={**os.environ, "XDG_DATA_HOME": str(data_dir), "XDG_CONFIG_HOME": str(config_dir)},
-            stdout=stdout_f,
-            stderr=stderr_f,
-            text=True,
-            encoding="utf-8",
-        )
-    ipc2: RawDesktopIpcClient | None = None
-    try:
-        d2 = wait_for_discovery(disc2, proc2, stdout_log=out2, stderr_log=err2)
-        ipc2 = RawDesktopIpcClient(Path(d2["socketPath"]), d2["token"])
-        persisted = ipc2.call_ok("desktop_locale", {})
-        assert persisted["locale"] == "zh-CN", f"Expected zh-CN persisted after desktop restart, got {persisted}"
-        print("[Step 8f] Fresh desktop restart with shared XDG_DATA_HOME/XDG_CONFIG_HOME preserved locale='zh-CN'")
-    finally:
-        if ipc2 is not None:
-            ipc2.close()
-        proc2.terminate()
+@contextmanager
+def desktop_session(binary: Path, fixture: Path, directory: Path, env: dict, *, restart=False):
+    """Retry only a stalled Windows startup, before any command or measured input."""
+    name = "desktop-restart" if restart else "desktop"
+    socket_path = directory / f"{name}.sock"
+    discovery = directory / f"{name}.json"
+    stdout_log = directory / f"{name}.stdout.log"
+    stderr_log = directory / f"{name}.stderr.log"
+    target = "tcp://127.0.0.1:0" if restart and os.name == "nt" else socket_path
+    command = [binary, "--no-single-instance", "--mcp-socket" if restart else "--mcp-ipc",
+               target, "--mcp-ipc-discovery", discovery, fixture]
+    # The graphics driver can stall between adapter enumeration and IPC startup.
+    timeouts = (10, 15, 45) if os.name == "nt" else (45,)
+    for attempt, timeout in enumerate(timeouts):
+        with stdout_log.open("wb") as stdout, stderr_log.open("wb") as stderr:
+            process = subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr)
         try:
-            proc2.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc2.kill()
-            proc2.wait(timeout=5)
+            try:
+                server = wait_for_discovery(discovery, process, timeout, stdout_log, stderr_log)
+            except TimeoutError:
+                if attempt + 1 == len(timeouts):
+                    raise
+                print(f"{name}: desktop discovery timed out, retrying startup", file=sys.stderr)
+                continue
+            yield process, server, socket_path, discovery
+            return
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+
+def verify_locale_persists_after_restart(desktop_bin: Path, fixture: Path, tmp_dir: Path):
+    with desktop_session(desktop_bin, fixture, tmp_dir, desktop_environment(tmp_dir), restart=True) as (_, server, _, _):
+        with closing(RawDesktopIpcClient(server["socketPath"], server["token"])) as ipc:
+            persisted = ipc.call_ok("desktop_locale", {})
+            assert persisted["locale"] == "zh-CN", f"Expected zh-CN persisted after desktop restart, got {persisted}"
+            print("[Step 8f] Fresh desktop restart with shared test profile preserved locale='zh-CN'")
 
 
 def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path, output: Path | None):
     t0 = time.perf_counter()
     with TemporaryDirectory(prefix="graphite-desktop-ipc-") as tmp:
         tmp_dir = Path(tmp)
-        sock_path = tmp_dir / "graphite-desktop.sock"
-        discovery_path = tmp_dir / "graphite-desktop.json"
-        stdout_log = tmp_dir / "desktop.stdout.log"
-        stderr_log = tmp_dir / "desktop.stderr.log"
-
-        with stdout_log.open("w", encoding="utf-8") as stdout_f, stderr_log.open("w", encoding="utf-8") as stderr_f:
-            desktop_proc = subprocess.Popen(
-                [
-                    str(desktop_bin),
-                    "--no-single-instance",
-                    "--mcp-ipc",
-                    str(sock_path),
-                    "--mcp-ipc-discovery",
-                    str(discovery_path),
-                    str(fixture),
-                ],
-                # Isolate autosave and window preferences so every run starts with the source fixture.
-                env={**os.environ, "XDG_DATA_HOME": str(tmp_dir / "data"), "XDG_CONFIG_HOME": str(tmp_dir / "config")},
-                stdout=stdout_f,
-                stderr=stderr_f,
-                text=True,
-                encoding="utf-8",
-            )
-
-        mcp: McpStdioClient | None = None
-        desktop_ipc: RawDesktopIpcClient | None = None
-        locale_verified_restart = False
-        try:
+        with ExitStack() as stack:
+            session = desktop_session(desktop_bin, fixture, tmp_dir, desktop_environment(tmp_dir))
+            _, discovery, sock_path, discovery_path = stack.enter_context(session)
             # --- Discovery, socket permissions & bearer-token auth check ---
-            discovery = wait_for_discovery(discovery_path, desktop_proc, stdout_log=stdout_log, stderr_log=stderr_log)
-            assert discovery["pid"] == desktop_proc.pid, discovery
-            assert Path(discovery["socketPath"]) == sock_path, discovery
+            endpoint = discovery["socketPath"]
             token = discovery.get("token")
-            assert isinstance(token, str) and len(token) >= 16, discovery
-
-            sock_mode = stat.S_IMODE(os.stat(sock_path).st_mode)
-            assert sock_mode == 0o600, f"Expected 0600 permissions on {sock_path}, got {oct(sock_mode)}"
+            assert isinstance(token, str) and len(token) >= 16
+            if os.name == "nt":
+                assert tcp_port(endpoint) is not None
+                assert json.loads(sock_path.read_text(encoding="utf-8")) == discovery
+            else:
+                assert Path(endpoint) == sock_path
+                for path in (sock_path, discovery_path):
+                    mode = stat.S_IMODE(path.stat().st_mode)
+                    assert mode == 0o600, f"Expected 0600 permissions on {path}, got {oct(mode)}"
 
             # Unauthorized request must be rejected.
-            desktop_ipc = RawDesktopIpcClient(sock_path, token)
+            desktop_ipc = stack.enter_context(closing(RawDesktopIpcClient(endpoint, token)))
             unauth = desktop_ipc.call("read_document", {}, token_override="wrong-token")
             assert unauth["ok"] is False and unauth["error"]["code"] == "Unauthorized", unauth
 
             # Connect standard stdio MCP server to the running desktop instance via discovery JSON.
-            mcp = McpStdioClient(mcp_bin, discovery_path)
+            mcp = stack.enter_context(closing(McpStdioClient(mcp_bin, sock_path if os.name == "nt" else discovery_path)))
             init_res = mcp.request(
                 "initialize",
                 {
@@ -1712,24 +1728,8 @@ def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path, output: Path
             check_vector(mcp, artifacts)
             check_vector_topology_desktop(mcp, desktop_ipc, artifacts)
             check_workbench_wave3(mcp, desktop_ipc, artifacts)
-            locale_verified_restart = True
-        finally:
-            if mcp is not None:
-                try:
-                    mcp.close()
-                except Exception as exc:
-                    print(f"Warning closing graphite-mcp: {exc}", file=sys.stderr)
-            if desktop_ipc is not None:
-                desktop_ipc.close()
-            desktop_proc.terminate()
-            try:
-                desktop_proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                desktop_proc.kill()
-                desktop_proc.wait(timeout=5)
-        if locale_verified_restart:
-            verify_locale_persists_after_restart(desktop_bin, fixture, tmp_dir / "data", tmp_dir / "config", tmp_dir)
-            print(f"PASS: Desktop egui IPC + Wave 3 Chinese Workbench acceptance succeeded in {time.perf_counter() - t0:.2f}s")
+        verify_locale_persists_after_restart(desktop_bin, fixture, tmp_dir)
+        print(f"PASS: Desktop egui IPC + Wave 3 Chinese Workbench acceptance succeeded in {time.perf_counter() - t0:.2f}s")
 
 
 def default_target_dir() -> Path:
@@ -1745,8 +1745,8 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--output", type=Path, help="Keep the comparison PNGs and G2DA assets here")
-    parser.add_argument("--desktop-bin", type=Path, default=default_target_dir() / "debug" / "graphite")
-    parser.add_argument("--mcp-bin", type=Path, default=default_target_dir() / "debug" / "graphite-mcp")
+    parser.add_argument("--desktop-bin", type=Path, default=default_target_dir() / "debug" / executable("graphite"))
+    parser.add_argument("--mcp-bin", type=Path, default=default_target_dir() / "debug" / executable("graphite-mcp"))
     parser.add_argument(
         "--fixture",
         type=Path,
