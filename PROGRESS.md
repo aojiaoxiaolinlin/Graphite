@@ -935,3 +935,114 @@ cargo test --locked -p graphite-editor timeline_panel_scrub_redraw_undo_and_shar
 ```
 
 **WSL2 回归**。默认 egui 构建通过 2,044 项测试，其中 `graphite-desktop` 37、`graphite-desktop-ui-egui --lib` 653、`graphite-editor` 1,322、`graphite-desktop-wrapper` 4、`graphite-mcp` 6、`graphite-animation-export` 22。零失败、零编译警告，编辑器原有 2 项单元测试和 5 项文档测试按仓库配置忽略。桌面 IPC 第 1–8 步用时 12.34 秒。F11–14 的 PNG RGBA 与 SVG 字节均与独立 `animation-render` 一致，24000/1001 fps、步长 5 的四个采样点也一致。
+
+## 第八阶段
+
+### 2027-01-01 · 合入记录
+
+| PR | 合并提交 | 交付 |
+| --- | --- | --- |
+| [#49](https://github.com/aojiaoxiaolinlin/Graphite/pull/49) · AOJIAO-51 | `e1c28ed0f` | Bevy 实体用 `AnimationSocketFollower` 跟随剑尖或袖口，按实例路径和插槽消歧。用 `AnimationTrack` 混合上下身动作，跨循环按顺序派发 `AnimationMarkerEvent`。复用 `AnimationPoseState` 和 `Mesh` 缓冲 |
+| [#50](https://github.com/aojiaoxiaolinlin/Graphite/pull/50) · AOJIAO-50 | `bf461089d` | 时间轴与导出工作区共用[双语进度窗口](desktop/ui-egui/src/components/window/main_window/sequence.rs)。按片段批选和设置帧范围，显示当前片段、源帧、完成数与耗时。[桌面与无头 MCP](tools/graphite-mcp/README.md#batch-export) 支持 `export_sequence`、`sequence_status` 和 `cancel_sequence` |
+
+**PR #49 性能记录**。合入时的 [Release 同机对照](animation-bevy/examples/multi_instance_bench.rs)中，100 个角色共享一份 G2DA，每个角色带两个跟随实体。关闭和开启 `reuse_buffers` 各预热 30 帧、测量 180 帧。整批定位与无头 `App::update()` 的 P50 从 855.98 降到 334.75 µs（**−60.9%**），P95 从 1,962.78 降到 976.66 µs。每帧堆分配从 9,480.0 次降到 1,021.2 次，分配字节数从 4,005,951 降到 337,729 B（**−91.6%**）。该指标统计每帧累计分配量，常驻内存由示例单独报告。
+
+**PR #50 取消与重试**。同一批次共用一次工程快照，按绝对源帧取样。等待或渲染期间可请求取消，状态变为 `cancelled` 后可复用目录。全部帧暂存成功后进入不可取消的[发布阶段](tools/graphite-animation-export/src/sequence/publish.rs)，最后写入 `manifest.json`。发布失败时回滚已替换的文件。单片段保留原有扁平路径，批量导出按片段分目录。
+
+### AOJIAO-52 · 三工作区验收
+
+从 `develop@bf461089d` 切出 `feature/phase8-acceptance`。环境为 WSL2 Linux x86_64、Core i7-1355U、12 个逻辑 CPU、Rust / Cargo 1.98.1。
+
+**首帧回归与修复**。初验时原有 12 项 Bevy 测试通过，但 [`run+swing` 的第一次更新](animation-bevy/examples/acceptance/main.rs#L100) 中，插槽绑定已可见，`AnimationSlotSurface.visible` 仍为 `false`。PR #49 的缓冲复用路径先创建空表面，再试图在同一系统内查询并填充它。Bevy 延迟执行 `Commands`，此时查询不到新实体。[修复 `da18c9527`](animation-bevy/src/plugin.rs) 将创建移到网格求值之后，直接写入当帧的可见性、网格模式、填充与描边颜色。已存在的表面仍原地更新。[新增回归测试](animation-bevy/tests/integration.rs)分别从缓存网格、替换附件、空曝光起播，只执行一次 `app.update()`。修复前复现失败，修复后通过。
+
+**测试计数**。主工作区六包 **2,051** 项，两个独立工作区 **63** 项，指定范围合计 **2,114** 项。跨端脚本另有 `document-format` 114 项，去重后共 **2,228 项通过，0 失败，0 编译警告**。编辑器原有 2 项单测、5 项文档测试保持忽略。Python 端到端脚本与性能示例单独记录。
+
+| 范围 | 通过 | 核对结果 |
+| --- | ---: | --- |
+| `graphite-desktop` / `graphite-desktop-ui-egui --lib` / `graphite-desktop-wrapper` | 37 / 655 / 4 | 默认构建、双语批选与取消、四工作区 |
+| `graphite-editor` / `graphite-animation-export` / `graphite-mcp` | 1,322 / 26 / 7 | 编辑历史与时间轴、分层导出、批次与协议 |
+| `animation-runtime` / `animation-bevy` | 50 / 13 | 两者均以 `-D warnings` 运行。运行时锁定依赖树中 Bevy 包数为 0，100 实例预热后 `sample_into` 零堆分配 |
+| `document-format` | 114 | 存储、迁移与重开。脚本重复运行的编辑器、导出和动画测试只计一次 |
+
+**桌面与 MCP**。默认桌面依赖树包含 egui，无 CEF。编译结束后，[实窗 IPC 第 1–8 步](tools/graphite-mcp/tests/e2e_desktop_ipc.py)用时 **13.96 s**，[无头 MCP](tools/graphite-mcp/tests/e2e_mcp.py)用时 **2.12 s**。有并行编译的首轮也通过，分别为 24.41 s 和 4.25 s。实窗核对了拖动期间的 `Busy`、旧版本的 `StaleDocument`、AI 候选与单步撤销、四工作区切换、中文保存重开、双骨 IK 和曲线。拖动共享边和重开后再编辑的间隙均为 0。
+
+**序列与批量导出**。第 8 步显式指定本轮构建的 `ANIMATION_RENDER_BIN`。24 fps 下 F11–14 的 4 张 512 × 512 PNG 共 1,048,576 个像素，解码后 RGBA 完全一致，4 份 SVG 逐字节相同。
+
+- 通过同一 MCP 连接查询双片段 PNG 任务，完成数和耗时单调不减。第 1/48 帧后取消，状态到达 `cancelled` 时输出目录为空。
+- 在原目录按 24000/1001 fps 重试 SVG，返回结果与 `manifest.json` 的片段记录一致。脚本核对了 `scene` 的 F3、8、13、18（步长 5），本轮另用同一份 `workbench_seq.g2da` 核对了 `11/101` 的 F11、13（步长 2，11011、13013 tick）。**6/6 份 SVG** 均与独立渲染器逐字节相同。
+- [分层工程测试](tools/graphite-animation-export/tests/project/advanced.rs)另验 `run` 和 `swing` 共 8 帧 SVG 与定义空间取样一致。[导出测试](tools/graphite-animation-export/tests/sequence.rs)验证了发布失败时原文件保留。
+
+**Bevy 行为**。剑尖变换挂点和袖口曲面挂点在自动查找与显式路径下均匹配，关闭跟随后保持原位，恢复后重新对齐。上身挥剑权重在 0.4 s 内从 0 经 0.5 到 1，下身保持跑步姿势，静音轨道不发标记。跨越或正好落在循环边界时，先发结束再发开始。一次从 49000 推进到 97000 tick，按序收到 6 条事件。开关缓冲复用后逐帧姿势和换装结果一致。
+
+**跨端几何**。修复后完整复跑 `animation-bevy/acceptance.py`。编辑器、播放器与 Bevy 读取同源姿势和 G2DA v1，表中误差取三者两两比较的最大值，均严格小于 0.5 px。[可见轮廓距离算法](animation-bevy/examples/acceptance/outline.rs)
+
+| 场景 | 姿势 / 轮廓 | 剑尖最大误差（px） | 轮廓最大误差（px） | 其他断言 |
+| --- | ---: | ---: | ---: | --- |
+| `swing` | 30 / 312 | 0.0000302505 | 0.231492 | 网格复用 12 次，翻转回退 6 次 |
+| `run+swing` | 12 / 72 | 0.0000350712 | 0.117750 | 6/6 次换装保持 ID、顺序与剑尖稳定。4/4 次 `sword_pass` 命中，暂停和定位无重复 |
+
+Mesa 25.2.8 D3D12（Intel Iris Xe）离屏回放两名角色的网格，`swing` 和 `run+swing` 的 GPU P50 / P95 分别为 37.187 / 49.062 µs 和 33.125 / 42.656 µs，均不含窗口呈现。
+
+**修复后百实例复测**。在其他编译与测试结束后，按 PR #49 的方法连续运行三轮。100 实体各轮 P50（关闭 → 开启复用，µs）为 744.80 → 287.53、694.82 → 287.51、689.31 → 291.96，分别降低 61.4%、58.6%、57.6%。三轮每帧分配均从 4,004,245 降到 337,729 B（−91.6%）。每轮只比较同一进程内的两种模式。
+
+#### 第八阶段复现
+
+在 Linux 图形会话中，从仓库根目录运行。先按[桌面说明](desktop/README.md)准备资源。本轮按 [CI](.github/workflows/check.yml) 校验字体与图标归档，第三方许可清单使用测试占位文件。离屏回放需要 C++17、EGL 和 OpenGL 开发库。
+
+```sh
+set -e
+export CARGO_TARGET_DIR="$HOME/.cache/graphite-target-p8-accept"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=0
+export ANIM_TARGET="$HOME/.cache/graphite-anim-target-p8-accept"
+export ANIMATION_RENDER_BIN="$ANIM_TARGET/debug/animation-render"
+(
+    unset CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_OPT_LEVEL
+    export CARGO_TARGET_DIR="$ANIM_TARGET" RUSTFLAGS="-D warnings"
+    cd animation-runtime
+    cargo test --workspace --locked
+    cargo build --locked -p animation-render
+    cd ../animation-bevy
+    cargo test --workspace --locked
+    for run in 1 2 3; do
+        cargo run --release --locked --example multi_instance_bench
+    done
+)
+cargo build --locked -p graphite-desktop -p graphite-mcp
+cargo tree --locked -p graphite-desktop --prefix none > "$CARGO_TARGET_DIR/desktop.tree"
+grep '^graphite-desktop-ui-egui ' "$CARGO_TARGET_DIR/desktop.tree"
+if grep -Ei '^(graphite-desktop-ui-cef|cef[-_ ]|libcef)' "$CARGO_TARGET_DIR/desktop.tree"; then exit 1; fi
+cargo test --locked -p graphite-desktop -p graphite-desktop-wrapper -p graphite-editor \
+    -p graphite-animation-export -p graphite-mcp
+cargo test --locked -p graphite-desktop-ui-egui --lib
+python3 -B tools/graphite-mcp/tests/e2e_desktop_ipc.py --output "$CARGO_TARGET_DIR/desktop-e2e"
+python3 -B tools/graphite-mcp/tests/e2e_mcp.py --output "$CARGO_TARGET_DIR/headless-e2e"
+(
+    cd "$CARGO_TARGET_DIR/desktop-e2e"
+    for frame in 11 13; do
+        tick=$((frame * 1001))
+        "$ANIMATION_RENDER_BIN" workbench_seq.g2da 11/101 "actor-$tick" --start "$tick" --end "$((tick + 1))" --format svg
+        cmp "seq_batch/11%2F101/frame-0000$frame.svg" "actor-$tick/frame-000000.svg"
+    done
+)
+```
+
+[跨端脚本](animation-bevy/acceptance.py)会自行设置三个编译目录。接着在同一终端执行以下命令，只对这次调用重定向 Cargo 缓存，保留原脚本生成工程、检查依赖、运行测试和回放网格的步骤。
+
+```sh
+export ROOT="$PWD" REAL_CARGO="$(command -v cargo)" EDITOR_TARGET="$CARGO_TARGET_DIR"
+mkdir -p "$EDITOR_TARGET/accept-bin"
+cat > "$EDITOR_TARGET/accept-bin/cargo" <<'SH'
+#!/bin/sh
+set -eu
+case "$PWD" in
+  "$ROOT") export CARGO_TARGET_DIR="$EDITOR_TARGET" ;;
+  "$ROOT"/animation-runtime|"$ROOT"/animation-bevy)
+    export CARGO_TARGET_DIR="$ANIM_TARGET" RUSTFLAGS="-D warnings"
+    unset CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_OPT_LEVEL ;;
+  *) exit 1 ;;
+esac
+exec "$REAL_CARGO" "$@"
+SH
+chmod +x "$EDITOR_TARGET/accept-bin/cargo"
+PATH="$EDITOR_TARGET/accept-bin:$PATH" python3 -B animation-bevy/acceptance.py
+```
