@@ -5,6 +5,7 @@ use crate::application::Editor;
 use crate::messages::animation::contract::authoring::{AuthoringCommit, AuthoringEdit};
 use crate::messages::portfolio::document::utility_types::network_interface::{NodeNetworkInterface, TransactionStatus};
 use crate::messages::prelude::*;
+use crate::selection::symbols::authoring as symbols;
 use document_format::animation::Animation;
 
 // Both dispatch contexts check the same live lock. Direct callers first have
@@ -19,7 +20,7 @@ fn check_authoring_lock(handler: &AnimationMessageHandler, id: DocumentId, docum
 		|| handler.is_scrubbing(Some(id))
 		|| handler.is_rig_dragging(Some(id))
 		|| handler.is_previewing_curve(id)
-		|| (matches!(commit.edit, AuthoringEdit::Rig { .. } | AuthoringEdit::Skin { .. }) && handler.is_playing(Some(id)))
+		|| handler.is_playing(Some(id))
 	{
 		return Err(SelectionError::Busy.into());
 	}
@@ -48,9 +49,28 @@ impl Editor {
 		})
 	}
 
+	pub fn commit_symbol(&mut self, commit: &AuthoringCommit) -> Result<(Vec<FrontendMessage>, WriteOutcome), Error> {
+		self.commit_authoring(commit, |edit, animation, network| {
+			let AuthoringEdit::Symbol { operation } = edit else {
+				return Err(SelectionError::InvalidParameter("Expected a symbol edit".into()).into());
+			};
+			symbols::prepare(operation, animation, network)?.apply(symbols::Graph::Direct(network));
+			Ok(())
+		})
+	}
+
+	pub fn commit_timeline(&mut self, commit: &AuthoringCommit) -> Result<(Vec<FrontendMessage>, WriteOutcome), Error> {
+		self.commit_authoring(commit, |edit, animation, _| {
+			let AuthoringEdit::Timeline { operation } = edit else {
+				return Err(SelectionError::InvalidParameter("Expected a timeline edit".into()).into());
+			};
+			super::clips::apply(operation, animation)
+		})
+	}
+
 	/// During dispatch only an immutable document is available. Run the same mutation
 	/// against a private copy and enqueue a single GDD interaction, like the pose tool.
-	pub(crate) fn queue_rig_commit(
+	pub(crate) fn queue_authoring_commit(
 		handler: &AnimationMessageHandler,
 		id: DocumentId,
 		document: &DocumentMessageHandler,
@@ -63,20 +83,35 @@ impl Editor {
 		}
 		check_authoring_lock(handler, id, document, commit)?;
 		let mut next = document.animation.clone();
-		let action = if matches!(commit.edit, AuthoringEdit::Skin { .. }) {
-			if let Some(plan) = skin::edit::prepare(&commit.edit, &mut next, &document.network_interface)? {
-				// The new group's node does not exist until the queued graph operation.
-				// Validate all old owners and sources, and preflight the move in prepare.
+		let action = match &commit.edit {
+			AuthoringEdit::Symbol { operation } => {
+				let plan = symbols::prepare(operation, &mut next, &document.network_interface)?;
+				// New attachments acquire their owner when the prepared source group is wired.
 				document.validate_attachment_layers(&document.animation)?;
-				next.validate()?;
 				skin::validate_sources(&next, &document.network_interface)?;
 				plan.queue(next, responses);
 				return Ok(());
 			}
-			"Edit Skin"
-		} else {
-			super::rig::apply(&commit.edit, &mut next, &document.network_interface)?;
-			"Edit Rig"
+			AuthoringEdit::Timeline { operation } => {
+				super::clips::apply(operation, &mut next)?;
+				"Edit Timeline"
+			}
+			AuthoringEdit::Skin { .. } => {
+				if let Some(plan) = skin::edit::prepare(&commit.edit, &mut next, &document.network_interface)? {
+					// The new group's node does not exist until the queued graph operation.
+					// Validate all old owners and sources, and preflight the move in prepare.
+					document.validate_attachment_layers(&document.animation)?;
+					next.validate()?;
+					skin::validate_sources(&next, &document.network_interface)?;
+					plan.queue(next, responses);
+					return Ok(());
+				}
+				"Edit Skin"
+			}
+			AuthoringEdit::Rig { .. } => {
+				super::rig::apply(&commit.edit, &mut next, &document.network_interface)?;
+				"Edit Rig"
+			}
 		};
 		if let Some(delta) = super::prepare_animation_delta(document, &next)? {
 			responses.add(DocumentMessage::CommitDocumentAttributes {

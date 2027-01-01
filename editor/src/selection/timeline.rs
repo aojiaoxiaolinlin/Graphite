@@ -2,10 +2,13 @@
 //! with layer edits. Evaluation is read-only, including time channels and marker queries.
 
 mod authoring;
+mod clips;
 mod inbetween;
 mod rig;
 mod sample;
 mod skin;
+#[cfg(test)]
+mod symbol_tests;
 pub use inbetween::Inbetween;
 pub(crate) use sample::evaluate_timeline;
 pub use sample::{JointPose, LayerInput, Pose, RigInputs, SampleTimeline, SlotPose};
@@ -37,6 +40,13 @@ pub enum Error {
 	Limit,
 	#[error("Expected startTick < tick < endTick within clip duration {0}")]
 	InvalidInterval(u32),
+}
+
+pub(super) fn name_ok(name: &str) -> Result<(), Error> {
+	if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+		return Err(SelectionError::InvalidParameter("Use a nonempty name without control characters or surrounding whitespace".into()).into());
+	}
+	Ok(())
 }
 
 impl From<TimelineError> for Error {

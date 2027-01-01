@@ -814,15 +814,29 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 			AnimationMessage::CurveEdit { message } => {
 				self.handle_curve_edit(portfolio, message, responses);
 			}
-			AnimationMessage::CommitRig { commit } => {
+			AnimationMessage::CommitRig { commit } | AnimationMessage::CommitAuthoring { commit } => {
+				use super::contract::authoring::{AuthoringEdit, TimelineEdit};
 				let Some(id) = portfolio.active_document_id else { return };
 				let Some(doc) = portfolio.document(id) else { return };
-				if let Err(error) = crate::application::Editor::queue_rig_commit(self, id, doc, &commit, responses) {
+				if let Err(error) = crate::application::Editor::queue_authoring_commit(self, id, doc, &commit, responses) {
 					responses.add(DialogMessage::DisplayDialogError {
-						title: "Edit Rig".into(),
+						title: match commit.edit {
+							AuthoringEdit::Symbol { .. } => "Edit Symbol",
+							AuthoringEdit::Timeline { .. } => "Edit Timeline",
+							_ => "Edit Rig",
+						}
+						.into(),
 						description: format!("{}: {error}", error.code()),
 					});
 					self.refresh_view(portfolio, responses);
+				} else if let AuthoringEdit::Timeline {
+					operation: TimelineEdit::CreateClip { clip_id, definition_id, .. },
+				} = commit.edit
+				{
+					let options = self.view_options.entry(id).or_default();
+					if options.editing.as_ref().is_none_or(|edit| edit.definition_id == definition_id) {
+						options.clip_id = Some(clip_id);
+					}
 				}
 			}
 			AnimationMessage::RequestRigCanvas { document_id, key, center, path, skin } => {
