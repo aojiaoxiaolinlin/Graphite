@@ -7,7 +7,63 @@ use crate::messages::portfolio::document::utility_types::network_interface::{Nod
 use crate::messages::prelude::*;
 use document_format::animation::Animation;
 
+// Both dispatch contexts check the same live lock. Direct callers first have
+// the opportunity to replay a cached request without comparing its old revision.
+fn check_authoring_lock(handler: &AnimationMessageHandler, id: DocumentId, document: &DocumentMessageHandler, commit: &AuthoringCommit) -> Result<(), Error> {
+	let lock = &commit.transaction;
+	if !document.selection_network_path().is_empty() {
+		return Err(SelectionError::NestedNetwork.into());
+	}
+	if document.network_interface.transaction_status() != TransactionStatus::Finished
+		|| document.previewed_history_step().is_some()
+		|| handler.is_scrubbing(Some(id))
+		|| handler.is_rig_dragging(Some(id))
+		|| handler.is_previewing_curve(id)
+		|| (matches!(commit.edit, AuthoringEdit::Rig { .. }) && handler.is_playing(Some(id)))
+	{
+		return Err(SelectionError::Busy.into());
+	}
+	if lock.document_id != id.0.to_string() || lock.revision != document.current_hash().to_string() {
+		return Err(SelectionError::StaleDocument.into());
+	}
+	if document.storage().is_none() {
+		return Err(Error::Storage);
+	}
+	Ok(())
+}
+
 impl Editor {
+	/// Direct editor clients also support replay with a request ID.
+	pub fn commit_rig(&mut self, commit: &AuthoringCommit) -> Result<(Vec<FrontendMessage>, WriteOutcome), Error> {
+		self.commit_authoring(commit, |edit, animation, network| super::rig::apply(edit, animation, network))
+	}
+
+	/// During dispatch only an immutable document is available. Run the same mutation
+	/// against a private copy and enqueue a single GDD interaction, like the pose tool.
+	pub(crate) fn queue_rig_commit(
+		handler: &AnimationMessageHandler,
+		id: DocumentId,
+		document: &DocumentMessageHandler,
+		commit: &AuthoringCommit,
+		responses: &mut VecDeque<Message>,
+	) -> Result<(), Error> {
+		commit.validate().map_err(SelectionError::InvalidParameter)?;
+		if commit.transaction.request_id.is_some() {
+			return Err(SelectionError::InvalidRequestId.into());
+		}
+		check_authoring_lock(handler, id, document, commit)?;
+		let mut next = document.animation.clone();
+		super::rig::apply(&commit.edit, &mut next, &document.network_interface)?;
+		if let Some(delta) = super::prepare_animation_delta(document, &next)? {
+			responses.add(DocumentMessage::CommitDocumentAttributes {
+				deltas: vec![delta],
+				action: "Edit Rig".into(),
+			});
+			responses.add(PortfolioMessage::SubmitActiveGraphRender);
+		}
+		Ok(())
+	}
+
 	/// Run one tool's mutation against the captured revision. The tool supplies the domain
 	/// implementation and never dispatches messages or opens nested transactions. A symbol
 	/// conversion may also edit the source graph. Stage both changes in one GDD interaction.
@@ -19,7 +75,7 @@ impl Editor {
 	) -> Result<(Vec<FrontendMessage>, WriteOutcome), Error> {
 		commit.validate().map_err(SelectionError::InvalidParameter)?;
 		let lock = &commit.transaction;
-		let (id, _) = self.selection_document()?;
+		let (id, document) = self.selection_document()?;
 		if self.animation_handler().is_previewing_curve(id) {
 			return Err(SelectionError::Busy.into());
 		}
@@ -28,10 +84,7 @@ impl Editor {
 		{
 			return Ok((Vec::new(), self.write_outcome(record, true)?));
 		}
-		let (id, document) = self.editable_document(&lock.document_id, &lock.revision)?;
-		if document.storage().is_none() {
-			return Err(Error::Storage);
-		}
+		check_authoring_lock(self.animation_handler(), id, document, commit)?;
 		let mut frontend = self.handle_message(DocumentMessage::StartTransaction);
 		let document = self.dispatcher.message_handlers.portfolio_message_handler.document_mut(id).ok_or(SelectionError::NoDocument)?;
 		let mut next = document.animation.clone();
@@ -80,7 +133,7 @@ impl Editor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use super::*;
 	use crate::messages::animation::contract::authoring::{AttachmentRef, DefinitionId, Influence, SkinEdit, SymbolEdit, TimelineEdit, WeightPool, WeightRow};
 	use crate::messages::animation::panel::AnimationPanelState;
@@ -101,7 +154,7 @@ mod tests {
 			.expect("panel refresh")
 	}
 
-	async fn artwork() -> (EditorTestUtils, WriteOutcome) {
+	pub(in crate::selection::timeline) async fn artwork() -> (EditorTestUtils, WriteOutcome) {
 		let mut editor = EditorTestUtils::create();
 		editor.new_document().await;
 		let snapshot = editor.editor.read_timeline().unwrap();

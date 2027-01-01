@@ -17,6 +17,10 @@ mod validate;
 pub struct Rig {
 	pub parameters: BTreeMap<String, Parameter>,
 	pub joints: Vec<Joint>,
+	/// Named terminal transforms, indexed by their joint ID. A surface binding additionally
+	/// describes the source curve, before deformation and adaptive subdivision.
+	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
+	pub sockets: BTreeMap<String, Option<SurfaceSocket>>,
 	/// Drawing order, including slots with no visible attachment.
 	pub slots: Vec<Slot>,
 	#[serde(rename = "twoBoneIk", skip_serializing_if = "Vec::is_empty")]
@@ -29,9 +33,20 @@ pub struct Rig {
 	pub layers: Vec<MotionLayer>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceSocket {
+	pub slot: String,
+	pub attachment: String,
+	pub path: u32,
+	pub contour: u32,
+	pub segment: u32,
+	pub t: f64,
+}
+
 impl Rig {
 	pub(super) fn is_empty(&self) -> bool {
-		self.parameters.is_empty() && self.joints.is_empty() && self.slots.is_empty() && !self.has_advanced_bindings()
+		self.parameters.is_empty() && self.joints.is_empty() && self.sockets.is_empty() && self.slots.is_empty() && !self.has_advanced_bindings()
 	}
 
 	/// The exporter emits the G2DA v1 advanced rig block only for assets using these bindings.

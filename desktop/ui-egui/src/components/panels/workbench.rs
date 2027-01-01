@@ -1,4 +1,5 @@
 //! Context-sensitive, dockable inspectors for the rigging and export workspaces.
+pub(crate) mod authoring;
 mod export;
 mod preview;
 mod rig;
@@ -87,8 +88,18 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 		controls::empty_state(ui, body, translate(locale, "timeline.waiting"));
 		return;
 	};
+	let workspace = portfolio.panel_layout.desktop_workspace();
 	let Some(clip) = panel.active_clip.as_ref() else {
-		if panel.clips.is_empty() {
+		if workspace == DesktopWorkspace::Rigging {
+			controls::style_controls(ui);
+			ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+			ScrollArea::vertical().id_salt(("rig-empty", doc)).show(ui, |ui| {
+				authoring::show(ui, panel, cx.commands);
+				if !panel.clips.is_empty() {
+					clip_picker(ui, panel, view, cx.commands);
+				}
+			});
+		} else if panel.clips.is_empty() {
 			controls::empty_state(ui, body, translate(locale, "timeline.empty_no_clip"));
 		} else {
 			controls::style_controls(ui);
@@ -98,7 +109,6 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 	};
 	let exporting = portfolio.exporting();
 	let player = portfolio.scene_preview.player(doc, &panel.document_revision);
-	let workspace = portfolio.panel_layout.desktop_workspace();
 	let id = Id::unique(("animation-inspector", workspace, doc, clip.clip_id));
 	controls::style_controls(ui);
 	ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
@@ -141,7 +151,9 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 			path,
 		};
 		if workspace == DesktopWorkspace::Rigging {
-			rig::show(ui, &inspector, cx.commands);
+			if !authoring::show(ui, panel, cx.commands) {
+				rig::show(ui, &inspector, cx.commands);
+			}
 		} else if let Some(request) = export::show(ui, &inspector, cx.commands, exporting) {
 			match request {
 				export::Request::Asset => portfolio.export_g2da = Some(doc),

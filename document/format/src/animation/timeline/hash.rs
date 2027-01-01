@@ -81,6 +81,13 @@ impl Hash for Rig {
 		for Joint { id, parent, rest } in &self.joints {
 			(id, parent, rest.translation.map(bits), bits(rest.rotation), rest.scale.map(bits)).hash(state);
 		}
+		if !self.sockets.is_empty() {
+			self.sockets.len().hash(state);
+			for (name, binding) in &self.sockets {
+				name.hash(state);
+				binding.as_ref().map(|s| (&s.slot, &s.attachment, s.path, s.contour, s.segment, bits(s.t))).hash(state);
+			}
+		}
 		self.slots.hash(state);
 		if self.has_advanced_bindings() {
 			(&self.two_bone_ik, &self.skins, self.layers.len()).hash(state);

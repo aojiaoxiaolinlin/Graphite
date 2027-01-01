@@ -3,6 +3,7 @@
 
 mod authoring;
 mod inbetween;
+mod rig;
 mod sample;
 mod skin;
 pub use inbetween::Inbetween;

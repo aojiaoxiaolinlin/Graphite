@@ -406,3 +406,41 @@ fn batch_export_selects_distinct_placements_with_shared_or_individual_ranges() {
 		assert!(h.state().commands.is_empty());
 	}
 }
+
+#[test]
+fn rest_tools_offer_blank_and_unclipped_owners_and_create_ik_from_the_selected_effector() {
+	use graphite_editor::messages::animation::contract::authoring::{AuthoringEdit, DefinitionId, RigEdit};
+	use graphite_editor::messages::animation::view::SymbolEditPath;
+
+	for &locale in Locale::ALL {
+		let tr = |key| translate(locale, key);
+		let mut h = harness(DesktopWorkspace::Rigging, locale);
+		let blank = AnimationPanelState::new(DOC, "empty".into(), &Default::default(), false, None, None);
+		h.state_mut().stores.portfolio.animation_panels.insert(DOC, Box::new(blank));
+		h.run();
+		h.get_by_label(tr("rig.build")).click();
+		h.run();
+		h.get_by_label(tr("rig.build_help"));
+		let animation = serde_json::from_value(serde_json::json!({
+			"version":1,"ticksPerSecond":24000,"fps":{"p":24,"q":1},"definitions":{"9":{"name":"角色","origin":[0,0],"rig":{"joints":[
+				{"id":"上臂"},{"id":"前臂","parent":"上臂","rest":{"translation":[40,0]}},{"id":"手腕","parent":"前臂","rest":{"translation":[30,0]}}
+			]}}},"clips":{},"instances":{}
+		}))
+		.unwrap();
+		let edit = SymbolEditPath {
+			definition_id: DefinitionId(9),
+			instance_path: vec![],
+		};
+		let panel = AnimationPanelState::new(DOC, "unclipped".into(), &animation, false, None, Some(edit));
+		h.state_mut().stores.portfolio.animation_panels.insert(DOC, Box::new(panel));
+		h.run();
+		h.get_by_label(tr("rig.rest")).click();
+		h.run();
+		h.get_by_label(tr("rig.add_ik")).click();
+		h.run();
+		assert!(h.state().commands.iter().any(|m| {
+			let Message::Animation(AnimationMessage::CommitRig { commit }) = m else { return false };
+			commit.transaction.revision == "unclipped" && matches!(&commit.edit, AuthoringEdit::Rig { definition_id: DefinitionId(9), operation: RigEdit::CreateIk { chain, target_local: [70.,0.] }} if chain.root == "上臂" && chain.mid == "前臂" && chain.tip == "手腕")
+		}));
+	}
+}
