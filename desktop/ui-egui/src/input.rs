@@ -6,7 +6,7 @@ use graphite_desktop_ui_types::{
 };
 use graphite_editor::messages::input_mapper::utility_types::keyboard::ModifierKeys;
 use graphite_editor::messages::input_mapper::utility_types::pointer::MouseKeys;
-use winit::keyboard::{Key, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, KeyLocation, NamedKey, PhysicalKey};
 
 #[derive(Default)]
 pub(crate) struct InputTranslator {
@@ -18,6 +18,10 @@ pub(crate) struct InputTranslator {
 	/// The pen that made the latest pointer event, if it was one.
 	pub(crate) pen: Option<Pen>,
 	modifiers: EguiModifiers,
+	/// Individual held modifier keys so releasing one of a left/right pair keeps the modifier active.
+	held_modifier_keys: Vec<(PhysicalKey, ModifierKeys)>,
+	/// Physical keys currently consumed by an IME or Windows Alt-code entry so their releases are also suppressed.
+	ime_keys: Vec<PhysicalKey>,
 	pointer: Option<Pos2>,
 	buttons: MouseKeys,
 	/// True while an IME preedit composition is active, suppressing editor shortcut translation.
@@ -81,6 +85,9 @@ impl InputTranslator {
 		if new_modifiers != self.modifiers {
 			self.modifiers = new_modifiers;
 			self.events.push(Event::ModifiersChanged(new_modifiers));
+		}
+		if !matches!(kind, InputEventKind::HeldKey { .. }) {
+			self.held_modifier_keys.retain(|(_, modifier)| keys.contains(*modifier));
 		}
 
 		match kind {
@@ -189,18 +196,32 @@ impl InputTranslator {
 				key,
 				key_without_modifiers,
 				physical_key,
+				location,
 				text,
 				action,
-				..
 			} => {
-				// While an IME preedit composition is active, do not route raw keys to editor
-				// shortcuts or inject duplicate Text events into egui.
-				if self.ime_composing {
-					return None;
-				}
 				let down = action != KeyAction::Release;
 				let repeat = action == KeyAction::Repeat;
-				let egui_key = egui_key(&key_without_modifiers).or_else(|| egui_key(&key));
+				let alt_code_digit = cfg!(target_os = "windows") && keys == ModifierKeys::ALT && is_numpad_digit(physical_key);
+				let was_ime_key = self.ime_keys.contains(&physical_key);
+				self.ime_keys.retain(|held| *held != physical_key);
+				// While an IME preedit composition is active, or for keys consumed by an IME
+				// (`NamedKey::Process`) or Windows Alt-code entry, do not route raw keys to
+				// editor shortcuts or inject duplicate Text events into egui.
+				if self.ime_composing || key == Key::Named(NamedKey::Process) || (down && alt_code_digit) {
+					if down {
+						self.ime_keys.push(physical_key);
+					}
+					return None;
+				}
+				if was_ime_key && !down {
+					return None;
+				}
+				let egui_key = if cfg!(target_os = "windows") && location == KeyLocation::Numpad {
+					egui_key(&key)
+				} else {
+					egui_key(&key_without_modifiers).or_else(|| egui_key(&key))
+				};
 				// This is a shortcut for cutting, but egui would delete the text ahead of that on Linux
 				let cuts = cfg!(not(target_os = "macos")) && egui_key == Some(EguiKey::Delete) && new_modifiers == EguiModifiers::SHIFT;
 				if let Some(egui_key) = egui_key.filter(|_| !cuts) {
@@ -212,14 +233,20 @@ impl InputTranslator {
 						modifiers: new_modifiers,
 					});
 				}
+				let types_text = !modifiers.control && !modifiers.meta && (!modifiers.alt || cfg!(target_os = "macos"));
 				if down
-					&& !modifiers.control
-					&& !modifiers.meta
+					&& types_text
 					&& let Some(text) = text
 					&& text.chars().all(is_printable)
 				{
 					self.events.push(Event::Text(text.to_string()));
 				}
+				let modifier = modifier_of_key(&key);
+				self.held_modifier_keys.retain(|(held_key, _)| *held_key != physical_key);
+				if down {
+					self.hold_modifier_key(physical_key, modifier);
+				}
+				let twin_held = self.held_modifier_keys.iter().any(|(_, held)| *held == modifier);
 				Some(Translated::Key {
 					name: match physical_key {
 						PhysicalKey::Code(code) => Some(localized_scan_code(code, &key)),
@@ -227,15 +254,22 @@ impl InputTranslator {
 					},
 					down,
 					repeat,
-					modifiers: if down { keys | modifier_of_key(&key) } else { keys - modifier_of_key(&key) },
+					modifiers: if down || twin_held { keys | modifier } else { keys - modifier },
 				})
 			}
+			InputEventKind::HeldKey { key, physical_key } => {
+				self.hold_modifier_key(physical_key, modifier_of_key(&key));
+				None
+			}
+			InputEventKind::ModifiersChanged => None,
 			InputEventKind::WindowFocused(focused) => {
 				self.window_unfocused = !focused;
 				self.events.push(Event::WindowFocused(focused));
 				if !focused {
 					// Egui lets go of its modifiers too
 					self.modifiers = EguiModifiers::default();
+					self.held_modifier_keys.clear();
+					self.ime_keys.clear();
 					if std::mem::take(&mut self.ime_composing) {
 						self.events.push(Event::Ime(ImeEvent::Preedit {
 							text: String::new(),
@@ -249,13 +283,25 @@ impl InputTranslator {
 				match action {
 					ImeAction::Enabled | ImeAction::DeleteSurrounding { .. } => {}
 					ImeAction::Preedit { text, cursor_range } => {
-						let active_range_chars = byte_range_to_char_range(&text, cursor_range);
+						// On Windows, winit reports a (0, 0) caret at the start of some compositions.
+						let misplaced = cfg!(target_os = "windows") && cursor_range == Some((0, 0));
+						let active_range_chars = if misplaced { None } else { byte_range_to_char_range(&text, cursor_range) };
 						self.ime_composing = !text.is_empty();
 						self.events.push(Event::Ime(ImeEvent::Preedit { text, active_range_chars }));
 					}
 					ImeAction::Commit(text) => {
-						self.ime_composing = false;
-						self.events.push(Event::Ime(ImeEvent::Commit(text)));
+						if text.is_empty() {
+							// Canceling an IME composition must not commit an empty string over selected text.
+							if std::mem::take(&mut self.ime_composing) {
+								self.events.push(Event::Ime(ImeEvent::Preedit {
+									text: String::new(),
+									active_range_chars: None,
+								}));
+							}
+						} else {
+							self.ime_composing = false;
+							self.events.push(Event::Ime(ImeEvent::Commit(text)));
+						}
 					}
 					ImeAction::Disabled => {
 						if std::mem::take(&mut self.ime_composing) {
@@ -278,6 +324,12 @@ impl InputTranslator {
 				};
 				None
 			}
+		}
+	}
+
+	fn hold_modifier_key(&mut self, physical_key: PhysicalKey, modifier: ModifierKeys) {
+		if !modifier.is_empty() && !self.held_modifier_keys.contains(&(physical_key, modifier)) {
+			self.held_modifier_keys.push((physical_key, modifier));
 		}
 	}
 
@@ -383,6 +435,24 @@ fn egui_key(key: &Key) -> Option<EguiKey> {
 	}
 }
 
+fn is_numpad_digit(key: PhysicalKey) -> bool {
+	matches!(
+		key,
+		PhysicalKey::Code(
+			KeyCode::Numpad0
+				| KeyCode::Numpad1
+				| KeyCode::Numpad2
+				| KeyCode::Numpad3
+				| KeyCode::Numpad4
+				| KeyCode::Numpad5
+				| KeyCode::Numpad6
+				| KeyCode::Numpad7
+				| KeyCode::Numpad8
+				| KeyCode::Numpad9
+		)
+	)
+}
+
 /// Convert a UTF-8 byte range `(start, end)` from winit's `Ime::Preedit` into a char-index range
 /// suitable for `egui::ImeEvent::Preedit`. Returns `None` if offsets are out of bounds or not on
 /// UTF-8 character boundaries.
@@ -399,7 +469,7 @@ pub(crate) fn byte_range_to_char_range(text: &str, byte_range: Option<(usize, us
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use winit::keyboard::{KeyCode, KeyLocation, SmolStr};
+	use winit::keyboard::{ModifiersState, SmolStr};
 
 	fn key_event(code: KeyCode, ch: &str) -> InputEvent {
 		InputEvent {
@@ -527,5 +597,328 @@ mod tests {
 				..
 			}) if modifiers.contains(ModifierKeys::CONTROL)
 		));
+	}
+
+	fn shift(translator: &mut InputTranslator, code: KeyCode, action: KeyAction, reported: bool) -> ModifierKeys {
+		let event = InputEvent {
+			kind: InputEventKind::Key {
+				key: Key::Named(NamedKey::Shift),
+				key_without_modifiers: Key::Named(NamedKey::Shift),
+				physical_key: PhysicalKey::Code(code),
+				location: if code == KeyCode::ShiftLeft { KeyLocation::Left } else { KeyLocation::Right },
+				text: None,
+				action,
+			},
+			modifiers: Modifiers {
+				shift: reported,
+				..Default::default()
+			},
+		};
+		match translator.translate(event, 1.0) {
+			Some(Translated::Key { modifiers, .. }) => modifiers,
+			_ => panic!("expected Translated::Key for shift"),
+		}
+	}
+
+	fn typed(ch: &str, modifiers: Modifiers) -> Vec<String> {
+		let mut translator = InputTranslator::default();
+		let event = InputEvent {
+			kind: InputEventKind::Key {
+				key: Key::Character(SmolStr::new(ch)),
+				key_without_modifiers: Key::Character(SmolStr::new(ch)),
+				physical_key: PhysicalKey::Code(KeyCode::KeyS),
+				location: KeyLocation::Standard,
+				text: Some(SmolStr::new(ch)),
+				action: KeyAction::Press,
+			},
+			modifiers,
+		};
+		translator.translate(event, 1.0);
+		translator
+			.events
+			.into_iter()
+			.filter_map(|event| match event {
+				Event::Text(text) => Some(text),
+				_ => None,
+			})
+			.collect()
+	}
+
+	#[test]
+	fn egui_gets_each_modifier_change_once_in_either_event_order() {
+		for modifiers_first in [false, true] {
+			let mut translator = InputTranslator::default();
+			if modifiers_first {
+				assert!(translator.translate(InputEvent::modifiers_changed(ModifiersState::SHIFT), 1.0).is_none());
+				shift(&mut translator, KeyCode::ShiftLeft, KeyAction::Press, true);
+				assert!(translator.translate(InputEvent::modifiers_changed(ModifiersState::empty()), 1.0).is_none());
+				shift(&mut translator, KeyCode::ShiftLeft, KeyAction::Release, false);
+			} else {
+				shift(&mut translator, KeyCode::ShiftLeft, KeyAction::Press, false);
+				assert!(translator.translate(InputEvent::modifiers_changed(ModifiersState::SHIFT), 1.0).is_none());
+				shift(&mut translator, KeyCode::ShiftLeft, KeyAction::Release, true);
+				assert!(translator.translate(InputEvent::modifiers_changed(ModifiersState::empty()), 1.0).is_none());
+			}
+			let modifier_events: Vec<_> = translator
+				.events
+				.into_iter()
+				.filter(|event| matches!(event, Event::ModifiersChanged(_)))
+				.collect();
+			assert_eq!(modifier_events, vec![Event::ModifiersChanged(EguiModifiers::SHIFT), Event::ModifiersChanged(EguiModifiers::NONE)]);
+		}
+	}
+
+	#[test]
+	fn a_modifier_is_released_with_the_last_of_its_two_keys() {
+		let mut translator = InputTranslator::default();
+		assert_eq!(shift(&mut translator, KeyCode::ShiftLeft, KeyAction::Press, true), ModifierKeys::SHIFT);
+		assert_eq!(shift(&mut translator, KeyCode::ShiftRight, KeyAction::Press, true), ModifierKeys::SHIFT);
+		assert_eq!(shift(&mut translator, KeyCode::ShiftLeft, KeyAction::Release, true), ModifierKeys::SHIFT);
+		assert_eq!(shift(&mut translator, KeyCode::ShiftRight, KeyAction::Release, false), ModifierKeys::empty());
+	}
+
+	#[test]
+	fn keys_held_as_the_window_gains_focus_count_toward_the_last_of_the_two() {
+		let mut translator = InputTranslator::default();
+		for code in [KeyCode::ShiftLeft, KeyCode::ShiftRight] {
+			let held = InputEvent {
+				kind: InputEventKind::HeldKey {
+					key: Key::Named(NamedKey::Shift),
+					physical_key: PhysicalKey::Code(code),
+				},
+				modifiers: Modifiers::default(),
+			};
+			assert!(translator.translate(held, 1.0).is_none());
+		}
+		assert_eq!(shift(&mut translator, KeyCode::ShiftLeft, KeyAction::Release, true), ModifierKeys::SHIFT);
+		assert_eq!(shift(&mut translator, KeyCode::ShiftRight, KeyAction::Release, false), ModifierKeys::empty());
+	}
+
+	#[test]
+	fn a_modifier_is_released_even_if_the_release_of_its_other_key_was_missed() {
+		let mut translator = InputTranslator::default();
+		shift(&mut translator, KeyCode::ShiftLeft, KeyAction::Press, true);
+		shift(&mut translator, KeyCode::ShiftRight, KeyAction::Press, true);
+		assert_eq!(shift(&mut translator, KeyCode::ShiftRight, KeyAction::Release, false), ModifierKeys::empty());
+	}
+
+	#[test]
+	fn focus_loss_clears_held_modifiers_and_ime_keys() {
+		let mut translator = InputTranslator::default();
+		shift(&mut translator, KeyCode::ShiftLeft, KeyAction::Press, true);
+		let process_escape = InputEvent {
+			kind: InputEventKind::Key {
+				key: Key::Named(NamedKey::Process),
+				key_without_modifiers: Key::Named(NamedKey::Escape),
+				physical_key: PhysicalKey::Code(KeyCode::Escape),
+				location: KeyLocation::Standard,
+				text: None,
+				action: KeyAction::Press,
+			},
+			modifiers: Modifiers::default(),
+		};
+		assert!(translator.translate(process_escape, 1.0).is_none());
+
+		translator.translate(InputEvent::window_focused(false).build(), 1.0);
+		assert!(translator.held_modifier_keys.is_empty());
+		assert!(translator.ime_keys.is_empty());
+		assert_eq!(translator.modifiers, EguiModifiers::NONE);
+	}
+
+	#[test]
+	fn a_key_that_an_input_method_takes_does_nothing_else() {
+		let mut translator = InputTranslator::default();
+		let escape = |key: NamedKey, action: KeyAction| InputEvent {
+			kind: InputEventKind::Key {
+				key: Key::Named(key),
+				key_without_modifiers: Key::Named(NamedKey::Escape),
+				physical_key: PhysicalKey::Code(KeyCode::Escape),
+				location: KeyLocation::Standard,
+				text: None,
+				action,
+			},
+			modifiers: Modifiers::default(),
+		};
+
+		// IME consumes Escape press as NamedKey::Process; both press and following Escape release are suppressed.
+		assert!(translator.translate(escape(NamedKey::Process, KeyAction::Press), 1.0).is_none());
+		assert!(translator.translate(escape(NamedKey::Escape, KeyAction::Release), 1.0).is_none());
+		assert!(translator.events.is_empty());
+
+		// A subsequent normal Escape press/release passes through normally.
+		assert!(matches!(translator.translate(escape(NamedKey::Escape, KeyAction::Press), 1.0), Some(Translated::Key { down: true, .. })));
+		assert!(matches!(translator.translate(escape(NamedKey::Escape, KeyAction::Release), 1.0), Some(Translated::Key { down: false, .. })));
+		assert_eq!(translator.events.len(), 2);
+	}
+
+	#[test]
+	fn empty_commit_cancels_composition_without_erasing_selection() {
+		let mut translator = InputTranslator::default();
+		translator.translate(
+			InputEvent::ime(ImeAction::Preedit {
+				text: "zhong".to_string(),
+				cursor_range: Some((0, 5)),
+			})
+			.build(),
+			1.0,
+		);
+		translator.events.clear();
+
+		// Windows IME cancellation may emit an empty Commit(""); clear preedit without emitting Commit("").
+		assert!(translator.translate(InputEvent::ime(ImeAction::Commit(String::new())).build(), 1.0).is_none());
+		assert!(!translator.is_ime_composing());
+		assert_eq!(
+			translator.events,
+			vec![Event::Ime(ImeEvent::Preedit {
+				text: String::new(),
+				active_range_chars: None,
+			})]
+		);
+
+		// Another empty commit while idle emits nothing.
+		translator.events.clear();
+		assert!(translator.translate(InputEvent::ime(ImeAction::Commit(String::new())).build(), 1.0).is_none());
+		assert!(translator.events.is_empty());
+	}
+
+	#[test]
+	#[cfg(target_os = "windows")]
+	fn windows_zero_zero_preedit_caret_is_ignored() {
+		let mut translator = InputTranslator::default();
+		translator.translate(
+			InputEvent::ime(ImeAction::Preedit {
+				text: "한글".to_string(),
+				cursor_range: Some((0, 0)),
+			})
+			.build(),
+			1.0,
+		);
+		assert!(translator.is_ime_composing());
+		assert_eq!(
+			translator.events,
+			vec![Event::Ime(ImeEvent::Preedit {
+				text: "한글".to_string(),
+				active_range_chars: None,
+			})]
+		);
+	}
+
+	#[test]
+	#[cfg(target_os = "windows")]
+	fn alt_code_digits_dont_move_the_caret() {
+		use winit::keyboard::NativeKey;
+
+		let mut translator = InputTranslator::default();
+		let key = |code: KeyCode, logical: Key, without_mods: Key, location: KeyLocation, action: KeyAction, alt: bool| InputEvent {
+			kind: InputEventKind::Key {
+				key: logical,
+				key_without_modifiers: without_mods,
+				physical_key: PhysicalKey::Code(code),
+				location,
+				text: None,
+				action,
+			},
+			modifiers: Modifiers { alt, ..Default::default() },
+		};
+
+		// Alt + Numpad7 press/repeat and release after Alt is lifted are suppressed.
+		assert!(translator.translate(key(KeyCode::Numpad7, Key::Named(NamedKey::Home), Key::Named(NamedKey::Home), KeyLocation::Numpad, KeyAction::Press, true), 1.0).is_none());
+		assert!(translator.translate(key(KeyCode::Numpad7, Key::Named(NamedKey::Home), Key::Named(NamedKey::Home), KeyLocation::Numpad, KeyAction::Repeat, true), 1.0).is_none());
+		assert!(translator.translate(key(KeyCode::Numpad7, Key::Unidentified(NativeKey::Unidentified), Key::Named(NamedKey::Home), KeyLocation::Numpad, KeyAction::Release, false), 1.0).is_none());
+		assert!(translator.events.iter().all(|event| !matches!(event, Event::Key { .. })));
+
+		// Non-Alt-code keys still pass through and Windows numpad respects NumLock (`key` over `key_without_modifiers`).
+		translator.events.clear();
+		assert!(translator.translate(key(KeyCode::Home, Key::Named(NamedKey::Home), Key::Named(NamedKey::Home), KeyLocation::Standard, KeyAction::Press, true), 1.0).is_some());
+		assert!(translator.translate(key(KeyCode::Numpad7, Key::Named(NamedKey::Home), Key::Named(NamedKey::Home), KeyLocation::Numpad, KeyAction::Press, false), 1.0).is_some());
+		assert!(translator.translate(key(KeyCode::Numpad7, Key::Character(SmolStr::new("7")), Key::Named(NamedKey::Home), KeyLocation::Numpad, KeyAction::Press, false), 1.0).is_some());
+
+		let egui_keys: Vec<_> = translator
+			.events
+			.into_iter()
+			.filter_map(|event| match event {
+				Event::Key { key, .. } => Some(key),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(egui_keys, vec![EguiKey::Home, EguiKey::Home, EguiKey::Num7]);
+	}
+
+	#[test]
+	fn function_key_shortcuts_f5_to_f9_and_shift_combos_are_suppressed_while_composing() {
+		let mut translator = InputTranslator::default();
+		let fn_key = |code: KeyCode, named: NamedKey, action: KeyAction, shift: bool| InputEvent {
+			kind: InputEventKind::Key {
+				key: Key::Named(named),
+				key_without_modifiers: Key::Named(named),
+				physical_key: PhysicalKey::Code(code),
+				location: KeyLocation::Standard,
+				text: None,
+				action,
+			},
+			modifiers: Modifiers { shift, ..Default::default() },
+		};
+
+		// Start Chinese preedit composition.
+		translator.translate(
+			InputEvent::ime(ImeAction::Preedit {
+				text: "donghua".to_string(),
+				cursor_range: Some((0, 7)),
+			})
+			.build(),
+			1.0,
+		);
+		translator.events.clear();
+
+		// F5..=F9 and Shift+F5..=F8 must be suppressed while composing.
+		for (code, named, with_shift) in [
+			(KeyCode::F5, NamedKey::F5, false),
+			(KeyCode::F6, NamedKey::F6, false),
+			(KeyCode::F7, NamedKey::F7, false),
+			(KeyCode::F8, NamedKey::F8, false),
+			(KeyCode::F9, NamedKey::F9, false),
+			(KeyCode::F5, NamedKey::F5, true),
+			(KeyCode::F6, NamedKey::F6, true),
+			(KeyCode::F7, NamedKey::F7, true),
+			(KeyCode::F8, NamedKey::F8, true),
+		] {
+			assert!(translator.translate(fn_key(code, named, KeyAction::Press, with_shift), 1.0).is_none());
+		}
+		assert!(translator.events.iter().all(|event| !matches!(event, Event::Key { .. })));
+
+		// Committing ends composition; releasing a key that was pressed during composition stays suppressed.
+		translator.translate(InputEvent::ime(ImeAction::Commit("动画".to_string())).build(), 1.0);
+		assert!(!translator.is_ime_composing());
+		assert!(translator.translate(fn_key(KeyCode::F5, NamedKey::F5, KeyAction::Release, false), 1.0).is_none());
+
+		// Fresh F5 and Shift+F6 presses work again after composition ends.
+		translator.events.clear();
+		assert!(matches!(translator.translate(fn_key(KeyCode::F5, NamedKey::F5, KeyAction::Press, false), 1.0), Some(Translated::Key { down: true, .. })));
+		assert!(matches!(
+			translator.translate(fn_key(KeyCode::F6, NamedKey::F6, KeyAction::Press, true), 1.0),
+			Some(Translated::Key {
+				down: true,
+				modifiers,
+				..
+			}) if modifiers.contains(ModifierKeys::SHIFT)
+		));
+		assert!(translator.events.iter().any(|event| matches!(event, Event::Key { key: EguiKey::F5, pressed: true, .. })));
+		assert!(translator.events.iter().any(|event| matches!(event, Event::Key { key: EguiKey::F6, pressed: true, .. })));
+	}
+
+	#[test]
+	fn alt_with_a_letter_types_it_only_on_macos() {
+		assert_eq!(typed("s", Modifiers::default()), vec!["s"]);
+		let with_alt = typed("s", Modifiers { alt: true, ..Default::default() });
+		if cfg!(target_os = "macos") {
+			assert_eq!(with_alt, vec!["s"]);
+		} else {
+			assert!(with_alt.is_empty(), "{with_alt:?}");
+		}
+	}
+
+	#[test]
+	fn alt_graph_types_its_characters() {
+		assert_eq!(typed("€", Modifiers { alt_graph: true, ..Default::default() }), vec!["€"]);
 	}
 }
