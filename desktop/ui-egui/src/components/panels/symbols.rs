@@ -290,6 +290,7 @@ mod tests {
 				playing: false,
 				timebase: Timebase::default(),
 				active_clip: None,
+				unclipped_rig: None,
 				clips: Vec::new(),
 				definitions: vec![
 					SymbolDefinitionEntry {

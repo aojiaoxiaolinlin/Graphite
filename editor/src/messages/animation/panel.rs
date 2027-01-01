@@ -2,6 +2,8 @@
 //! Pushed only on view subscription, document/clip switches, playback toggle, or animation edits —
 //! never on playhead scrub or per-frame playback ticks.
 
+use super::contract::EditTransactionHeader;
+use super::contract::authoring::WeightPool;
 use super::view::SymbolEditPath;
 use crate::messages::prelude::DocumentId;
 pub use animation_rig::{Bone, solve_two_bone};
@@ -25,6 +27,10 @@ pub struct AnimationPanelState {
 	#[cfg_attr(feature = "wasm", tsify(type = "{ ticksPerSecond: number, fps: { p: number, q: number } }"))]
 	pub timebase: Timebase,
 	pub active_clip: Option<ClipPanelDetail>,
+	/// A definition can be edited before its first clip exists. With a clip, reuse its rig.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[cfg_attr(feature = "wasm", tsify(type = "unknown"))]
+	pub unclipped_rig: Option<std::sync::Arc<RigPanelDetail>>,
 	pub clips: Vec<ClipListEntry>,
 	pub definitions: Vec<SymbolDefinitionEntry>,
 	pub instances: Vec<SymbolInstanceEntry>,
@@ -40,6 +46,10 @@ pub struct ClipListEntry {
 	pub definition_name: String,
 	pub name: String,
 	pub duration: u32,
+	#[serde(default)]
+	pub marker_count: usize,
+	#[serde(default)]
+	pub exposure_count: usize,
 }
 
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify), tsify(large_number_types_as_bigints))]
@@ -73,6 +83,19 @@ pub struct RigPanelDetail {
 	pub skins: BTreeMap<String, BTreeMap<String, String>>,
 	pub parameter_channels: Vec<(String, Target, Option<String>)>,
 	pub meshes: Vec<MeshSummary>,
+	/// Includes unskinned and logical drawings so an inspector can offer the first binding.
+	#[serde(default)]
+	pub slots: Vec<SlotBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotBinding {
+	pub slot: String,
+	pub joint: Option<String>,
+	pub default_attachment: Option<String>,
+	/// None denotes a logical drawing. Never copy the source artwork into the panel.
+	pub attachments: BTreeMap<String, Option<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,18 +108,21 @@ pub struct MeshSummary {
 	/// With explicit control-point rows the editor has no bind geometry in this snapshot.
 	pub weight_strip: bool,
 	pub triangles: usize,
-	/// Sparse preview of the bind mesh, indexed by the original joint IDs.
+	/// The first rows in storage order. None for synthetic bend samples without row indices.
+	#[serde(default)]
+	pub sample_pool: Option<WeightPool>,
 	pub sample: Vec<([f64; 2], Vec<Influence>)>,
 	pub faces: Vec<[u32; 3]>,
+	/// Original joint order for WeightRow influences, independent of the hierarchy sort.
 	pub joints: Vec<(String, [f64; 6])>,
 }
 
-fn rig_detail(animation: &Animation, clip: &Clip) -> RigPanelDetail {
-	let Some(definition) = animation.definitions.get(&clip.definition_id) else {
+fn rig_detail(animation: &Animation, definition_id: DefinitionId, clip: Option<&Clip>) -> RigPanelDetail {
+	let Some(definition) = animation.definitions.get(&definition_id) else {
 		return RigPanelDetail::default();
 	};
 	let rig = &definition.rig;
-	let joints: Vec<_> = rig.joint_order(clip.definition_id).unwrap_or_default().into_iter().cloned().collect();
+	let joints: Vec<_> = rig.joint_order(definition_id).unwrap_or_default().into_iter().cloned().collect();
 	// Match the viewport's named, unattached leaf convention.
 	let occupied: BTreeSet<_> = rig
 		.joints
@@ -107,7 +133,7 @@ fn rig_detail(animation: &Animation, clip: &Clip) -> RigPanelDetail {
 			animation
 				.clips
 				.values()
-				.filter(|c| c.definition_id == clip.definition_id)
+				.filter(|c| c.definition_id == definition_id)
 				.flat_map(|c| &c.timeline.children)
 				.filter_map(|c| c.joint.as_ref()),
 		)
@@ -118,9 +144,8 @@ fn rig_detail(animation: &Animation, clip: &Clip) -> RigPanelDetail {
 		.map(|j| j.id.clone())
 		.collect();
 	let parameter_channels = clip
-		.timeline
-		.channels
-		.iter()
+		.into_iter()
+		.flat_map(|clip| &clip.timeline.channels)
 		.filter_map(|channel| {
 			let Source::Parameter(source) = &channel.source else { return None };
 			Some((source.clone(), channel.target.clone(), channel.scale_by.clone()))
@@ -138,12 +163,14 @@ fn rig_detail(animation: &Animation, clip: &Clip) -> RigPanelDetail {
 				vertices: 0,
 				weight_strip: skin.mesh.is_none() && skin.bend.is_none(),
 				triangles: 0,
+				sample_pool: None,
 				sample: Vec::new(),
 				faces: Vec::new(),
 				joints: rig.joints.iter().zip(&skin.inverse_bind).map(|(j, m)| (j.id.clone(), *m)).collect(),
 			};
 			// Keep the thumbnail bounded even for production meshes.
 			if let Some(mesh) = &skin.mesh {
+				summary.sample_pool = Some(WeightPool::MeshVertex);
 				summary.vertices = mesh.vertices.len();
 				summary.triangles = mesh.triangles.iter().map(Vec::len).sum();
 				for (i, &point) in mesh.vertices.iter().take(128).enumerate() {
@@ -165,6 +192,7 @@ fn rig_detail(animation: &Animation, clip: &Clip) -> RigPanelDetail {
 				}
 			} else {
 				// Point rows have no geometry in the panel snapshot. Plot as a weight strip.
+				summary.sample_pool = Some(WeightPool::ControlPoint);
 				summary.sample = skin.weights.iter().take(128).enumerate().map(|(i, row)| ([i as f64, 0.], row.clone())).collect();
 			}
 			meshes.push(summary);
@@ -178,6 +206,16 @@ fn rig_detail(animation: &Animation, clip: &Clip) -> RigPanelDetail {
 		skins: rig.skins.clone(),
 		parameter_channels,
 		meshes,
+		slots: rig
+			.slots
+			.iter()
+			.map(|slot| SlotBinding {
+				slot: slot.id.clone(),
+				joint: slot.joint.clone(),
+				default_attachment: slot.default_attachment.clone(),
+				attachments: slot.attachments.clone(),
+			})
+			.collect(),
 	}
 }
 
@@ -257,6 +295,10 @@ pub struct ChildLocalTime {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkerEntry {
+	/// Index in the locked source clip, independent of the panel's time sort. Legacy rows
+	/// without an index must be refreshed before deletion.
+	#[serde(default)]
+	pub source_index: Option<usize>,
 	pub time: u32,
 	pub name: String,
 }
@@ -454,6 +496,22 @@ impl SymbolInstanceEntry {
 }
 
 impl AnimationPanelState {
+	/// Capture once at gesture start. Legacy panels with no revision cannot initiate edits.
+	pub fn authoring_header(&self) -> Option<EditTransactionHeader> {
+		(!self.document_revision.trim().is_empty()).then(|| EditTransactionHeader {
+			document_id: self.document_id.0.to_string(),
+			revision: self.document_revision.clone(),
+			request_id: None,
+		})
+	}
+
+	pub fn authoring_rig(&self) -> Option<(DefinitionId, &RigPanelDetail)> {
+		if let Some(clip) = &self.active_clip {
+			return Some((clip.definition_id, &clip.rig));
+		}
+		Some((self.editing.as_ref()?.definition_id, self.unclipped_rig.as_deref()?))
+	}
+
 	pub fn new(document_id: DocumentId, document_revision: String, animation: &Animation, playing: bool, active_clip_id: Option<ClipId>, editing: Option<SymbolEditPath>) -> Self {
 		let clips = animation
 			.clips
@@ -468,6 +526,8 @@ impl AnimationPanelState {
 					.unwrap_or_else(|| format!("Definition {}", clip.definition_id.0)),
 				name: clip.name.clone(),
 				duration: clip.duration.get(),
+				marker_count: clip.timeline.markers.len(),
+				exposure_count: clip.timeline.exposures.len(),
 			})
 			.collect();
 
@@ -538,6 +598,10 @@ impl AnimationPanelState {
 			document_revision,
 			playing,
 			timebase: animation.timebase,
+			unclipped_rig: editing
+				.as_ref()
+				.filter(|_| active_clip.is_none())
+				.map(|path| std::sync::Arc::new(rig_detail(animation, path.definition_id, None))),
 			active_clip,
 			clips,
 			definitions,
@@ -547,21 +611,26 @@ impl AnimationPanelState {
 	}
 }
 
-fn build_clip_detail(animation: &Animation, clip_id: ClipId, clip: &Clip, root_offsets: &[OffsetOverride], base_path: &[InstanceId]) -> ClipPanelDetail {
-	let slots = build_slot_details(animation, clip);
-	let mut visited = BTreeSet::from([clip_id]);
-	let children = build_child_details(animation, clip, root_offsets, base_path, 0, &mut visited);
-	let mut markers: Vec<MarkerEntry> = clip
+fn marker_entries(clip: &Clip) -> Vec<MarkerEntry> {
+	let mut markers: Vec<_> = clip
 		.timeline
 		.markers
 		.iter()
-		.map(|marker| MarkerEntry {
+		.enumerate()
+		.map(|(index, marker)| MarkerEntry {
+			source_index: Some(index),
 			time: marker.time,
 			name: marker.name.clone(),
 		})
 		.collect();
 	markers.sort_by_key(|marker| marker.time);
+	markers
+}
 
+fn build_clip_detail(animation: &Animation, clip_id: ClipId, clip: &Clip, root_offsets: &[OffsetOverride], base_path: &[InstanceId]) -> ClipPanelDetail {
+	let slots = build_slot_details(animation, clip);
+	let mut visited = BTreeSet::from([clip_id]);
+	let children = build_child_details(animation, clip, root_offsets, base_path, 0, &mut visited);
 	let curves = build_curve_details(animation, clip);
 
 	ClipPanelDetail {
@@ -569,10 +638,10 @@ fn build_clip_detail(animation: &Animation, clip_id: ClipId, clip: &Clip, root_o
 		definition_id: clip.definition_id,
 		name: clip.name.clone(),
 		duration: clip.duration.get(),
-		rig: std::sync::Arc::new(rig_detail(animation, clip)),
+		rig: std::sync::Arc::new(rig_detail(animation, clip.definition_id, Some(clip))),
 		slots,
 		children,
-		markers,
+		markers: marker_entries(clip),
 		curves,
 	}
 }
@@ -694,16 +763,6 @@ fn build_child_details(
 			let override_offset = root_offsets.iter().find(|binding| binding.path == path).map(|binding| binding.offset);
 			let slots = build_slot_details(animation, child_clip);
 			let curves = build_curve_details(animation, child_clip);
-			let mut markers: Vec<MarkerEntry> = child_clip
-				.timeline
-				.markers
-				.iter()
-				.map(|marker| MarkerEntry {
-					time: marker.time,
-					name: marker.name.clone(),
-				})
-				.collect();
-			markers.sort_by_key(|marker| marker.time);
 			let children = if visited.insert(child.clip) {
 				let nested = build_child_details(animation, child_clip, root_offsets, &path, depth + 1, visited);
 				visited.remove(&child.clip);
@@ -727,7 +786,7 @@ fn build_child_details(
 				rate: child.rate,
 				mode: child.mode,
 				slots,
-				markers,
+				markers: marker_entries(child_clip),
 				curves,
 				children,
 			})

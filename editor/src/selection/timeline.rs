@@ -1,6 +1,7 @@
 //! Authoring operations share the document revision, request cache and GDD undo history
 //! with layer edits. Evaluation is read-only, including time channels and marker queries.
 
+mod authoring;
 mod inbetween;
 mod sample;
 mod skin;

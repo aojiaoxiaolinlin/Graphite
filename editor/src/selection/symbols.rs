@@ -140,7 +140,7 @@ impl Editor {
 		let mut frontend = self.handle_message(DocumentMessage::StartTransaction);
 		let document = self.dispatcher.message_handlers.portfolio_message_handler.document_mut(id).ok_or(SelectionError::NoDocument)?;
 		let mut messages = Vec::new();
-		let record = match request.operation.apply(document, geometry_pending, &mut messages) {
+		let record = match request.operation.apply(&mut document.animation, &mut document.network_interface, geometry_pending, &mut messages) {
 			Ok(record) => record,
 			Err(error) => {
 				self.handle_message(DocumentMessage::AbortTransaction);
@@ -187,7 +187,7 @@ impl DocumentMessageHandler {
 			transform: None,
 			opacity: Some(opacity.unwrap_or(1.)),
 		}
-		.apply(self, false, &mut Vec::new())?;
+		.apply(&mut self.animation, &mut self.network_interface, false, &mut Vec::new())?;
 		if opacity.is_none()
 			&& let Some(instance) = self.animation.instances.get_mut(&instance)
 		{
@@ -199,9 +199,8 @@ impl DocumentMessageHandler {
 }
 
 impl SymbolOperation {
-	fn apply(&self, document: &mut DocumentMessageHandler, geometry_pending: bool, messages: &mut Vec<Message>) -> Result<IdempotentRecord, SelectionError> {
-		let network = &mut document.network_interface;
-		let animation = &mut document.animation;
+	/// Also usable inside a shared authoring transaction with a staged animation snapshot.
+	pub(super) fn apply(&self, animation: &mut Animation, network: &mut NodeNetworkInterface, geometry_pending: bool, messages: &mut Vec<Message>) -> Result<IdempotentRecord, SelectionError> {
 		let sources = sources(animation);
 		let mut record = IdempotentRecord::default();
 		match self {
