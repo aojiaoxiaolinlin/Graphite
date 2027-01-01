@@ -1797,8 +1797,8 @@ mod test_freehand {
 	}
 
 	fn vertical_band_thickness(points: &[DVec2], x_min: f64, x_max: f64) -> f64 {
-		let mut min_y = f64::INFINITY;
-		let mut max_y = f64::NEG_INFINITY;
+		let mut min_y = <f64>::INFINITY;
+		let mut max_y = <f64>::NEG_INFINITY;
 		for &p in points {
 			if p.x >= x_min && p.x <= x_max {
 				min_y = min_y.min(p.y);

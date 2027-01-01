@@ -17,7 +17,7 @@ fn pressure_stroke() -> Vec<PathSeg> {
 	build_variable_width_contour(&samples, 3., true).unwrap()
 }
 
-fn path(edges: &[PathSeg]) -> Value {
+pub(super) fn path(edges: &[PathSeg]) -> Value {
 	let xy = |p: Point| [p.x, p.y];
 	let segments: Vec<_> = edges
 		.iter()
@@ -131,6 +131,30 @@ fn flipped_faces(pose: &timeline::Pose, skin: &Skin) -> usize {
 		.count()
 }
 
+pub(super) fn deformed_contours(slot: &timeline::SlotPose) -> Vec<Vec<PathSeg>> {
+	let [contour] = &slot.contours[..] else { panic!("expected a single sleeve outline") };
+	assert!(contour.closed);
+	let point = |i: u32| {
+		let p = slot.points[i as usize];
+		Point::new(p.x, p.y)
+	};
+	let mut start = point(contour.start);
+	let mut edges = Vec::new();
+	for indices in &contour.segments {
+		let edge = match indices[..] {
+			[end] => PathSeg::Line(Line::new(start, point(end))),
+			[a, b, end] => PathSeg::Cubic(CubicBez::new(start, point(a), point(b), point(end))),
+			_ => panic!("unexpected sleeve segment"),
+		};
+		start = edge.end();
+		edges.push(edge);
+	}
+	if start != point(contour.start) {
+		edges.push(PathSeg::Line(Line::new(start, point(contour.start))));
+	}
+	vec![edges]
+}
+
 fn contours(slot: &timeline::SlotPose, smear: &[PathSeg]) -> Vec<Vec<PathSeg>> {
 	let world = Affine::new(slot.world.to_cols_array());
 	let polygon = |points: &[(f64, f64)]| points.windows(2).map(|p| world * PathSeg::Line(Line::new(p[0], p[1]))).collect();
@@ -144,29 +168,7 @@ fn contours(slot: &timeline::SlotPose, smear: &[PathSeg]) -> Vec<Vec<PathSeg>> {
 			})
 			.collect(),
 		Some("guard") => vec![polygon(&[(-1., -3.), (0., -3.), (0., -2.), (1., -2.), (1., 3.), (-1., 3.), (-1., -3.)])],
-		Some("sleeve" | "day" | "night") => {
-			let [contour] = &slot.contours[..] else { panic!("expected a single sleeve outline") };
-			assert!(contour.closed);
-			let point = |i: u32| {
-				let p = slot.points[i as usize];
-				Point::new(p.x, p.y)
-			};
-			let mut start = point(contour.start);
-			let mut edges = Vec::new();
-			for indices in &contour.segments {
-				let edge = match indices[..] {
-					[end] => PathSeg::Line(Line::new(start, point(end))),
-					[a, b, end] => PathSeg::Cubic(CubicBez::new(start, point(a), point(b), point(end))),
-					_ => panic!("unexpected sleeve segment"),
-				};
-				start = edge.end();
-				edges.push(edge);
-			}
-			if start != point(contour.start) {
-				edges.push(PathSeg::Line(Line::new(start, point(contour.start))));
-			}
-			vec![edges]
-		}
+		Some("sleeve" | "day" | "night") => deformed_contours(slot),
 		Some(name) => vec![geometry::reference(name, slot.world).to_vec()],
 	}
 }

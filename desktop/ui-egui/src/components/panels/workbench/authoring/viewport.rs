@@ -309,6 +309,55 @@ mod tests {
 	use super::*;
 	use graphite_editor::messages::prelude::DocumentId;
 
+	/// Feed the viewport's actual click results to the cross-workspace export test.
+	#[test]
+	fn click_arm_and_sword_socket() {
+		let mut tool = Tool { mode: Mode::Build, selected: None };
+		let panel = AnimationPanelState::new(DocumentId(1), "canvas".into(), &Default::default(), false, None, None);
+		let mut rig = RigPanelDetail::default();
+		let screen = DAffine2::from_scale(DVec2::splat(16.));
+		let mut edits = Vec::new();
+		let click = |tool: &mut Tool, rig: &RigPanelDetail, x| {
+			let pos = pos2(x, 0.);
+			let mut commands = Vec::new();
+			Gesture::begin(tool, &panel, rig, screen, pos).unwrap().finish(tool, pos, DefinitionId(1), &mut commands);
+			let [Message::Animation(AnimationMessage::CommitRig { commit })] = commands.as_slice() else {
+				panic!("expected one commit")
+			};
+			let AuthoringEdit::Rig { operation, .. } = &commit.edit else { panic!("expected a rig operation") };
+			operation.clone()
+		};
+		for (x, name) in [(0., "根骨"), (32., "上臂"), (112., "前臂"), (176., "手腕")] {
+			let operation = click(&mut tool, &rig, x);
+			let RigEdit::CreateJoint { mut joint } = operation.clone() else { panic!("expected a new joint") };
+			assert_eq!(joint.parent.as_ref(), rig.joints.last().map(|j| &j.id));
+			edits.push(operation);
+			edits.push(RigEdit::RenameJoint { joint: joint.id, name: name.into() });
+			joint.id = name.into();
+			tool.selected = Some(joint.id.clone());
+			rig.joints.push(joint);
+		}
+		tool.mode = Mode::Place(Joint {
+			id: "剑尖".into(),
+			parent: tool.selected.clone(),
+			rest: Default::default(),
+		});
+		let socket = click(&mut tool, &rig, 432.);
+		let RigEdit::CreateSocket {
+			binding: SocketBinding::Transform { joint, local },
+			..
+		} = &socket
+		else {
+			panic!("expected a socket")
+		};
+		assert_eq!(joint, "手腕");
+		assert_eq!(local.translation, [16., 0.]);
+		edits.push(socket);
+		if let Some(file) = std::env::var_os("GRAPHITE_RIG_GESTURES") {
+			std::fs::write(file, serde_json::to_vec(&edits).unwrap()).unwrap();
+		}
+	}
+
 	#[test]
 	fn click_chain_and_rotated_parent_drag_capture_the_original_revision() {
 		let mut tool = Tool { mode: Mode::Build, selected: None };
