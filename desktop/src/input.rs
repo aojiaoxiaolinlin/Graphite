@@ -2,7 +2,7 @@ use glam::DVec2;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use winit::dpi::PhysicalPosition;
-use winit::event::{ButtonSource, ElementState, MouseButton, MouseScrollDelta, PointerSource, ScrollSource, TabletToolButton, TabletToolData, TabletToolKind, TouchPhase, WindowEvent};
+use winit::event::{ButtonSource, ElementState, KeyEvent, MouseButton, MouseScrollDelta, PointerSource, ScrollSource, TabletToolButton, TabletToolData, TabletToolKind, TouchPhase, WindowEvent};
 use winit::keyboard::ModifiersState;
 
 use crate::ui::{InputEvent, MULTICLICK_ALLOWED_TRAVEL, MULTICLICK_TIMEOUT, PINCH_ZOOM_SPEED, Pen, SCROLL_LINE_HEIGHT, SCROLL_LINE_WIDTH, TOUCHPAD_SCROLL_SPEED, WindowArea};
@@ -373,9 +373,20 @@ impl InputState {
 			}
 			WindowEvent::ModifiersChanged(modifiers) => {
 				self.modifiers = modifiers.state();
+				ui_callback(InputEvent::modifiers_changed(self.modifiers));
 			}
-			WindowEvent::Focused(focused) => ui_callback(InputEvent::window_focused(*focused).modifiers(self.modifiers).build()),
+			WindowEvent::Focused(focused) => {
+				if !*focused {
+					self.modifiers = ModifiersState::empty();
+				}
+				ui_callback(InputEvent::window_focused(*focused).modifiers(self.modifiers).build());
+			}
 			WindowEvent::Ime(ime) => ui_callback(InputEvent::ime(ime).modifiers(self.modifiers).build()),
+			WindowEvent::KeyboardInput {
+				event: event @ KeyEvent { state: ElementState::Pressed, .. },
+				is_synthetic: true,
+				..
+			} => ui_callback(InputEvent::held_key(event).modifiers(self.modifiers).build()),
 			WindowEvent::KeyboardInput { event, .. } => ui_callback(InputEvent::key(event).modifiers(self.modifiers).build()),
 			_ => {}
 		}
@@ -1008,5 +1019,121 @@ mod tests {
 			"{:?}",
 			commit.ui
 		);
+
+		let cancel_preedit = process(&mut state, WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+		assert!(cancel_preedit.editor.is_empty());
+		assert!(matches!(
+			&cancel_preedit.ui[..],
+			[InputEvent {
+				kind: InputEventKind::Ime(ImeAction::Preedit { text, cursor_range: None }),
+				..
+			}] if text.is_empty()
+		));
+
+		let disabled = process(&mut state, WindowEvent::Ime(Ime::Disabled));
+		assert!(disabled.editor.is_empty());
+		assert!(matches!(
+			&disabled.ui[..],
+			[InputEvent {
+				kind: InputEventKind::Ime(ImeAction::Disabled),
+				..
+			}]
+		));
+	}
+
+	#[test]
+	fn pressing_and_releasing_alt_updates_the_ui_without_moving_the_pointer() {
+		let mut state = InputState::new();
+		for alt in [true, false, true, false] {
+			let modifiers = if alt { ModifiersState::ALT } else { ModifiersState::empty() };
+			let received = process(&mut state, WindowEvent::ModifiersChanged(modifiers.into()));
+			assert!(received.editor.is_empty(), "{:?}", received.editor);
+			assert!(
+				matches!(
+					&received.ui[..],
+					[InputEvent {
+						kind: InputEventKind::ModifiersChanged,
+						modifiers,
+					}] if modifiers.alt == alt
+				),
+				"{:?}",
+				received.ui
+			);
+		}
+	}
+
+	#[test]
+	fn losing_focus_clears_stale_modifiers_for_ui_and_editor() {
+		let mut state = over_the_canvas();
+		process(&mut state, WindowEvent::ModifiersChanged((ModifiersState::ALT | ModifiersState::CONTROL).into()));
+		assert_eq!(state.modifiers(), ModifiersState::ALT | ModifiersState::CONTROL);
+
+		let blurred = process(&mut state, WindowEvent::Focused(false));
+		assert!(blurred.editor.is_empty());
+		assert_eq!(state.modifiers(), ModifiersState::empty());
+		assert!(
+			matches!(
+				&blurred.ui[..],
+				[InputEvent {
+					kind: InputEventKind::WindowFocused(false),
+					modifiers,
+				}] if !modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.meta
+			),
+			"{:?}",
+			blurred.ui
+		);
+
+		let moved = process(
+			&mut state,
+			WindowEvent::PointerMoved {
+				device_id: None,
+				position: PhysicalPosition::new(500., 200.),
+				primary: true,
+				source: PointerSource::Mouse,
+			},
+		);
+		assert!(matches!(
+			&moved.editor[..],
+			[InputMessage::PointerMove { modifier_keys, .. }] if modifier_keys.is_empty()
+		));
+	}
+
+	#[test]
+	fn only_the_releases_that_winit_makes_up_are_passed_on() {
+		use winit::keyboard::{Key, KeyCode, KeyLocation, NamedKey, PhysicalKey};
+
+		let key_event = |state: ElementState, is_synthetic: bool| WindowEvent::KeyboardInput {
+			device_id: None,
+			event: KeyEvent {
+				physical_key: PhysicalKey::Code(KeyCode::Escape),
+				logical_key: Key::Named(NamedKey::Escape),
+				text: None,
+				location: KeyLocation::Standard,
+				state,
+				repeat: false,
+				text_with_all_modifiers: None,
+				key_without_modifiers: Key::Named(NamedKey::Escape),
+			},
+			is_synthetic,
+		};
+
+		let mut state = over_the_canvas();
+		let synthetic_press = process(&mut state, key_event(ElementState::Pressed, true));
+		assert!(matches!(
+			&synthetic_press.ui[..],
+			[InputEvent {
+				kind: InputEventKind::HeldKey {
+					key: Key::Named(NamedKey::Escape),
+					physical_key: PhysicalKey::Code(KeyCode::Escape),
+				},
+				..
+			}]
+		));
+
+		let synthetic_release = process(&mut state, key_event(ElementState::Released, true));
+		assert!(matches!(&synthetic_release.ui[..], [InputEvent { kind: InputEventKind::Key { .. }, .. }]));
+
+		let real_press = process(&mut state, key_event(ElementState::Pressed, false));
+		assert!(matches!(&real_press.ui[..], [InputEvent { kind: InputEventKind::Key { .. }, .. }]));
 	}
 }

@@ -29,6 +29,19 @@ impl InputEvent {
 		})
 	}
 
+	/// A key that was already held down when the window gained focus.
+	pub fn held_key(event: &KeyEvent) -> InputEventBuilder {
+		InputEventBuilder::new(InputEventKind::HeldKey {
+			key: event.logical_key.clone(),
+			physical_key: event.physical_key,
+		})
+	}
+
+	/// Standalone modifier state update bridged from the host window.
+	pub fn modifiers_changed(modifiers: ModifiersState) -> Self {
+		InputEventBuilder::new(InputEventKind::ModifiersChanged).modifiers(modifiers).build()
+	}
+
 	pub fn window_focused(focused: bool) -> InputEventBuilder {
 		InputEventBuilder::new(InputEventKind::WindowFocused(focused))
 	}
@@ -246,6 +259,11 @@ pub enum InputEventKind {
 		text: Option<SmolStr>,
 		action: KeyAction,
 	},
+	HeldKey {
+		key: Key,
+		physical_key: PhysicalKey,
+	},
+	ModifiersChanged,
 	WindowFocused(bool),
 	Ime(ImeAction),
 	Drag(DragAction),
@@ -360,4 +378,63 @@ pub struct Modifiers {
 	pub meta: bool,
 	pub caps_lock: bool,
 	pub num_lock: bool,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use winit::keyboard::{KeyCode, NamedKey};
+
+	#[test]
+	fn ime_action_converts_all_winit_ime_variants() {
+		assert_eq!(ImeAction::from(Ime::Enabled), ImeAction::Enabled);
+		assert_eq!(
+			ImeAction::from(Ime::Preedit("中文".to_string(), Some((0, 6)))),
+			ImeAction::Preedit {
+				text: "中文".to_string(),
+				cursor_range: Some((0, 6)),
+			}
+		);
+		assert_eq!(
+			ImeAction::from(Ime::Preedit(String::new(), None)),
+			ImeAction::Preedit {
+				text: String::new(),
+				cursor_range: None,
+			}
+		);
+		assert_eq!(ImeAction::from(Ime::Commit("汉字".to_string())), ImeAction::Commit("汉字".to_string()));
+		assert_eq!(
+			ImeAction::from(Ime::DeleteSurrounding { before_bytes: 3, after_bytes: 0 }),
+			ImeAction::DeleteSurrounding { before_bytes: 3, after_bytes: 0 }
+		);
+		assert_eq!(ImeAction::from(Ime::Disabled), ImeAction::Disabled);
+	}
+
+	#[test]
+	fn modifiers_changed_and_held_key_events_carry_modifiers() {
+		let state = ModifiersState::SHIFT | ModifiersState::ALT;
+		let event = InputEvent::modifiers_changed(state);
+		assert!(matches!(event.kind, InputEventKind::ModifiersChanged));
+		assert!(event.modifiers.shift && event.modifiers.alt && !event.modifiers.control && !event.modifiers.meta);
+
+		let key_event = KeyEvent {
+			physical_key: PhysicalKey::Code(KeyCode::ShiftLeft),
+			logical_key: Key::Named(NamedKey::Shift),
+			text: None,
+			location: KeyLocation::Left,
+			state: ElementState::Pressed,
+			repeat: false,
+			text_with_all_modifiers: None,
+			key_without_modifiers: Key::Named(NamedKey::Shift),
+		};
+		let held = InputEvent::held_key(&key_event).modifiers(ModifiersState::SHIFT).build();
+		assert!(matches!(
+			held.kind,
+			InputEventKind::HeldKey {
+				key: Key::Named(NamedKey::Shift),
+				physical_key: PhysicalKey::Code(KeyCode::ShiftLeft),
+			}
+		));
+		assert!(held.modifiers.shift);
+	}
 }
