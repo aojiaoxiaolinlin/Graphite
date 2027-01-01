@@ -265,6 +265,7 @@ mod tests {
 				playing: id == 2,
 				timebase: Default::default(),
 				active_clip: None,
+				unclipped_rig: None,
 				clips: Vec::new(),
 				definitions: Vec::new(),
 				instances: Vec::new(),
@@ -277,6 +278,37 @@ mod tests {
 		listed(&mut store, &[1]);
 		assert!(store.animation_panels.contains_key(&DocumentId(1)));
 		assert!(!store.animation_panels.contains_key(&DocumentId(2)));
+	}
+
+	#[test]
+	fn authoring_fields_are_optional_and_playhead_updates_keep_the_binding_snapshot() {
+		let state = crate::components::panels::timeline::swing_panel();
+		let id = state.document_id;
+		let mut legacy = serde_json::to_value(&state).unwrap();
+		legacy.as_object_mut().unwrap().remove("documentRevision");
+		legacy["activeClip"]["rig"].as_object_mut().unwrap().remove("slots");
+		legacy["activeClip"]["markers"][0].as_object_mut().unwrap().remove("sourceIndex");
+		for clip in legacy["clips"].as_array_mut().unwrap() {
+			clip.as_object_mut().unwrap().remove("markerCount");
+			clip.as_object_mut().unwrap().remove("exposureCount");
+		}
+		let legacy: AnimationPanelState = serde_json::from_value(legacy).unwrap();
+		assert!(legacy.authoring_header().is_none());
+		assert_eq!(legacy.active_clip.unwrap().markers[0].source_index, None);
+
+		let mut store = PortfolioStore::default();
+		let state: Box<AnimationPanelState> = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+		let rig = state.active_clip.as_ref().unwrap().rig.clone();
+		store.apply(FrontendMessage::UpdateAnimationPanel { state });
+		store.apply(FrontendMessage::UpdateAnimationPlayhead { document_id: id, tick: 12_000 });
+		let panel = &store.animation_panels[&id];
+		assert_eq!(panel.authoring_header().unwrap().revision, "rev-1");
+		assert_eq!(panel.authoring_rig().unwrap().1.slots[0].attachments["sleeve"], None);
+		let clip = panel.active_clip.as_ref().unwrap();
+		assert!(std::sync::Arc::ptr_eq(&rig, &clip.rig));
+		assert_eq!(panel.clips[0].exposure_count, clip.slots[0].exposures.len());
+		assert_eq!(panel.clips[0].marker_count, clip.markers.len());
+		assert_eq!(clip.markers[0].source_index, Some(0));
 	}
 
 	#[test]

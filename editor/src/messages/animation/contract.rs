@@ -1,13 +1,15 @@
-//! Phase 5 cross-module incremental message contracts for viewport rig gizmos and the timeline
-//! curve editor.
+//! Incremental message contracts for viewport rig gizmos, the timeline curve editor and
+//! [definition, skin and symbol authoring](authoring).
 //!
-//! Both subsystems follow the existing animation write discipline:
+//! All subsystems follow the existing animation write discipline:
 //! - Live drag updates (`Preview`) are transient and never enter document undo history.
 //! - Release commits (`Commit`) carry [`EditTransactionHeader`] (`documentId`, `revision`, and
 //!   optional `requestId`) so the editor can check `Busy` / `StaleDocument` / idempotency and
 //!   apply the mutation as a single undoable GDD transaction.
 //! - All curve interpolation and target types reuse [`document_format::animation`] directly so
 //!   existing GDD/JSON serialization and G2DA v1 export stay untouched.
+
+pub mod authoring;
 
 use crate::messages::prelude::DocumentId;
 use crate::selection::IdempotencyCache;

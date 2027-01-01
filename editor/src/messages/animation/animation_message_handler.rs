@@ -620,6 +620,10 @@ impl AnimationMessageHandler {
 		document_id.is_some_and(|id| self.rig_drag.as_ref().is_some_and(|drag| drag.document_id == id))
 	}
 
+	pub(crate) fn is_previewing_curve(&self, document_id: DocumentId) -> bool {
+		self.curve_preview_baseline.as_ref().is_some_and(|(id, _, _)| *id == document_id)
+	}
+
 	pub(crate) fn rig_gizmo_active(&self, document_id: DocumentId) -> Option<(&[InstanceId], &RigGizmoHandle)> {
 		self.rig_drag
 			.as_ref()
