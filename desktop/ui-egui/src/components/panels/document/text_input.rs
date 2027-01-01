@@ -8,13 +8,15 @@ use egui::os::OperatingSystem;
 use egui::text::{CCursor, CCursorRange, LayoutJob};
 use egui::text_edit::TextEditState;
 use egui::{
-	Color32, CursorIcon, Event, EventFilter, Frame, Id, Key, Mesh, Modifiers, Pos2, Rect, Sense, Shape, Stroke, TextBuffer, TextEdit, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2,
+	Color32, CursorIcon, Event, EventFilter, Frame, Id, ImeEvent, Key, Mesh, Modifiers, Pos2, Rect, Sense, Shape, Stroke, TextBuffer, TextEdit, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
+	pos2, vec2,
 };
 use graph_craft::application_io::resource::ResourceHash;
 use graphene_std::text::{FALLBACK_FONT_RESOURCE, TextContext, TypesettingConfig};
 use graphite_wasm_wrapper::EditorCommand;
 use kurbo::{Affine, BezPath, Point};
 use parley::{Affinity, AlignmentOptions, BoundingBox, Cursor, Layout, Selection};
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Clone, Default)]
@@ -23,10 +25,37 @@ struct TextInputState {
 	text: String,
 	laid_out: Option<Arc<LaidOutText>>,
 	selection: Selection,
+	preedit: Option<Preedit>,
 	selecting: bool,
 	last_press: Option<Press>,
 	caret_shown_at: f64,
 	drawn: Option<DrawnText>,
+}
+
+/// The canvas draws the provisional replacement, but only committed text reaches
+/// the hidden TextEdit, its undo stack, the clipboard and the editor.
+#[derive(Clone)]
+struct Preedit {
+	laid_out: Arc<LaidOutText>,
+	composed: Selection,
+	active: Selection,
+}
+
+impl Preedit {
+	fn new(state: &TextInputState, textbox: &EditableTextbox, text: &str, active: Option<Range<usize>>) -> Self {
+		let replaced = state.selection.text_range();
+		let start = replaced.start;
+		let mut preview = state.text.clone();
+		preview.replace_range(replaced, text);
+		let laid_out = Arc::new(LaidOutText::new(&preview, textbox));
+		let cursor = |offset| Cursor::from_byte_index(&laid_out.layout, start + offset, Affinity::Upstream);
+		let composed = Selection::new(cursor(0), cursor(text.len()));
+		let active = active.map_or_else(
+			|| composed.focus().into(),
+			|range| Selection::new(cursor(byte_index(text, range.start)), cursor(byte_index(text, range.end))),
+		);
+		Self { laid_out, composed, active }
+	}
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +140,7 @@ pub(super) fn show_text_input(ui: &mut Ui, cx: &mut Cx, id: Id, style: &Document
 	let edit_id = id.with("edit");
 	let Some(textbox) = &cx.stores.document.editable_textbox else {
 		editor::frame(ui.ctx(), |frame| frame.text_tool_input = None);
+		ui.memory_mut(|memory| memory.surrender_focus(edit_id));
 		ui.data_mut(|data| {
 			data.remove::<TextInputState>(id);
 			data.remove::<TextEditState>(edit_id);
@@ -120,9 +150,16 @@ pub(super) fn show_text_input(ui: &mut Ui, cx: &mut Cx, id: Id, style: &Document
 
 	let mut state: TextInputState = ui.data(|data| data.get_temp(id)).unwrap_or_default();
 	if state.generation != Some(textbox.generation) {
-		state.generation = Some(textbox.generation);
-		state.text = textbox.text.clone();
-		ui.memory_mut(|memory| memory.request_focus(edit_id));
+		// A new layer can replace the previous one without an intervening empty frame.
+		state = TextInputState {
+			generation: Some(textbox.generation),
+			text: textbox.text.clone(),
+			..Default::default()
+		};
+		TextEdit::store_state(ui.ctx(), edit_id, TextEditState::default());
+		if !cx.stores.dialog.visible && !ui.ctx().text_edit_focused() {
+			ui.memory_mut(|memory| memory.request_focus(edit_id));
+		}
 		field_input::select_all_text(ui, edit_id, &state.text);
 	}
 
@@ -135,13 +172,20 @@ pub(super) fn show_text_input(ui: &mut Ui, cx: &mut Cx, id: Id, style: &Document
 	let mut laid_out = lay_out(&mut state, textbox);
 	state.selection = synced_selection(ui, edit_id, &laid_out, state.selection);
 
+	let window_focused = ui.input(|input| input.focused);
 	let focused = ui.memory(|memory| memory.has_focus(edit_id));
 	if focused {
 		field_input::consume_tab(ui);
 	}
 	let events = ui.input(|input| input.events.clone());
 	let is_mac = ui.ctx().os() == OperatingSystem::Mac;
-	let steps = keyboard_steps(if focused { &events } else { &[] }, is_mac);
+	// A final commit and window blur can arrive together. Keep edits that preceded the blur.
+	let end = if window_focused {
+		events.len()
+	} else {
+		events.iter().rposition(|event| matches!(event, Event::WindowFocused(false))).unwrap_or_default()
+	};
+	let steps = keyboard_steps(if focused { &events[..end] } else { &[] }, is_mac);
 
 	let mut changed = false;
 	for step in steps {
@@ -152,12 +196,19 @@ pub(super) fn show_text_input(ui: &mut Ui, cx: &mut Cx, id: Id, style: &Document
 					ui.memory_mut(|memory| memory.request_focus(edit_id));
 				}
 				ui.input_mut(|input| input.events = edits);
-				changed |= edit_text(ui, id, edit_id, &mut state.text);
+				if edit_text(ui, id, edit_id, &mut state.text) {
+					state.preedit = None;
+					changed = true;
+				}
 
 				laid_out = lay_out(&mut state, textbox);
 				state.selection = synced_selection(ui, edit_id, &laid_out, state.selection);
 			}
+			KeyboardStep::Preedit(text, active) => {
+				state.preedit = (!text.is_empty()).then(|| Preedit::new(&state, textbox, &text, active));
+			}
 			KeyboardStep::Move(key, modifiers) => {
+				state.preedit = None;
 				state.selection = moved_selection(&laid_out.layout, state.selection, key, modifiers);
 				store_selection(ui, edit_id, &laid_out.text, &state.selection);
 			}
@@ -173,8 +224,14 @@ pub(super) fn show_text_input(ui: &mut Ui, cx: &mut Cx, id: Id, style: &Document
 	};
 	let pressed = drawable && select_with_pointer(ui, id, edit_id, &input, screen_bounds(to_screen, size).intersect(viewport), &laid_out, &mut state);
 
-	let has_focus = ui.memory(|memory| memory.has_focus(edit_id));
-	field_input::report_selection(ui.ctx(), Some(character_range(&state.text, &state.selection)).filter(|_| has_focus), &state.text);
+	let has_focus = window_focused && ui.memory(|memory| memory.has_focus(edit_id));
+	if pressed || !has_focus {
+		state.preedit = None;
+	}
+	if has_focus && state.preedit.is_none() {
+		field_input::report_selection(ui.ctx(), Some(character_range(&state.text, &state.selection)), &state.text);
+		field_input::text_editing::keep_caret_moves_out_of_undo(ui, edit_id, &state.text);
+	}
 	if changed || pressed || state.selection != selection_before {
 		state.caret_shown_at = ui.input(|input| input.time);
 	}
@@ -182,7 +239,9 @@ pub(super) fn show_text_input(ui: &mut Ui, cx: &mut Cx, id: Id, style: &Document
 	if drawable {
 		let painter = ui.painter().with_clip_rect(viewport);
 
-		if has_focus && !state.selection.is_collapsed() {
+		if let Some(preedit) = &state.preedit {
+			laid_out = preedit.laid_out.clone();
+		} else if has_focus && !state.selection.is_collapsed() {
 			let selected = state.selection.geometry(&laid_out.layout).into_iter();
 			let selected = selected.filter(|(_, line)| laid_out.shows_line(*line)).map(|(bounds, _)| bounds);
 			painter.add(Shape::mesh(transformed_boxes(selected, to_screen, style.text_selection)));
@@ -192,21 +251,26 @@ pub(super) fn show_text_input(ui: &mut Ui, cx: &mut Cx, id: Id, style: &Document
 			painter.image(texture.id(), rect, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
 		}
 
-		if has_focus && ui.input(|input| input.focused) && state.selection.is_collapsed() {
-			let caret = state.selection.focus().geometry(&laid_out.layout, 0.);
-			let ends = [caret.y0, caret.y1].map(|y| transform_point(to_screen, Point::new(caret.x0, y)));
-			let caret_rect = Rect::from_two_pos(ends[0], ends[1]).expand(style.text_caret_width);
-			let in_view = viewport.intersects(caret_rect);
-			if in_view && laid_out.shows_caret(&caret) && caret_blinks_on(ui, state.caret_shown_at) {
-				painter.line_segment(ends, Stroke::new(style.text_caret_width, color));
+		if let Some(preedit) = &state.preedit {
+			for (range, width) in [(preedit.composed, 1.), (preedit.active, 2.)] {
+				for (bounds, line) in range.geometry(&laid_out.layout) {
+					if laid_out.shows_line(line) {
+						let ends = [bounds.x0, bounds.x1].map(|x| transform_point(to_screen, Point::new(x, bounds.y1)));
+						painter.line_segment(ends, Stroke::new(width, color));
+					}
+				}
 			}
 		}
 
 		if has_focus {
-			let caret = state.selection.focus().geometry(&laid_out.layout, 0.);
+			let selection = state.preedit.as_ref().map_or(state.selection, |preedit| preedit.active);
+			let caret = selection.focus().geometry(&laid_out.layout, 0.);
 			let ends = [caret.y0, caret.y1].map(|y| transform_point(to_screen, Point::new(caret.x0, y)));
 			let cursor_rect = Rect::from_two_pos(ends[0], ends[1]).expand(style.text_caret_width).intersect(viewport);
-			let box_rect = screen_bounds(to_screen, size).intersect(viewport);
+			if selection.is_collapsed() && cursor_rect.is_positive() && laid_out.shows_caret(&caret) && caret_blinks_on(ui, state.caret_shown_at) {
+				painter.line_segment(ends, Stroke::new(style.text_caret_width, color));
+			}
+			let box_rect = screen_bounds(to_screen, laid_out.size()).intersect(viewport);
 			ui.ctx().output_mut(|output| {
 				output.ime = Some(egui::output::IMEOutput {
 					purpose: egui::IMEPurpose::Normal,
@@ -314,6 +378,7 @@ fn store_selection(ui: &Ui, edit_id: Id, text: &str, selection: &Selection) {
 enum KeyboardStep {
 	/// Events for egui's widget to edit the text by.
 	Edit(Vec<Event>),
+	Preedit(String, Option<Range<usize>>),
 	Move(Key, Modifiers),
 }
 
@@ -321,6 +386,10 @@ enum KeyboardStep {
 fn keyboard_steps(events: &[Event], is_mac: bool) -> Vec<KeyboardStep> {
 	let mut steps = vec![KeyboardStep::Edit(Vec::new())];
 	for event in events {
+		if let Event::Ime(ImeEvent::Preedit { text, active_range_chars }) = event {
+			steps.push(KeyboardStep::Preedit(text.clone(), active_range_chars.clone()));
+			continue;
+		}
 		if let Event::Key { key, pressed: true, modifiers, .. } = event
 			&& let Some((key, modifiers)) = caret_movement(*key, *modifiers, is_mac)
 		{
@@ -569,6 +638,10 @@ mod tests {
 		ctx: Context,
 		stores: Stores,
 		commands: Vec<Message>,
+		panel: Option<String>,
+		ime_rect: Option<Rect>,
+		underlines: Vec<f32>,
+		blocked: bool,
 	}
 
 	impl Editing {
@@ -581,7 +654,15 @@ mod tests {
 			let mut stores = Stores::default();
 			stores.document.editable_textbox = Some(textbox);
 
-			let mut editing = Self { ctx, stores, commands: Vec::new() };
+			let mut editing = Self {
+				ctx,
+				stores,
+				commands: Vec::new(),
+				panel: None,
+				ime_rect: None,
+				underlines: Vec::new(),
+				blocked: false,
+			};
 			editing.pass(Vec::new());
 			editing.pass(Vec::new());
 			editing
@@ -589,8 +670,17 @@ mod tests {
 
 		/// Returns whether the font atlas was updated.
 		fn pass(&mut self, events: Vec<Event>) -> bool {
-			let input = egui::RawInput { events, ..Default::default() };
+			let focused = !events.contains(&Event::WindowFocused(false));
+			let input = egui::RawInput {
+				events,
+				focused,
+				..Default::default()
+			};
 			let mut output = self.ctx.run_ui(input, |ui| {
+				self.blocked = crate::components::workflow::input_blocked(ui);
+				if let Some(panel) = &mut self.panel {
+					ui.add(TextEdit::singleline(panel).id(Id::unique("panel-name")));
+				}
 				let mut cx = Cx {
 					stores: &mut self.stores,
 					commands: &mut self.commands,
@@ -599,6 +689,15 @@ mod tests {
 				let style: DocumentStyle = theme::style(ui, &Classes::default(), WidgetState::Noninteractive);
 				show_text_input(&mut ui.new_child(UiBuilder::new().max_rect(VIEWPORT)), &mut cx, Id::unique("document"), &style);
 			});
+			self.ime_rect = output.platform_output.ime.map(|ime| ime.cursor_rect);
+			self.underlines = output
+				.shapes
+				.iter()
+				.filter_map(|shape| match shape.shape {
+					Shape::LineSegment { points, stroke } if points[0].y == points[1].y => Some(stroke.width),
+					_ => None,
+				})
+				.collect();
 			let updates_atlas = output.textures_delta.set.iter().any(|(id, _)| *id == egui::TextureId::default());
 			output.textures_delta.clear();
 			updates_atlas
@@ -616,6 +715,10 @@ mod tests {
 			let edit_id = Id::unique("document").with("text-tool-input").with("edit");
 			let range = TextEdit::load_state(&self.ctx, edit_id)?.cursor.char_range()?;
 			Some((range.primary.index.0, range.secondary.index.0))
+		}
+
+		fn text(&self) -> String {
+			editor::frame(&self.ctx, |frame| frame.text_tool_input.as_ref().unwrap().text.clone())
 		}
 
 		fn width(&self) -> f32 {
@@ -735,46 +838,122 @@ mod tests {
 		}
 	}
 
+	fn preedit(text: &str, active_range_chars: Option<Range<usize>>) -> Event {
+		Event::Ime(ImeEvent::Preedit {
+			text: text.into(),
+			active_range_chars,
+		})
+	}
+
+	fn command(code: Key) -> Event {
+		let mut event = key(code);
+		if let Event::Key { modifiers, .. } = &mut event {
+			*modifiers = Modifiers::CTRL | Modifiers::COMMAND;
+		}
+		event
+	}
+
 	#[test]
-	fn ime_preedit_and_commit_update_canvas_text_and_publish_ime_cursor_area() {
-		let mut editing = Editing::new(textbox("", [1., 0., 0., 1., 100., 100.]));
-		let mut ime_output = None;
-		let run = |editing: &mut Editing, events: Vec<Event>, ime_output: &mut Option<egui::output::IMEOutput>| {
-			let raw = egui::RawInput {
-				screen_rect: Some(VIEWPORT),
-				events,
-				focused: true,
-				..Default::default()
-			};
-			let mut out = editing.ctx.run_ui(raw, |ui| {
-				let style: DocumentStyle = crate::theme::style(ui, &egui::class::Classes::default(), egui::widget_style::WidgetState::Noninteractive);
-				let mut cx = Cx {
-					stores: &mut editing.stores,
-					commands: &mut editing.commands,
-				};
-				show_text_input(&mut ui.new_child(UiBuilder::new().max_rect(VIEWPORT)), &mut cx, Id::unique("doc"), &style);
-			});
-			*ime_output = out.platform_output.ime;
-			out.textures_delta.clear();
-		};
+	fn preedit_moves_the_candidate_anchor_but_only_commit_replaces_the_selection() {
+		let mut editing = Editing::new(textbox("旧字", [1., 0., 0., 1., 100., 100.]));
+		assert_eq!(editing.selection(), Some((2, 0)));
+		editing.pass(vec![preedit("中wen", Some(0..1))]);
+		let first = editing.ime_rect.unwrap();
+		assert_eq!(editing.underlines, [1., 2.]);
+		assert_eq!(editing.text(), "旧字");
+		assert!(editor::frame(&editing.ctx, |frame| frame.text_field_selection.is_none()));
+		editing.pass(vec![preedit("中wen", Some(1..4))]);
+		assert!(editing.ime_rect.unwrap().left() > first.left());
+		assert!(editing.commands.is_empty());
 
-		// First frame focuses the textbox and publishes an IME cursor area.
-		run(&mut editing, Vec::new(), &mut ime_output);
-		assert!(ime_output.is_some(), "focused canvas text box must publish IME cursor area");
+		editing.pass(vec![preedit("", None)]);
+		assert_eq!(editing.selection(), Some((2, 0)));
+		assert_eq!(editing.text(), "旧字");
+		assert!(editing.underlines.is_empty());
+		assert!(editing.commands.is_empty());
+		editing.pass(vec![preedit("zhong", None), Event::Ime(ImeEvent::Commit("画布中文".into()))]);
+		assert_eq!(editing.text(), "画布中文");
+		assert_eq!(editing.selection(), Some((4, 4)));
+		assert_eq!(editing.commands, [Message::from(EditorCommand::UpdateBounds { new_text: "画布中文".into() })]);
+		editing.pass(vec![command(Key::Z)]);
+		assert_eq!(editing.text(), "旧字");
+	}
 
-		// IME preedit + commit inserts Chinese text into the canvas text box.
-		run(
-			&mut editing,
-			vec![
-				Event::Ime(egui::ImeEvent::Preedit {
-					text: "zhong".to_string(),
-					active_range_chars: Some(0..5),
-				}),
-				Event::Ime(egui::ImeEvent::Commit("画布中文".to_string())),
-			],
-			&mut ime_output,
+	#[test]
+	fn switching_layers_resets_undo_and_moving_the_caret_is_not_an_edit() {
+		let mut editing = Editing::new(textbox("old", [1., 0., 0., 1., 100., 100.]));
+		editing.pass(vec![Event::Text("first".into())]);
+		let layer = editing.stores.document.editable_textbox.as_mut().unwrap();
+		layer.text = "第二层".into();
+		layer.generation += 1;
+		editing.pass(vec![]);
+		editing.pass(vec![command(Key::Z)]);
+		assert_eq!(editing.text(), "第二层");
+		editing.pass(vec![Event::Text("abc".into())]);
+		editing.pass(vec![key(Key::ArrowLeft)]);
+		editing.pass(vec![command(Key::Z)]);
+		assert_eq!(editing.text(), "第二层");
+	}
+
+	#[test]
+	fn a_panel_owns_its_ime_and_shortcuts_until_focus_returns_to_the_canvas() {
+		let mut editing = Editing::new(textbox("Lake", [1., 0., 0., 1., 100., 100.]));
+		let panel = Id::unique("panel-name");
+		editing.panel = Some(String::new());
+		editing.pass(vec![preedit("hu", None)]);
+		editing.ctx.memory_mut(|memory| memory.request_focus(panel));
+		editing.pass(vec![preedit("mian", None)]);
+		assert!(editing.ctx.memory(|memory| memory.has_focus(panel)));
+		assert!(editing.ime_rect.unwrap().top() < VIEWPORT.top());
+		editing.stores.document.editable_textbox.as_mut().unwrap().generation += 1;
+		editing.pass(vec![Event::Ime(ImeEvent::Commit("面板".into()))]);
+		assert_eq!(editing.panel.as_deref(), Some("面板"));
+		assert_eq!(editing.text(), "Lake");
+		assert!(editing.blocked);
+
+		let point = VIEWPORT.min + vec2(101., 110.);
+		editing.pass(vec![Event::PointerMoved(point)]);
+		editing.pass(vec![button(point, true)]);
+		editing.pass(vec![button(point, false)]);
+		assert!(editing.ime_rect.unwrap().top() > VIEWPORT.top());
+		for key_code in [Key::F5, Key::F6, Key::F7, Key::F8, Key::F9] {
+			let mut event = key(key_code);
+			editing.pass(vec![event.clone()]);
+			assert!(editing.blocked);
+			if let Event::Key { modifiers, .. } = &mut event {
+				*modifiers = Modifiers::SHIFT;
+			}
+			editing.pass(vec![event]);
+			assert!(editing.blocked);
+		}
+		editing.pass(vec![preedit("hua", None)]);
+		editing.pass(vec![Event::Ime(ImeEvent::Commit("画".into()))]);
+		assert_eq!(editing.text(), "画Lake");
+		assert_eq!(editing.panel.as_deref(), Some("面板"));
+	}
+
+	#[test]
+	fn a_commit_just_before_blur_is_kept_and_late_input_is_ignored() {
+		let mut editing = Editing::new(textbox("old", [1., 0., 0., 1., 100., 100.]));
+		editing.pass(vec![preedit("zi", None)]);
+		editing.pass(vec![Event::Ime(ImeEvent::Commit("字".into())), Event::WindowFocused(false), Event::Text("late".into())]);
+		assert_eq!(editing.text(), "字");
+		assert!(editing.ime_rect.is_none());
+	}
+
+	#[test]
+	fn a_window_blur_cancels_preedit_before_the_editor_finishes_text() {
+		let mut editing = Editing::new(textbox("原文", [1., 0., 0., 1., 100., 100.]));
+		editing.pass(vec![preedit("yuan", None)]);
+		editing.stores.document.editable_textbox.as_mut().unwrap().commit_requested = true;
+		editing.pass(vec![Event::WindowFocused(false), preedit("", None)]);
+		assert!(editing.ime_rect.is_none());
+		assert_eq!(
+			editing.commands,
+			[Message::from(EditorCommand::OnChangeText {
+				new_text: "原文".into(),
+				is_left_or_right_click: false
+			})]
 		);
-		let current_text = editor::frame(&editing.ctx, |frame| frame.text_tool_input.as_ref().map(|input| input.text.clone()));
-		assert_eq!(current_text.as_deref(), Some("画布中文"));
 	}
 }

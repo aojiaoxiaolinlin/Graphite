@@ -208,7 +208,7 @@ impl InputTranslator {
 				// While an IME preedit composition is active, or for keys consumed by an IME
 				// (`NamedKey::Process`) or Windows Alt-code entry, do not route raw keys to
 				// editor shortcuts or inject duplicate Text events into egui.
-				if self.ime_composing || key == Key::Named(NamedKey::Process) || (down && alt_code_digit) {
+				if self.ime_composing || key == Key::Named(NamedKey::Process) || (down && alt_code_digit) || (was_ime_key && repeat) {
 					if down {
 						self.ime_keys.push(physical_key);
 					}
@@ -889,7 +889,12 @@ mod tests {
 		// Committing ends composition; releasing a key that was pressed during composition stays suppressed.
 		translator.translate(InputEvent::ime(ImeAction::Commit("动画".to_string())).build(), 1.0);
 		assert!(!translator.is_ime_composing());
-		assert!(translator.translate(fn_key(KeyCode::F5, NamedKey::F5, KeyAction::Release, false), 1.0).is_none());
+		// Auto-repeat still belongs to the press consumed by the IME, even after commit.
+		for action in [KeyAction::Repeat, KeyAction::Release] {
+			assert!(translator.translate(fn_key(KeyCode::F5, NamedKey::F5, action, false), 1.0).is_none());
+			assert!(translator.translate(fn_key(KeyCode::F6, NamedKey::F6, action, true), 1.0).is_none());
+		}
+		assert!(translator.events.iter().all(|event| !matches!(event, Event::Key { .. })));
 
 		// Fresh F5 and Shift+F6 presses work again after composition ends.
 		translator.events.clear();

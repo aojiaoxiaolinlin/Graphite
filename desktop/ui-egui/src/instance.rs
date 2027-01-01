@@ -380,6 +380,14 @@ fn window_area(area: Rect, scale: f32) -> WindowArea {
 
 fn take_events(events: &mut Vec<egui::Event>, tab_moves_focus: bool, tab_moves_through_menu: bool) -> Vec<egui::Event> {
 	let mut events = std::mem::take(events);
+	// Feed both single-line fields and the canvas one line break per clipboard newline.
+	for event in &mut events {
+		if let egui::Event::Paste(text) = event
+			&& text.contains('\r')
+		{
+			*text = text.replace("\r\n", "\n").replace('\r', "\n");
+		}
+	}
 	if tab_moves_focus {
 		return events;
 	}
@@ -404,6 +412,25 @@ fn take_events(events: &mut Vec<egui::Event>, tab_moves_focus: bool, tab_moves_t
 mod tests {
 	use super::*;
 	use std::sync::mpsc::channel;
+
+	#[test]
+	fn clipboard_line_endings_are_normalized_before_focus_routing() {
+		for focused in [false, true] {
+			let mut events = vec![egui::Event::Paste("甲\r\n乙\r丙\n".into()), egui::Event::Text("\r".into())];
+			assert_eq!(take_events(&mut events, focused, false), [egui::Event::Paste("甲\n乙\n丙\n".into()), egui::Event::Text("\r".into())]);
+		}
+	}
+
+	#[test]
+	fn ime_cursor_area_is_scaled_once_in_window_coordinates() {
+		let caret = Rect::from_min_size(pos2(132., 84.), vec2(2., 20.));
+		for scale in [1., 1.25, 1.5, 2.] {
+			let area = window_area(caret, scale);
+			let factor = f64::from(scale);
+			assert_eq!(area.position, PhysicalPosition::new(132. * factor, 84. * factor));
+			assert_eq!(area.size, PhysicalSize::new(2. * factor, 20. * factor));
+		}
+	}
 
 	#[test]
 	fn tab_steps_through_an_open_menu_and_is_otherwise_kept_from_moving_the_focus() {
