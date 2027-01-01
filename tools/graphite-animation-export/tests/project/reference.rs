@@ -21,7 +21,15 @@ pub struct Pose {
 	pub slots: Vec<Slot>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuthoredPose {
+	pub actor: String,
+	pub tick: u32,
+	pub tip: [f64; 2],
+	pub slots: Vec<Slot>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Slot {
 	pub id: String,
 	pub attachment: Option<String>,

@@ -1,8 +1,16 @@
-// Replay the Bevy mesh capture through desktop OpenGL on a headless EGL surface.
+// Replay the Bevy mesh capture through desktop OpenGL on an offscreen surface.
 // No window system, VSYNC, disk access or pixel readback in the timed region.
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <GL/gl.h>
+#include <GL/glext.h>
+#else
 #define GL_GLEXT_PROTOTYPES
 #include <EGL/egl.h>
 #include <GL/gl.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -23,6 +31,25 @@ using Frame = std::vector<Mesh>;
 static void check(bool ok, const char* message) {
 	if (!ok) throw std::runtime_error(message);
 }
+
+#ifdef _WIN32
+// opengl32 exports 1.1. Resolve the remaining entry points on the active ICD.
+static PFNGLGENQUERIESPROC glGenQueries;
+static PFNGLBEGINQUERYPROC glBeginQuery;
+static PFNGLENDQUERYPROC glEndQuery;
+static PFNGLGETQUERYOBJECTUI64VPROC glGetQueryObjectui64v;
+static PFNGLDELETEQUERIESPROC glDeleteQueries;
+static PFNGLGETQUERYIVPROC glGetQueryiv;
+static PFNGLGENBUFFERSPROC glGenBuffers;
+static PFNGLBINDBUFFERPROC glBindBuffer;
+static PFNGLBUFFERDATAPROC glBufferData;
+static PFNGLDELETEBUFFERSPROC glDeleteBuffers;
+
+template<typename T> static void load(T& function, const char* name) {
+	function = reinterpret_cast<T>(wglGetProcAddress(name));
+	check(function != nullptr, name);
+}
+#endif
 
 static Buffer read_buffer(std::ifstream& input) {
 	uint32_t bytes;
@@ -88,6 +115,32 @@ static void replay(const char* file, const char* scene, int actors, int frames, 
 
 int main(int argc, char** argv) try {
 	check(argc == 4, "expected mesh-1.bin, mesh-2.bin and run-swing.bin");
+#ifdef _WIN32
+	// A hidden popup has an undecorated client area the size of the capture.
+	auto window = CreateWindowA("STATIC", "", WS_POPUP, 0, 0, width, height, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+	check(window, "hidden WGL window failed");
+	auto dc = GetDC(window);
+	PIXELFORMATDESCRIPTOR format{};
+	format.nSize = sizeof(format);
+	format.nVersion = 1;
+	format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+	format.iPixelType = PFD_TYPE_RGBA;
+	format.cColorBits = 32;
+	format.cAlphaBits = 8;
+	check(SetPixelFormat(dc, ChoosePixelFormat(dc, &format), &format), "no WGL RGBA back buffer");
+	auto context = wglCreateContext(dc);
+	check(context && wglMakeCurrent(dc, context), "WGL context failed");
+	load(glGenQueries, "glGenQueries");
+	load(glBeginQuery, "glBeginQuery");
+	load(glEndQuery, "glEndQuery");
+	load(glGetQueryObjectui64v, "glGetQueryObjectui64v");
+	load(glDeleteQueries, "glDeleteQueries");
+	load(glGetQueryiv, "glGetQueryiv");
+	load(glGenBuffers, "glGenBuffers");
+	load(glBindBuffer, "glBindBuffer");
+	load(glBufferData, "glBufferData");
+	load(glDeleteBuffers, "glDeleteBuffers");
+#else
 	auto display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 	check(eglInitialize(display, nullptr, nullptr) && eglBindAPI(EGL_OPENGL_API), "EGL desktop OpenGL required");
 	EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
@@ -99,6 +152,7 @@ int main(int argc, char** argv) try {
 	auto surface = eglCreatePbufferSurface(display, config, size);
 	auto context = eglCreateContext(display, config, EGL_NO_CONTEXT, nullptr);
 	check(surface && context && eglMakeCurrent(display, surface, surface, context), "EGL context failed");
+#endif
 	std::string renderer(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
 	std::printf("%s, %s\n", renderer.c_str(), glGetString(GL_VERSION));
 	for (auto cpu : {"llvmpipe", "softpipe", "Software Rasterizer", "SwiftShader", "Microsoft Basic Render"}) {
@@ -121,10 +175,17 @@ int main(int argc, char** argv) try {
 	replay(argv[2], "swing", 2, 5);
 	replay(argv[3], "run+swing", 2, 6, true);
 	glDeleteBuffers(2, buffers);
+#ifdef _WIN32
+	wglMakeCurrent(nullptr, nullptr);
+	wglDeleteContext(context);
+	ReleaseDC(window, dc);
+	DestroyWindow(window);
+#else
 	eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglDestroyContext(display, context);
 	eglDestroySurface(display, surface);
 	eglTerminate(display);
+#endif
 } catch (const std::exception& error) {
 	std::fprintf(stderr, "%s\n", error.what());
 	return 1;

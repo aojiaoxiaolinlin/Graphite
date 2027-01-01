@@ -1090,3 +1090,96 @@ cargo test --locked -p graphene-std --lib
 - `path-bool-nodes`：**29 通过 / 0 失败 / 0 警告**（含原有 9 项 + 上游 `intersection_points` 10 项 + `planar_cells` 4 项 + 同构基准对照 6 项）。
 - `graphene-std`（`--lib`）：**27 通过 / 0 失败 / 0 警告**。
 
+## 第九阶段
+
+### AOJIAO-59 · Windows 空白画布跨端验收
+
+2027-01-01，在 `develop@351be76eb` 上用默认 egui 构建。三工作区 **2,633 项通过，0 失败，0 编译警告**。空白工程按 24 fps 回放 12 帧，两实例共 24 组姿势、64 条可见轮廓。最大轮廓误差 **0.00003662 px**，剑尖挂点最大误差 **0.00003662 px**。
+
+| 合入 develop | 交付与验收范围 |
+| --- | --- |
+| PR #52 · `f0d2f3574` | 对照上游 #5315，融合交点查询、自适应容差和局部原点面积计算，保留共边与独立填色。上文记录了 8 类几何对照。 |
+| PR #53 · `297796d20` | 创作消息、文档版本锁、单步撤销事务与面板增量快照。 |
+| PR #54 · `643016ac1` | 视口连续建骨、静止姿势、双骨 IK、命名和曲面挂点。 |
+| PR #55 · `7e9c571a7` | 距离权重、自动网格、控制点与网格权重微调、图层和插槽绑定。 |
+| PR #56 · `95757d568` | Windows 回环 IPC、动态端口发现、主线程栈预留。 |
+| PR #57 · `ab8fc2ab2` | 结合上游 #5314 修复 Windows 输入法组合取消、修饰键、合成键与小键盘事件。 |
+| PR #58 · `d7d00b517` | 选中图层转元件、放置与复制实例、新建片段、插槽曝光与标记编辑。 |
+| PR #59 · `351be76eb` | 评估上游 #5333，修复画布中文预编辑、取消保选区、跨层撤销、面板焦点与快捷键抑制，补齐 CEF 消息兼容。 |
+
+#### 从空白工程到逐帧回放
+
+[空白工程用例](tools/graphite-animation-export/tests/project/blank.rs)新建空文档，在闭合袖形上画穿越线，核对两个交点、两个面和一条共享边界。按面 ID 分别填红、蓝两色，取切割结果的路径和填色创建两个可选图层，选中后转为共享元件，复制第二个实例并沿 X 平移 48 个设计单位。实窗 IPC 第 7 步另在同一图层检查共享锚点拖动、独立填色及重开后的可编辑性，两次共边间隙均为 0。
+
+[视口测试](desktop/ui-egui/src/components/panels/workbench/authoring/viewport.rs)通过 egui 建骨工具的按下与释放生成四个关节和剑尖放置操作。`--desktop` 将本轮生成的操作传入空白工程，每次以当前文档版本派发给编辑器。根骨 → 上臂 → 前臂 → 手腕依次连接，双骨 IK 目标为 (10, 2)。给两个面自动绑皮，从权重画布取肘部共边的控制点和网格顶点，两侧权重均调为 0.4 / 0.6。每个姿势检查共边两端距离小于 1e-12 个设计单位。
+
+创建 12,000 tick 的挥剑片段，选中剑身绑定手腕插槽，曝光为 [2000, 10000)，在 6000 tick 写入 `sword_pass`。记录根骨旋转关键帧，调整三次贝塞尔手柄。共享剑身平移后两实例右边界从 14 / 62 变为 16 / 64。检查每次创作事务的单步撤销和重做、两实例边界联动，以及 GDD、JSON 重开后的动画数据与逐帧姿势。由重开工程直出 G2DA v1。12 张 512 × 512 PNG 解码后共 3,145,728 个像素的 RGBA 和 12 份 SVG 字节均与独立 `animation-render` 相同。
+
+按 9.6 px / 设计单位，比较编辑器采样、独立播放器和无头 Bevy 实际网格。沿每段曲线分 864 步，取三端两两双向轮廓距离的最大值。剑尖用编辑器关节、播放器世界坐标和 Bevy 跟随实体的位置两两核对，每项严格小于 0.5 px。[轮廓算法](animation-bevy/examples/acceptance/outline.rs) · [挂点与回放](animation-bevy/examples/acceptance/main.rs)
+
+| 场景 | 姿势 / 可见轮廓 | 轮廓最大误差（px） | 剑尖最大误差（px） | 行为检查 |
+| --- | ---: | ---: | ---: | --- |
+| 空白工程 | 24 / 64 | 0.00003662 | 0.00003662 | 两实例的曝光切换、IK 变形触发静止网格重细分，同片段标记只发一次 |
+| `swing` | 30 / 312 | 0.231492 | 0.00003025 | 网格复用 12 次，翻转回退 6 次 |
+| `run+swing` | 12 / 72 | 0.117750 | 0.00003507 | 换装 6/6，跨圈标记 4/4，暂停和定位零重复 |
+
+#### 回归与复现
+
+| 工作区 | 通过数 | 去重口径 |
+| --- | ---: | --- |
+| 主工作区 | 2,570 | `graphite-desktop` 55、`graphite-desktop-wrapper` 4、`graphite-editor` 1,342、`graphite-animation-export` 27、`graphite-mcp` 9、`graphite-desktop-ui-egui --lib` 685、`graphite-desktop-ui-types` 2、`document-format` 114、`vector-types` 332 |
+| `animation-runtime` | 50 | 锁定依赖树中 0 个 Bevy 包。100 实例预热后 `SampleScratch` / `sample_into` 稳态分配 0 次、0 B，数值与独立采样相同 |
+| `animation-bevy` | 13 | 挂点跟随、分层混合与过渡、跨圈标记、网格与姿势复用 |
+
+按工作区、测试目标和用例各计一次。编辑器原有 2 个单测及 5 个文档示例标记为忽略。集成脚本的重复测试、Python 端到端脚本和示例回放均另计。自由绘制测试改用浮点类型的关联常量，消除测试预导入模块导致的两条弃用警告。
+
+Windows 11 家庭版 10.0.26300，i5-13600KF，RTX 4080，NVIDIA 621.01，OpenGL 4.6，Rust / Cargo 1.99.0（x86_64-pc-windows-msvc），Python 3.12.4，MinGW g++ 15.2.0。默认桌面依赖树包含 egui，CEF 包数为 0。离屏探针在 Windows 用隐藏 WGL 窗口回放单角色、双角色与换装网格，检查角色区域像素及换装变化。其他平台沿用 EGL。并发复跑时部分独立导出进程和工程测试曾停滞，脚本在 Windows 默认串行运行编辑器与导出测试，保留 Cargo 并行构建。
+
+无头 MCP 通过，用时 2.24 s。Windows 实窗 IPC 第 1–8 步用时 25.19 s，重启时端点发现超时一次，脚本自动重试成功。核对并发写入保护、中文工作区、IK 拖拽和曲线撤销。第 1/48 帧后取消，清理后在原目录以 24000/1001 fps 重试。批次清单和两片段 6/6 份 SVG 一致，包含 `scene` 的 F3/8/13/18 和 `11/101` 的 F11/13。另核对 F11–14 的 PNG RGBA 与 SVG，均逐帧一致。
+
+从仓库根目录在 PowerShell 执行。先按 [CI 的桌面资源步骤](.github/workflows/check.yml)核对 SHA-256 并解压字体与图标，本轮使用 CI 的第三方许可测试占位文件。将 g++ 放在 PATH，或用 `CXX` 指定编译器。三个 Cargo 输出目录和 TEMP、TMP、TMPDIR 均在本任务 D 盘目录内。
+
+```powershell
+$cache = 'D:\graphite_target\p9-win-accept'
+New-Item -ItemType Directory -Force -Path "$cache\tmp" | Out-Null
+$env:TEMP = $env:TMP = $env:TMPDIR = "$cache\tmp"
+$env:CARGO_PROFILE_DEV_DEBUG = $env:CARGO_PROFILE_DEV_OPT_LEVEL = '0'
+$env:PYTHONUTF8 = '1'
+$env:ANIMATION_RUNTIME_TARGET = "$cache\runtime"
+$env:ANIMATION_BEVY_TARGET = "$cache\bevy"
+$env:ANIMATION_RENDER_BIN = "$cache\runtime\debug\animation-render.exe"
+$env:CARGO_TARGET_DIR = $env:ANIMATION_RUNTIME_TARGET
+Push-Location animation-runtime
+cargo test --locked --workspace
+cargo build --locked -p animation-render
+Pop-Location
+$env:CARGO_TARGET_DIR = $env:ANIMATION_BEVY_TARGET
+Push-Location animation-bevy
+cargo test --locked --workspace
+Pop-Location
+$env:CARGO_TARGET_DIR = "$cache\main"
+cargo build --locked -p graphite-desktop -p graphite-mcp
+cargo tree --locked -p graphite-desktop --prefix none | Select-String '^(graphite-desktop-ui-|cef|libcef)'
+cargo test --locked -p graphite-desktop -p graphite-desktop-wrapper -p graphite-editor -p graphite-mcp -p graphite-desktop-ui-types -p document-format -p vector-types -p graphite-animation-export
+cargo test --locked -p graphite-desktop-ui-egui --lib
+python -B tools/graphite-mcp/tests/e2e_mcp.py --output "$cache\e2e_mcp"
+python -B tools/graphite-mcp/tests/e2e_desktop_ipc.py --output "$cache\e2e_desktop_ipc"
+python -B animation-bevy/acceptance.py --desktop
+```
+
+实窗脚本在批次中自动对照 `scene` 的四帧。用同一资产补核 `11/101` 的两帧。
+
+```powershell
+$ipc = "$cache\e2e_desktop_ipc"
+foreach ($frame in 11,13) {
+ $tick = $frame * 1001
+ $end = $tick + 1
+ $out = Join-Path $ipc "actor-$tick"
+ & $env:ANIMATION_RENDER_BIN "$ipc/workbench_seq.g2da" '11/101' $out --start $tick --end $end --format svg
+ if ($LASTEXITCODE) {exit $LASTEXITCODE}
+ $expected = (Get-FileHash -LiteralPath "$out/frame-000000.svg").Hash
+ $actual = (Get-FileHash -LiteralPath "$ipc/seq_batch/11%2F101/frame-0000$frame.svg").Hash
+ if ($expected -ne $actual) {throw "Mismatch at $tick"}
+ Write-Output "F$frame $tick $expected"
+}
+```

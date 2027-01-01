@@ -29,7 +29,7 @@ impl Studio {
 					.with_wake(move || editor_wake.notify_one())
 					.with_environment(Environment {
 						platform: Platform::Desktop,
-						host: Host::Linux,
+						host: if cfg!(windows) { Host::Windows } else { Host::Linux },
 						url: "https://editor.graphite.art/",
 					})
 					.with_resource_storage(Arc::new(HashMapResourceStorage::new()))

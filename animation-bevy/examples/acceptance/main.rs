@@ -131,9 +131,10 @@ impl Results {
 		let flame = sword.transform("flame").unwrap().local.rotation;
 		assert!((flame - sample.flame).abs() < 1e-6);
 		assert_eq!(state.poses[path].transforms["flame"].local.rotation, flame);
-		let editor = DVec2::from(sample.tip);
-		let player = sword.transform("tip").unwrap().world.translation;
-		let bevy = actor.point(world);
+		self.check_tip(sample.tip.into(), sword.transform("tip").unwrap().world.translation, actor.point(world));
+	}
+
+	fn check_tip(&mut self, editor: DVec2, player: DVec2, bevy: DVec2) {
 		for (max, error) in self.tips.iter_mut().zip([editor.distance(player), editor.distance(bevy), player.distance(bevy)]) {
 			let px = error * SCALE;
 			assert!(px < 0.5);
@@ -370,8 +371,72 @@ fn verify_run_swing(directory: &std::path::Path) {
 	staggered_markers(&mut app, &actors, &samples, asset.player());
 }
 
+fn verify_blank(directory: &std::path::Path) {
+	let poses: Vec<reference::AuthoredPose> = serde_json::from_slice(&fs::read(directory.join("blank.json")).unwrap()).unwrap();
+	assert_eq!(poses.len(), 24);
+	let asset = CompiledAnimation::from_binary_bytes(&fs::read(directory.join("blank.g2da")).unwrap()).unwrap();
+	assert_eq!(asset.player().asset().version, 1);
+	let mut app = App::new();
+	app.add_plugins((MinimalPlugins, AssetPlugin::default(), AnimationBevyPlugin));
+	let handle = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(asset.clone());
+	let host = AnimationPlayer2d::new(handle, "scene").with_paused(true).with_display_scale(SCALE);
+	let scene = app.world_mut().spawn((host, AnimationPoseState::default(), AnimationMeshSlots::default())).id();
+	let trackers = [0, 1].map(|i| {
+		let tracker = AnimationSocketTracker::transform(scene, [poses[i].actor.clone()], "剑尖");
+		app.world_mut().spawn((tracker, Transform::default())).id()
+	});
+	let mut player = asset.player().instance();
+	player.set_display_scale(SCALE).unwrap();
+	let mut results = Results::default();
+	for (index, pair) in poses.as_chunks::<2>().0.iter().enumerate() {
+		let tick = index as u32 * 1000;
+		app.world_mut().get_mut::<AnimationPlayer2d>(scene).unwrap().seek_tick(tick.into());
+		app.update();
+		let frame = player.sample("scene", tick.into()).unwrap();
+		let world = app.world();
+		let state = world.get::<AnimationPoseState>(scene).unwrap();
+		assert!(state.last_error.is_none(), "{:?}", state.last_error);
+		let bindings = world.get::<AnimationMeshSlots>(scene).unwrap();
+		for (expected, tracker) in pair.iter().zip(trackers) {
+			assert_eq!(expected.tick, tick);
+			let path = [expected.actor.as_str()];
+			let pose = frame.pose(&path).unwrap();
+			assert_eq!(pose.slots().len(), expected.slots.len());
+			for (slot, art) in expected.slots.iter().zip(pose.slots()) {
+				let binding = bindings.get(&path, &slot.id).unwrap();
+				assert_eq!(art.id, slot.id);
+				assert_eq!(art.attachment, slot.attachment.as_deref());
+				assert_eq!(binding.attachment, slot.attachment);
+				assert_eq!(binding.visible, slot.attachment.is_some());
+				if slot.id != "weapon" {
+					// Auto-skin caches only the rest pose. IK bends both halves of the sleeve.
+					assert_eq!(binding.mesh_mode, SlotMeshMode::Retessellated(Some(RetessellationReason::Pose)));
+				}
+				if binding.visible {
+					let mesh = world.resource::<Assets<Mesh>>().get(&binding.mesh).unwrap();
+					results.outline.compare(slot, art, mesh);
+				} else {
+					assert_eq!(binding.triangle_count, 0);
+				}
+			}
+			let tip = world.get::<Transform>(tracker).unwrap().translation;
+			results.check_tip(expected.tip.into(), pose.transform("剑尖").unwrap().world.translation, DVec2::new(tip.x.into(), tip.y.into()));
+		}
+	}
+	let errors = results.outline;
+	assert_eq!(errors.contours, 64);
+	println!(
+		"blank: 12 frames, 24 poses, {} contours at {SCALE} px/unit, max px editor/player, editor/Bevy, player/Bevy",
+		errors.contours
+	);
+	println!("tip {:?}, outline {:?}", results.tips, [errors.editor_player, errors.editor_bevy, errors.player_bevy]);
+}
+
 fn main() {
 	let dir = PathBuf::from(std::env::args_os().nth(1).expect("directory with editor.json and swing.g2da"));
+	if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--blank")) {
+		return verify_blank(&dir);
+	}
 	let samples: Vec<Sample> = serde_json::from_slice(&fs::read(dir.join("editor.json")).unwrap()).unwrap();
 	let bytes = fs::read(dir.join("swing.g2da")).unwrap();
 	measure("Bevy binary load", |_| CompiledAnimation::from_binary_bytes(&bytes).unwrap());
