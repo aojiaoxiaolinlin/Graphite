@@ -91,7 +91,8 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	let viewport = slot(&viewport_row, VIEWPORT);
 
 	editor::frame(ui.ctx(), |frame| frame.viewport = Some(viewport));
-	send_viewport_bounds(ui, cx, id, viewport, viewport.min - slot(&parts, AREA).min - vec2(style.tool.x, 0.));
+	let inset = viewport.min - slot(&parts, AREA).min - vec2(style.tool.x, 0.);
+	send_viewport_bounds(ui, cx, id, viewport, inset);
 
 	let cursor = ruler_cursor_position(ui, id, viewport, graph_open);
 	if let Some(top_ruler) = top_ruler {
@@ -110,6 +111,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	show_loading_overlay(ui, cx, id, viewport);
 	show_render_status(&mut ui.new_child(UiBuilder::new().max_rect(viewport)), cx, graph_open);
 	graph::show(&mut ui.new_child(UiBuilder::new().max_rect(viewport)), cx, id);
+	super::workbench::authoring::canvas(ui, cx, viewport, inset);
 	remote_cursor::show(&mut ui.new_child(UiBuilder::new().max_rect(viewport)), cx);
 }
 
