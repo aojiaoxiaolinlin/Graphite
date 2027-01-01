@@ -497,6 +497,31 @@ fn bent_sleeve_flip_fixture() -> Asset {
 }
 
 #[test]
+fn spawned_surface_matches_its_binding_on_the_first_update() {
+	let mut app = headless_app();
+	let bytes = Binary::encode_with_precision(&geometry_fixture(), Precision::F64).unwrap();
+	let handle = app.world_mut().resource_mut::<Assets<CompiledAnimation>>().add(CompiledAnimation::from_binary_bytes(&bytes).unwrap());
+	// Start on a cached mesh, a replacement attachment and an empty exposure.
+	let actors = [0., 4., 5.].map(|tick| {
+		let player = AnimationPlayer2d::new(handle.clone(), "draw").with_tick(tick).with_paused(true);
+		app.world_mut().spawn((player, AnimationMeshSlots::default())).id()
+	});
+
+	app.update();
+
+	for (actor, expected) in actors.into_iter().zip([Some("ink"), Some("swap"), None]) {
+		let binding = app.world().get::<AnimationMeshSlots>(actor).unwrap().get(&[], "slot").unwrap();
+		let surface = app.world().get::<AnimationSlotSurface>(binding.entity.unwrap()).unwrap();
+		assert_eq!(surface.attachment.as_deref(), expected);
+		assert_eq!(surface.visible, expected.is_some());
+		assert_eq!(surface.visible, binding.visible);
+		assert_eq!(surface.mesh_mode, binding.mesh_mode);
+		assert_eq!(surface.fill_color, binding.fill_color);
+		assert_eq!(surface.stroke_color, binding.stroke_color);
+	}
+}
+
+#[test]
 fn path_attachment_reuses_cache_at_90_deg_and_retessellates_on_120_deg_pose_morph_scale_and_swap() {
 	let mut app = headless_app();
 	let g2da = Binary::encode_with_precision(&geometry_fixture(), Precision::F64).unwrap();
