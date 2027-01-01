@@ -1046,3 +1046,47 @@ SH
 chmod +x "$EDITOR_TARGET/accept-bin/cargo"
 PATH="$EDITOR_TARGET/accept-bin:$PATH" python3 -B animation-bevy/acceptance.py
 ```
+
+## 2027-01-01 · 第九阶段 · AOJIAO-55 上游交点切割与封闭平面区域评估与融合（PR #5315）
+
+在 `feature/upstream-topology-eval`（基于 `develop@c85575c25`）对照上游 [GraphiteEditor/Graphite PR #5315](https://github.com/GraphiteEditor/Graphite/pull/5315) 的 `Intersection Points` / `Planar Cells`（`linesweeper` 扫描线平面划分）与本地矢量拓扑切割实现（[topology.rs](node-graph/libraries/vector-types/src/vector/topology.rs) + [vector_attributes.rs](node-graph/libraries/vector-types/src/vector/vector_attributes.rs)），完成统一基准对照并按需融合高价值算法改进。
+
+### 算法对照与基准结果
+
+两套实现均在同构单元测试（[planar_cells.rs](node-graph/nodes/path-bool/src/planar_cells.rs)）下对照 8 类几何场景：
+
+| 场景 | 上游 PR #5315（`linesweeper`）交点 / 面数 | 本地 `topology.rs` 交点 / 面数 | 关键差异与结论 |
+| --- | --- | --- | --- |
+| 重叠矩形 `[0,100]^2` + `[50,150]×[0,100]` | 4 / 3 | 4 / 3 | 完全一致；本地共享边界间隙 `< 1e-12` |
+| 共边矩形 `[0,100]^2` + `[50,150]×[100,200]` | 2 / 2 | 2 / 2 | 完全一致；本地共享 1 条内部边，间隙 `< 1e-12` |
+| 八字自交曲线（折线 + 三次贝塞尔） | 1 / 2（折线），1 / 2（三次） | 1 / 2（折线），1 / 2（三次） | 完全一致；本地自动拆分自环并保持零间隙 |
+| 三线共点交汇 + 四边 T 形交点 | 7 / 6 | 7 / 6 | 完全一致，交点误差 `< 1e-4` |
+| 悬垂线（进入正方形内部但未贯穿） | 1 / 1（`Mesh` 保留 7 顶点、总长 500） | 1 / 1 | 两者封闭面一致，均剔除悬垂边不产生伪面 |
+| 3×3 曲线贝塞尔网格 + 双圆维恩图 | 21 / 16（网格），2 / 3（双圆） | 21 / 16（网格），2 / 3（双圆） | 交点集合与封闭面数完全一致，本地共享边界 `< 1e-12` |
+| 同心圆环（外框 + 反向内孔） | 0 / 2（内孔与外框各成独立单元） | 0 / 1（反向孤立内环判为负空间，挖空外框） | 语义差异属预期：上游面向程序化切块，本地面向画师孔洞填色 |
+| 远离原点 `(1e6, 1e6)` 10×10 切割 + 拖动共享边 | 2 单元（拖动单单元会撕裂邻边） | 2 面（面积精确 `50.0`，拖动共享锚点/手柄间隙 `< 1e-12` 且 `FaceId` 稳定） | 吸收局部原点面积与量级自适应容差后，本地兼具远原点精度与零间隙共享编辑 |
+
+### 采用与放弃结论
+
+- **已采用并融合**：
+  - **`vector-types` 数值鲁棒性与交点查询补强**：在 [vector_attributes.rs](node-graph/libraries/vector-types/src/vector/vector_attributes.rs) 吸收上游局部原点有符号面积（`local_signed_area`）与极小狭缝面过滤（`-1e-12` 阈值），避免远原点面面积因浮点抵消失真；在 [topology.rs](node-graph/libraries/vector-types/src/vector/topology.rs) 吸收坐标量级自适应容差（`effective_tolerance`）、`±0.0` 归零、精细弧长退化检查，并新增不修改几何、排除普通平滑角点的 `find_intersection_points` 接口（同步在 [vector/mod.rs](node-graph/libraries/vector-types/src/vector/mod.rs) 与 [gstd/src/lib.rs](node-graph/nodes/gstd/src/lib.rs) 重导出），完整保留既有 `TopologySplitResult` 与共享边界契约。
+  - **`path-bool-nodes` 上游几何模块融合**：在 [arrangement.rs](node-graph/nodes/path-bool/src/arrangement.rs) 融合 `local_area`、`encloses_area`、`meet_exactly`（`weld_anchors` + `split_at_nearby_anchors`），新增纯 Rust 几何模块 [intersection_points.rs](node-graph/nodes/path-bool/src/intersection_points.rs) 与 [planar_cells.rs](node-graph/nodes/path-bool/src/planar_cells.rs)，供后续节点图复用并承载上述同构对照测试。
+- **放弃 / 本波不引入**：
+  - **不以 `Planar Cells` 替代本地 `topology.rs` 交互编辑内核**：上游 `Cells` 模式输出彼此独立的闭合路径（移动共享边会与邻面开缝），`Mesh` 模式会量化坐标并重建 ID，丢失 `PointId`/`SegmentId`/`smooth_pairs`/`FaceId` 稳定性与 `region_fills` 独立填色映射。
+  - **本波不接入节点图 UI / 图标 / 注册表改动**（`PlanarCellsMode` 在 `graph-craft`、`interpreted-executor`、`editor`、`frontend`、`.branding` 的接线），严守 Phase 9 第一波与 `AOJIAO-53` 的零冲突文件边界；后续若在节点图暴露 `Intersection Points` / `Planar Cells` 节点，可直接复用 `path-bool-nodes` 中已落地的核心实现。
+
+### 验证命令与结果
+
+```sh
+CARGO_TARGET_DIR=/home/linlin/.cache/graphite-target-p9-topo \
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=0 \
+cargo test --locked -p vector-types -p path-bool-nodes && \
+CARGO_TARGET_DIR=/home/linlin/.cache/graphite-target-p9-topo \
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=0 \
+cargo test --locked -p graphene-std --lib
+```
+
+- `vector-types`：**332 通过 / 0 失败 / 0 警告**（含 `topology` 原有 6 项 + 新增 `find_intersection_points` 与远原点局部面积 2 项）。
+- `path-bool-nodes`：**29 通过 / 0 失败 / 0 警告**（含原有 9 项 + 上游 `intersection_points` 10 项 + `planar_cells` 4 项 + 同构基准对照 6 项）。
+- `graphene-std`（`--lib`）：**27 通过 / 0 失败 / 0 警告**。
+
