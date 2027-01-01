@@ -291,6 +291,7 @@ mod tests {
 				timebase: Timebase::default(),
 				active_clip: None,
 				unclipped_rig: None,
+				rig_canvas: None,
 				clips: Vec::new(),
 				definitions: vec![
 					SymbolDefinitionEntry {

@@ -3,7 +3,7 @@
 //! never on playhead scrub or per-frame playback ticks.
 
 use super::contract::EditTransactionHeader;
-use super::contract::authoring::WeightPool;
+use super::contract::authoring::{AttachmentRef, SocketBinding, WeightPool};
 use super::view::SymbolEditPath;
 use crate::messages::prelude::DocumentId;
 pub use animation_rig::{Bone, solve_two_bone};
@@ -24,6 +24,10 @@ pub struct AnimationPanelState {
 	#[serde(default)]
 	pub document_revision: String,
 	pub playing: bool,
+	/// Request key and definition-to-viewport matrix, returned only to a rest tool.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[cfg_attr(feature = "wasm", tsify(type = "unknown"))]
+	pub rig_canvas: Option<(u64, [f64; 6])>,
 	#[cfg_attr(feature = "wasm", tsify(type = "{ ticksPerSecond: number, fps: { p: number, q: number } }"))]
 	pub timebase: Timebase,
 	pub active_clip: Option<ClipPanelDetail>,
@@ -78,6 +82,8 @@ pub struct ClipPanelDetail {
 pub struct RigPanelDetail {
 	pub joints: Vec<Joint>,
 	pub sockets: BTreeSet<String>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub socket_bindings: BTreeMap<String, SocketBinding>,
 	pub ik: Vec<TwoBoneIk>,
 	pub parameters: BTreeMap<String, Parameter>,
 	pub skins: BTreeMap<String, BTreeMap<String, String>>,
@@ -138,10 +144,34 @@ fn rig_detail(animation: &Animation, definition_id: DefinitionId, clip: Option<&
 				.filter_map(|c| c.joint.as_ref()),
 		)
 		.collect();
-	let sockets = joints
+	let mut sockets: BTreeSet<_> = joints
 		.iter()
 		.filter(|joint| joint.parent.is_some() && !occupied.contains(&joint.id) && (joint.id == "tip" || joint.id.starts_with("socket") || joint.id.ends_with("_socket")))
 		.map(|j| j.id.clone())
+		.collect();
+	sockets.extend(rig.sockets.keys().cloned());
+	let socket_bindings = joints
+		.iter()
+		.filter(|j| sockets.contains(&j.id))
+		.filter_map(|j| {
+			let binding = match rig.sockets.get(&j.id) {
+				Some(Some(s)) => SocketBinding::Surface {
+					binding: AttachmentRef {
+						slot: s.slot.clone(),
+						attachment: s.attachment.clone(),
+					},
+					path: s.path,
+					contour: s.contour,
+					segment: s.segment,
+					t: s.t,
+				},
+				_ => SocketBinding::Transform {
+					joint: j.parent.clone()?,
+					local: j.rest,
+				},
+			};
+			Some((j.id.clone(), binding))
+		})
 		.collect();
 	let parameter_channels = clip
 		.into_iter()
@@ -201,6 +231,7 @@ fn rig_detail(animation: &Animation, definition_id: DefinitionId, clip: Option<&
 	RigPanelDetail {
 		joints,
 		sockets,
+		socket_bindings,
 		ik: rig.two_bone_ik.clone(),
 		parameters: rig.parameters.clone(),
 		skins: rig.skins.clone(),
@@ -597,6 +628,7 @@ impl AnimationPanelState {
 			document_id,
 			document_revision,
 			playing,
+			rig_canvas: None,
 			timebase: animation.timebase,
 			unclipped_rig: editing
 				.as_ref()

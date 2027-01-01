@@ -4,7 +4,7 @@ use crate::messages::portfolio::document::utility_types::document_metadata::{Doc
 use crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface;
 use crate::selection::symbols::placement_matrix;
 use animation_rig::{Bone, solve_two_bone};
-use document_format::animation::{Animation, BendPool, Definition, Deformation, Influence, ParameterValue, Rig, TimelineError};
+use document_format::animation::{Animation, BendPool, Definition, Deformation, Influence, ParameterValue, Rig, SurfaceSocket, TimelineError};
 use glam::{DAffine2, DVec2};
 use graph_craft::document::NodeId;
 use graphene_std::vector::{VectorGeometry, curve_type_at};
@@ -49,6 +49,11 @@ fn drawing(network: &NodeNetworkInterface, layer: Option<u64>, name: &str) -> Re
 }
 
 pub(super) fn validate_sources(animation: &Animation, network: &NodeNetworkInterface) -> Result<(), TimelineError> {
+	for definition in animation.definitions.values() {
+		for socket in definition.rig.sockets.values().flatten() {
+			surface_rest(definition, network, socket)?;
+		}
+	}
 	for slot in animation.definitions.values().flat_map(|d| &d.rig.slots) {
 		for (name, binding) in &slot.deformations {
 			source(network, slot.attachments[name], name, binding)?;
@@ -57,21 +62,71 @@ pub(super) fn validate_sources(animation: &Animation, network: &NodeNetworkInter
 	Ok(())
 }
 
-fn outlines(vector: &VectorGeometry, mut pool: Option<&mut BendPool>, name: &str) -> Result<Vec<ContourPose>, TimelineError> {
+// The editable vector pool contributes one source path, possibly with several
+// welded contours. Keep original curve indices even when a bend splits a curve.
+struct SurfaceSample<'a> {
+	name: &'a str,
+	source: &'a SurfaceSocket,
+	piece: Option<(usize, f64)>,
+}
+
+fn surface_position(contours: &[ContourPose], points: &[DVec2], socket: &SurfaceSocket, piece: Option<(usize, f64)>) -> Result<DVec2, TimelineError> {
+	let invalid = || TimelineError::reference("surface segment", &socket.attachment);
+	let contour = contours.get(socket.contour as usize).filter(|_| socket.path == 0).ok_or_else(invalid)?;
+	let (i, t) = piece.unwrap_or((socket.segment as usize, socket.t));
+	let segment = contour.segments.get(i).ok_or_else(invalid)?;
+	let start = if i == 0 { contour.start } else { *contour.segments[i - 1].last().ok_or_else(invalid)? };
+	let mut curve = [DVec2::ZERO; 4];
+	for (dest, index) in curve.iter_mut().zip(std::iter::once(&start).chain(segment)) {
+		*dest = *points.get(*index as usize).ok_or_else(invalid)?;
+	}
+	for n in (1..=segment.len()).rev() {
+		for i in 0..n {
+			curve[i] = curve[i].lerp(curve[i + 1], t);
+		}
+	}
+	Ok(curve[0])
+}
+
+pub(super) fn surface_rest(def: &Definition, network: &NodeNetworkInterface, socket: &SurfaceSocket) -> Result<(Option<String>, [f64; 2]), TimelineError> {
+	let slot = def.rig.slots.iter().find(|s| s.id == socket.slot).ok_or_else(|| TimelineError::reference("slot", &socket.slot))?;
+	let layer = slot.attachments.get(&socket.attachment).copied().flatten();
+	let (layer, vector) = drawing(network, layer, &socket.attachment)?;
+	let curves = outlines(&vector, None, &socket.attachment, &mut [])?;
+	let points = vector.positions().collect::<Vec<_>>();
+	let point = surface_position(&curves, &points, socket, None)?;
+	let rest = attachment_transform(layer, def, network).transform_point2(point);
+	Ok((slot.joint.clone(), rest.to_array()))
+}
+
+fn outlines(vector: &VectorGeometry, mut pool: Option<&mut BendPool>, name: &str, sockets: &mut [SurfaceSample<'_>]) -> Result<Vec<ContourPose>, TimelineError> {
 	let invalid = || TimelineError::reference("deformation path", name);
 	let mut output = Vec::new();
 	for contour in contours(vector.point_count(), &vector.paths) {
 		let mut segments = Vec::new();
+		let mut source_segment = 0;
 		for part in contour.parts {
 			let path = vector.paths.element(part as usize).ok_or_else(invalid)?;
 			let stride = curve_type_at(&vector.paths, part as usize).stride();
 			let indices: Vec<_> = path.references().collect();
 			for curve in indices.windows(stride + 1).step_by(stride) {
 				if let Some(pool) = &mut pool {
-					pool.split(curve, |piece, _| segments.push(piece.to_vec())).map_err(|_| invalid())?;
+					let mut start = 0.;
+					pool.split(curve, |piece, end| {
+						for sample in sockets.iter_mut() {
+							let source = sample.source;
+							if sample.piece.is_none() && source.contour as usize == output.len() && source.segment == source_segment && source.t <= end {
+								sample.piece = Some((segments.len(), (source.t - start) / (end - start)));
+							}
+						}
+						start = end;
+						segments.push(piece.to_vec());
+					})
+					.map_err(|_| invalid())?;
 				} else {
 					segments.push(curve[1..].to_vec());
 				}
+				source_segment += 1;
 			}
 		}
 		output.push(ContourPose {
@@ -113,7 +168,7 @@ pub(super) fn rest_drawing(slot: &mut super::SlotPose, definition: &Definition, 
 	let transform = attachment_transform(layer, definition, network);
 	let rest: Vec<_> = vector.positions().map(|point| transform.transform_point2(point)).collect();
 	if slot.points.is_empty() {
-		slot.contours = outlines(&vector, None, name)?;
+		slot.contours = outlines(&vector, None, name, &mut [])?;
 		slot.points = rest.iter().map(|&point| slot.world.transform_point2(point)).collect();
 	}
 	Ok(rest)
@@ -157,13 +212,33 @@ impl Pose {
 		let rig = &definition.rig;
 		for (slot, drawing) in rig.slots.iter().zip(&mut self.slots) {
 			let Some(name) = drawing.attachment.as_deref() else { continue };
-			let Some(binding) = slot.deformations.get(name) else { continue };
+			let mut sockets: Vec<_> = rig
+				.sockets
+				.iter()
+				.filter_map(|(key, binding)| {
+					let surface = binding.as_ref().filter(|s| s.slot == slot.id && s.attachment == *name)?;
+					Some(SurfaceSample {
+						name: key,
+						source: surface,
+						piece: None,
+					})
+				})
+				.collect();
+			let Some(binding) = slot.deformations.get(name) else {
+				for sample in sockets {
+					let (_, point) = surface_rest(definition, network, sample.source)?;
+					let pose = self.joints.get_mut(sample.name).unwrap();
+					pose.local.translation = point;
+					pose.world.translation = drawing.world.transform_point2(point.into());
+				}
+				continue;
+			};
 			let (layer, vector) = source(network, drawing.layer_id, name, binding)?;
 			let transform = attachment_transform(layer, definition, network);
 			let mut rest: Vec<_> = vector.positions().map(|p| transform.transform_point2(p).to_array()).collect();
 			let bend = binding.skin.as_ref().and_then(|skin| skin.bend);
 			let mut pool = bend.map(|bend| BendPool::new(bend, &mut rest));
-			drawing.contours = outlines(&vector, pool.as_mut(), name)?;
+			drawing.contours = outlines(&vector, pool.as_mut(), name, &mut sockets)?;
 			let mut deltas = BTreeMap::<u32, DVec2>::new();
 			for morph in &binding.morphs {
 				let Some(&weight) = weights.get(&(slot.id.as_str(), morph.name.as_str())) else { continue };
@@ -195,6 +270,17 @@ impl Pose {
 					return Err(TimelineError::Transform(name.into()));
 				}
 				drawing.points.push(world);
+			}
+			for sample in sockets {
+				if bend.is_some() && sample.piece.is_none() {
+					return Err(TimelineError::reference("surface segment", sample.name));
+				}
+				let pose = self.joints.get_mut(sample.name).unwrap();
+				pose.world.translation = surface_position(&drawing.contours, &drawing.points, sample.source, sample.piece)?;
+				pose.local.translation = drawing.world.inverse().transform_point2(pose.world.translation).to_array();
+				if !pose.local.translation.into_iter().all(f64::is_finite) {
+					return Err(TimelineError::Transform(sample.name.into()));
+				}
 			}
 		}
 		Ok(())

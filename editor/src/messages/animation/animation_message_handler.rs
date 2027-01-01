@@ -814,6 +814,46 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 			AnimationMessage::CurveEdit { message } => {
 				self.handle_curve_edit(portfolio, message, responses);
 			}
+			AnimationMessage::CommitRig { commit } => {
+				let Some(id) = portfolio.active_document_id else { return };
+				let Some(doc) = portfolio.document(id) else { return };
+				if let Err(error) = crate::application::Editor::queue_rig_commit(self, id, doc, &commit, responses) {
+					responses.add(DialogMessage::DisplayDialogError {
+						title: "Edit Rig".into(),
+						description: format!("{}: {error}", error.code()),
+					});
+					self.refresh_view(portfolio, responses);
+				}
+			}
+			AnimationMessage::RequestRigCanvas { document_id, key, center, path } => {
+				let Some(doc) = portfolio.active_document().filter(|_| portfolio.active_document_id == Some(document_id)) else {
+					return;
+				};
+				let Some(mut panel) = self.last_panel.clone().filter(|p| p.document_id == document_id) else {
+					return;
+				};
+				let mut transform = doc.navigation_handler.calculate_offset_transform(center.into(), &doc.document_ptz);
+				if let Some((&root, descendants)) = path.split_first() {
+					let position = self.playback_position(Some(document_id), doc.animation.timebase);
+					let request = crate::selection::timeline::SampleTimeline {
+						instance_id: root,
+						tick: Some(position.tick),
+						looping: false,
+						parameters: Default::default(),
+						clocks: Default::default(),
+						rigs: Default::default(),
+					};
+					let Ok(poses) = crate::selection::timeline::evaluate_timeline(&doc.animation, &doc.network_interface, &request, position) else {
+						return;
+					};
+					let Some(pose) = poses.iter().find(|p| p.path == descendants) else { return };
+					transform *= pose.world;
+				}
+				if transform.is_finite() && transform.inverse().is_finite() {
+					panel.rig_canvas = Some((key, transform.to_cols_array()));
+					responses.add(FrontendMessage::UpdateAnimationPanel { state: Box::new(panel) });
+				}
+			}
 			AnimationMessage::RigGizmo { message } => {
 				self.handle_rig_gizmo(portfolio, message, responses);
 			}

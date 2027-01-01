@@ -104,6 +104,20 @@ impl Rig {
 				deformation.validate(id, self.joints.len())?;
 			}
 		}
+		for (name, binding) in &self.sockets {
+			let joint = self.joints.iter().find(|j| j.id == *name).ok_or_else(|| Error::reference("socket", name))?;
+			if self.joints.iter().any(|j| j.parent.as_ref() == Some(name)) || self.slots.iter().any(|s| s.joint.as_ref() == Some(name)) || self.two_bone_ik.iter().any(|ik| ik.tip == *name) {
+				return Err(Error::reference("terminal socket", name));
+			}
+			if let Some(surface) = binding {
+				let slot = self.slots.iter().find(|slot| slot.id == surface.slot).ok_or_else(|| Error::reference("surface slot", &surface.slot))?;
+				if !matches!(slot.attachments.get(&surface.attachment), Some(Some(_))) || !(0.0..=1.).contains(&surface.t) || joint.parent != slot.joint {
+					return Err(Error::reference("surface socket", name));
+				}
+			} else if joint.parent.is_none() {
+				return Err(Error::reference("socket parent", name));
+			}
+		}
 		let mut tips = BTreeSet::new();
 		for ik in &self.two_bone_ik {
 			unique(&mut tips, "IK tip", &ik.tip)?;

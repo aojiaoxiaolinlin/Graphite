@@ -266,6 +266,7 @@ mod tests {
 				timebase: Default::default(),
 				active_clip: None,
 				unclipped_rig: None,
+				rig_canvas: None,
 				clips: Vec::new(),
 				definitions: Vec::new(),
 				instances: Vec::new(),
