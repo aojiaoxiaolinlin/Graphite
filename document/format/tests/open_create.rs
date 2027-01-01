@@ -148,6 +148,36 @@ fn update_manifest_changes_visible_after_reopen() {
 }
 
 #[test]
+fn batched_hot_log_preserves_existing_frames_and_replay_order() {
+	use document_container::AsyncContainer;
+	use document_graph_storage::{AttributeDelta, Value};
+
+	let set = |value: u32| RegistryDelta::ChangeDocumentAttribute {
+		delta: AttributeDelta {
+			key: "brush".into(),
+			value: Some(Value::from(serde_json::json!(value))),
+		},
+	};
+	futures::executor::block_on(async {
+		let mut gdd = GddV1::create_in(empty_container(), GddV1Layout, PeerId(5), UserId(5), 1, "ed".into(), "std".into()).unwrap();
+		let mut ops = gdd.stage_ops([set(0)]).unwrap();
+		ops.extend(gdd.stage_ops((1..=35).map(set)).unwrap());
+		assert!(gdd.stage_ops([]).unwrap().is_empty());
+		assert_eq!(ops.len(), 37); // RegisterPeer precedes the first edit.
+
+		let codec = gdd.manifest().codecs.hot_log;
+		let expected: Vec<_> = ops.iter().flat_map(|op| codec.write_single(op).unwrap()).collect();
+		let registry = gdd.registry().clone();
+		let (working, layout) = gdd.into_storage();
+		let stored = working.read(&io::path_for(layout.hot_log_basename(), codec)).await.unwrap();
+		assert_eq!(stored.as_slice(), expected.as_slice());
+		let reopened = GddV1::open_in(working, layout).await.unwrap();
+		assert_eq!(reopened.session().hot_log().len(), ops.len());
+		assert!(reopened.registry().value_equal(&registry));
+	});
+}
+
+#[test]
 fn apply_hot_op_persists_to_hot_log_and_survives_reopen() {
 	futures::executor::block_on(async {
 		let mut gdd = GddV1::create_in(empty_container(), GddV1Layout, PeerId(5), UserId(5), 0xDEAD, "ed".into(), "std".into()).unwrap_or_else(|error| panic!("create_in failed: {error:?}"));

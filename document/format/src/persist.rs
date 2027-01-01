@@ -195,9 +195,7 @@ impl<L: Layout> Gdd<L> {
 		if hot_ops.iter().any(|hot_op| !matches!(hot_op.op, RegistryDelta::Meta)) {
 			self.own_staged_since_tick = true;
 		}
-		for hot_op in hot_ops {
-			self.append_hot_frame(hot_op)?;
-		}
+		self.append_hot_frames(hot_ops)?;
 		#[cfg(feature = "network")]
 		if let Some(replica) = &mut self.network {
 			let blobs = blobs.into_iter().map(|(hash, record)| peer_transport::BlobRecord { hash, record }).collect();
@@ -242,9 +240,7 @@ impl<L: Layout> Gdd<L> {
 		if hot_ops.is_empty() {
 			return Ok(Vec::new());
 		}
-		for hot_op in hot_ops {
-			self.append_hot_frame(hot_op)?;
-		}
+		self.append_hot_frames(hot_ops)?;
 		if !self.retires_locally() {
 			#[cfg(feature = "network")]
 			if let Some(replica) = &mut self.network {
@@ -431,9 +427,20 @@ impl<L: Layout> Gdd<L> {
 	}
 
 	pub(crate) fn append_hot_frame(&mut self, op: &HotOp) -> Result<(), Error> {
+		self.append_hot_frames(std::slice::from_ref(op))
+	}
+
+	// Keep one frame per op, but open the backing file only once per batch.
+	fn append_hot_frames(&mut self, ops: &[HotOp]) -> Result<(), Error> {
+		if ops.is_empty() {
+			return Ok(());
+		}
+		let codec = self.manifest.codecs.hot_log;
 		let mut buffer = Vec::new();
-		self.manifest.codecs.hot_log.append(&mut buffer, op)?;
-		self.working.append_non_blocking(&io::path_for(self.layout.hot_log_basename(), self.manifest.codecs.hot_log), &buffer)?;
+		for op in ops {
+			codec.append(&mut buffer, op)?;
+		}
+		self.working.append_non_blocking(&io::path_for(self.layout.hot_log_basename(), codec), &buffer)?;
 		Ok(())
 	}
 
