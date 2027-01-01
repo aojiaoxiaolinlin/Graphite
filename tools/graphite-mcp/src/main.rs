@@ -26,7 +26,7 @@ fn parse_cli() -> Result<CliConfig, String> {
 				eprintln!("graphite-mcp {}", env!("CARGO_PKG_VERSION"));
 				eprintln!("Standard stdio MCP Server for Graphite vector editing (headless or live desktop IPC).");
 				eprintln!();
-				eprintln!("Usage: graphite-mcp [--timeout-secs <SECONDS>] [--connect <SOCKET_OR_DISCOVERY_JSON>] [--token <BEARER_TOKEN>]");
+				eprintln!("Usage: graphite-mcp [--timeout-secs <SECONDS>] [--connect <SOCKET_PATH|tcp://127.0.0.1:PORT|DISCOVERY_FILE>] [--token <BEARER_TOKEN>]");
 				std::process::exit(0);
 			}
 			"-V" | "--version" => {
@@ -41,7 +41,7 @@ fn parse_cli() -> Result<CliConfig, String> {
 				}
 			}
 			"--connect" => {
-				let val = args.next().ok_or_else(|| "--connect requires a socket path or discovery JSON file".to_string())?;
+				let val = args.next().ok_or_else(|| "--connect requires a socket path, loopback TCP URI or discovery file".to_string())?;
 				if val.trim().is_empty() {
 					return Err("--connect path must be nonempty".into());
 				}
@@ -100,30 +100,21 @@ async fn main() {
 	};
 
 	if let Some(connect_path) = config.connect {
-		#[cfg(unix)]
-		{
-			let target = match DesktopIpcTarget::resolve(&connect_path, config.token) {
-				Ok(t) => t,
-				Err(err) => {
-					eprintln!("graphite-mcp: {err}");
-					std::process::exit(1);
-				}
-			};
-			let backend = match DesktopIpcBackend::connect(target).await {
-				Ok(b) => b,
-				Err(err) => {
-					eprintln!("graphite-mcp: {err}");
-					std::process::exit(1);
-				}
-			};
-			run_stdio_loop(McpServer::new(backend, config.timeout)).await;
-		}
-		#[cfg(not(unix))]
-		{
-			let _ = (connect_path, config.token);
-			eprintln!("graphite-mcp: --connect desktop IPC is currently supported on Unix targets");
-			std::process::exit(2);
-		}
+		let target = match DesktopIpcTarget::resolve(&connect_path, config.token) {
+			Ok(t) => t,
+			Err(err) => {
+				eprintln!("graphite-mcp: {err}");
+				std::process::exit(1);
+			}
+		};
+		let backend = match DesktopIpcBackend::connect(target).await {
+			Ok(b) => b,
+			Err(err) => {
+				eprintln!("graphite-mcp: {err}");
+				std::process::exit(1);
+			}
+		};
+		run_stdio_loop(McpServer::new(backend, config.timeout)).await;
 	} else {
 		let engine = match HeadlessBackend::new().await {
 			Ok(e) => e,

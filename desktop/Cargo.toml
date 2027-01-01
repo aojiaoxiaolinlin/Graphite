@@ -1,5 +1,6 @@
 [package]
 name = "graphite-desktop"
+build = "../tools/graphite-mcp/build.rs"
 description = "Graphite Desktop"
 version.workspace = true
 license.workspace = true

@@ -537,7 +537,7 @@ def run_e2e(binary: Path, output: Path):
             "clips": [{"clip": "10/101"}, {"clip": "11/101", "endFrame": 4}],
         })
         assert version(batch) == version(accepted) and batch["frameCount"] == 3
-        assert batch["clips"] == json.loads((batch_dir / "manifest.json").read_text())["clips"]
+        assert batch["clips"] == json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8"))["clips"]
         assert (batch_dir / "10%2F101/frame-000008.svg").is_file()
         assert (batch_dir / "11%2F101/frame-000003.svg").is_file()
         client.call_tool("undo")
@@ -585,7 +585,7 @@ def run_e2e(binary: Path, output: Path):
 
 def default_binary() -> Path:
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-    return target_dir / "debug" / "graphite-mcp"
+    return target_dir / "debug" / ("graphite-mcp.exe" if os.name == "nt" else "graphite-mcp")
 
 
 def main():
