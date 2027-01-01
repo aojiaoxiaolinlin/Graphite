@@ -19,7 +19,7 @@ fn check_authoring_lock(handler: &AnimationMessageHandler, id: DocumentId, docum
 		|| handler.is_scrubbing(Some(id))
 		|| handler.is_rig_dragging(Some(id))
 		|| handler.is_previewing_curve(id)
-		|| (matches!(commit.edit, AuthoringEdit::Rig { .. }) && handler.is_playing(Some(id)))
+		|| (matches!(commit.edit, AuthoringEdit::Rig { .. } | AuthoringEdit::Skin { .. }) && handler.is_playing(Some(id)))
 	{
 		return Err(SelectionError::Busy.into());
 	}
@@ -38,6 +38,16 @@ impl Editor {
 		self.commit_authoring(commit, |edit, animation, network| super::rig::apply(edit, animation, network))
 	}
 
+	/// Direct and message-driven clients share source validation, palette order and locking.
+	pub fn commit_skin(&mut self, commit: &AuthoringCommit) -> Result<(Vec<FrontendMessage>, WriteOutcome), Error> {
+		self.commit_authoring(commit, |edit, animation, network| {
+			if let Some(plan) = skin::edit::prepare(edit, animation, network)? {
+				plan.apply(network);
+			}
+			Ok(())
+		})
+	}
+
 	/// During dispatch only an immutable document is available. Run the same mutation
 	/// against a private copy and enqueue a single GDD interaction, like the pose tool.
 	pub(crate) fn queue_rig_commit(
@@ -53,11 +63,25 @@ impl Editor {
 		}
 		check_authoring_lock(handler, id, document, commit)?;
 		let mut next = document.animation.clone();
-		super::rig::apply(&commit.edit, &mut next, &document.network_interface)?;
+		let action = if matches!(commit.edit, AuthoringEdit::Skin { .. }) {
+			if let Some(plan) = skin::edit::prepare(&commit.edit, &mut next, &document.network_interface)? {
+				// The new group's node does not exist until the queued graph operation.
+				// Validate all old owners and sources, and preflight the move in prepare.
+				document.validate_attachment_layers(&document.animation)?;
+				next.validate()?;
+				skin::validate_sources(&next, &document.network_interface)?;
+				plan.queue(next, responses);
+				return Ok(());
+			}
+			"Edit Skin"
+		} else {
+			super::rig::apply(&commit.edit, &mut next, &document.network_interface)?;
+			"Edit Rig"
+		};
 		if let Some(delta) = super::prepare_animation_delta(document, &next)? {
 			responses.add(DocumentMessage::CommitDocumentAttributes {
 				deltas: vec![delta],
-				action: "Edit Rig".into(),
+				action: action.into(),
 			});
 			responses.add(PortfolioMessage::SubmitActiveGraphRender);
 		}
@@ -283,25 +307,7 @@ pub(super) mod tests {
 			},
 		};
 		let original = editor.active_document().animation.clone();
-		let (messages, outcome) = editor
-			.editor
-			.commit_authoring(&commit, |edit, animation, _| {
-				let AuthoringEdit::Skin {
-					binding,
-					operation: SkinEdit::SetWeights { rows, .. },
-					..
-				} = edit
-				else {
-					panic!()
-				};
-				let slot = &mut animation.definitions.get_mut(&definition_id).unwrap().rig.slots[0];
-				let skin = slot.deformations.get_mut(&binding.attachment).unwrap().skin.as_mut().unwrap();
-				for row in rows {
-					skin.weights[row.index as usize].clone_from(&row.influences);
-				}
-				Ok(())
-			})
-			.unwrap();
+		let (messages, outcome) = editor.editor.commit_skin(&commit).unwrap();
 		let after = panel(messages);
 		assert_eq!(outcome.revision, after.document_revision);
 		assert_ne!(outcome.revision, before.document_revision);

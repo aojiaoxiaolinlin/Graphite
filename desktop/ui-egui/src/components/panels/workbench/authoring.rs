@@ -1,5 +1,6 @@
 //! Shared definition editing. Pose controls remain instance-scoped in rig.rs.
 mod viewport;
+mod weights;
 pub(crate) use viewport::canvas;
 
 use super::{AnimationMessage, AnimationPanelState, Id, Message, Ui, WorkbenchIcon, controls, heading, tokens};
@@ -22,6 +23,7 @@ enum Mode {
 	Pose,
 	Build,
 	Rest,
+	Skin,
 	Place(Joint),
 }
 
@@ -330,7 +332,7 @@ fn socket_fields(ui: &mut Ui, id: Id, rig: &RigPanelDetail, joint: &Joint, tool:
 	edit
 }
 
-pub(super) fn show(ui: &mut Ui, panel: &AnimationPanelState, commands: &mut Vec<Message>) -> bool {
+pub(super) fn show(ui: &mut Ui, panel: &AnimationPanelState, layer: Option<(u64, &str)>, commands: &mut Vec<Message>) -> bool {
 	let Some((id, owner, rig)) = target(panel) else {
 		for definition in &panel.definitions {
 			if controls::compact_button(ui, &definition.name, false).clicked() {
@@ -354,7 +356,7 @@ pub(super) fn show(ui: &mut Ui, panel: &AnimationPanelState, commands: &mut Vec<
 	// requested selection until the corresponding panel snapshot arrives.
 	ui.add_enabled_ui(!panel.playing, |ui| {
 		ui.horizontal_wrapped(|ui| {
-			for (mode, key) in [(Mode::Build, "rig.build"), (Mode::Rest, "rig.rest"), (Mode::Pose, "rig.pose")] {
+			for (mode, key) in [(Mode::Build, "rig.build"), (Mode::Rest, "rig.rest"), (Mode::Skin, "skin.mode"), (Mode::Pose, "rig.pose")] {
 				if controls::compact_button(ui, tr_key(ui.ctx(), key), tool.mode == mode).clicked() {
 					if mode == Mode::Pose {
 						commands.push(
@@ -376,12 +378,17 @@ pub(super) fn show(ui: &mut Ui, panel: &AnimationPanelState, commands: &mut Vec<
 		let help = match tool.mode {
 			Mode::Pose => return,
 			Mode::Build => "rig.build_help",
+			Mode::Skin => "skin.help",
 			Mode::Rest => "rig.rest_help",
 			Mode::Place(_) => "rig.socket_help",
 		};
 		ui.label(tr_key(ui.ctx(), help));
 		if panel.definitions.iter().any(|d| d.definition_id == owner && d.instance_count > 1) {
 			ui.colored_label(tokens::WARNING, tr_key(ui.ctx(), "rig.shared"));
+		}
+		if tool.mode == Mode::Skin {
+			weights::inspector(ui, id, panel, owner, rig, layer, commands);
+			return;
 		}
 		controls::group(ui, tokens::SURFACE_PANEL, |ui| {
 			if button(ui, "rig.new_root") {

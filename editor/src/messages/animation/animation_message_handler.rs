@@ -825,7 +825,7 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 					self.refresh_view(portfolio, responses);
 				}
 			}
-			AnimationMessage::RequestRigCanvas { document_id, key, center, path } => {
+			AnimationMessage::RequestRigCanvas { document_id, key, center, path, skin } => {
 				let Some(doc) = portfolio.active_document().filter(|_| portfolio.active_document_id == Some(document_id)) else {
 					return;
 				};
@@ -833,6 +833,12 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 					return;
 				};
 				let mut transform = doc.navigation_handler.calculate_offset_transform(center.into(), &doc.document_ptz);
+				if let Some(super::panel::SkinRequest::Weights(binding)) = &skin
+					&& let Some((owner, _)) = panel.authoring_rig()
+					&& let Some(def) = doc.animation.definitions.get(&owner)
+				{
+					panel.skin_canvas = crate::selection::timeline::weight_canvas(def, &doc.network_interface, binding).map(Into::into);
+				}
 				if let Some((&root, descendants)) = path.split_first() {
 					let position = self.playback_position(Some(document_id), doc.animation.timebase);
 					let request = crate::selection::timeline::SampleTimeline {
@@ -847,7 +853,12 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 						return;
 					};
 					let Some(pose) = poses.iter().find(|p| p.path == descendants) else { return };
-					transform *= pose.world;
+					if skin == Some(super::panel::SkinRequest::Pose) {
+						// Posed points are already in document space.
+						panel.skin_canvas = Some(crate::selection::timeline::pose_canvas(pose).into());
+					} else {
+						transform *= pose.world;
+					}
 				}
 				if transform.is_finite() && transform.inverse().is_finite() {
 					panel.rig_canvas = Some((key, transform.to_cols_array()));

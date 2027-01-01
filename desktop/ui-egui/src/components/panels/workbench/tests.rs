@@ -444,3 +444,47 @@ fn rest_tools_offer_blank_and_unclipped_owners_and_create_ik_from_the_selected_e
 		}));
 	}
 }
+
+#[test]
+fn skin_inspector_binds_the_selection_and_auto_skins_without_sockets_in_both_locales() {
+	use graph_craft::document::NodeId;
+	use graphite_editor::messages::animation::contract::authoring::{AuthoringEdit, SkinEdit};
+	for &locale in Locale::ALL {
+		let tr = |key| translate(locale, key);
+		let mut h = harness(DesktopWorkspace::Rigging, locale);
+		let state = h.state_mut();
+		let panel = state.stores.portfolio.animation_panels.get_mut(&DOC).unwrap();
+		let rig = std::sync::Arc::make_mut(&mut panel.active_clip.as_mut().unwrap().rig);
+		rig.slots[0].attachments.insert("sleeve".into(), Some(52));
+		rig.slots[0].default_attachment = Some("sleeve".into());
+		rig.meshes.clear();
+		state.stores.node_graph.selected.insert(NodeId(52));
+		h.run();
+		h.get_by_label(tr("skin.mode")).click();
+		h.run();
+		h.get_by_label(tr("rig.shared"));
+		h.get_by_label(tr("skin.default")).click();
+		h.run();
+		h.get_by_label(tr("skin.bind")).click();
+		h.run();
+		h.get_by_label(tr("skin.auto")).click();
+		h.run();
+		let ops = h
+			.state()
+			.commands
+			.iter()
+			.filter_map(|msg| {
+				let Message::Animation(AnimationMessage::CommitRig { commit }) = msg else { return None };
+				let AuthoringEdit::Skin { binding, operation, .. } = &commit.edit else { panic!() };
+				assert_eq!((&*binding.slot, &*binding.attachment), ("armArt", "sleeve"));
+				assert_eq!(commit.transaction.revision, "rev-1");
+				Some(operation)
+			})
+			.collect::<Vec<_>>();
+		let [SkinEdit::BindLayer { layer_id: 52, make_default: false }, SkinEdit::AutoSkin { joints }] = ops.as_slice() else {
+			panic!("{ops:?}")
+		};
+		assert_eq!(joints.len(), 3);
+		assert!(!joints.iter().any(|name| name == "tip"));
+	}
+}

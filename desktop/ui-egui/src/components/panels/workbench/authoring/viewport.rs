@@ -2,7 +2,7 @@ use super::*;
 use crate::components::editor::Cx;
 use egui::{Align2, CursorIcon, FontId, Key, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use graph_craft::document::value::DVec2;
-use graphite_editor::messages::animation::panel::InstanceId;
+use graphite_editor::messages::animation::panel::{InstanceId, SkinRequest};
 use graphite_editor::messages::portfolio::workspace::DesktopWorkspace;
 
 #[derive(Clone)]
@@ -168,7 +168,8 @@ fn placement(ui: &Ui, panel: &AnimationPanelState) -> Vec<InstanceId> {
 
 pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 	let portfolio = &cx.stores.portfolio;
-	if portfolio.panel_layout.desktop_workspace() != DesktopWorkspace::Rigging || cx.stores.document.graph_view_overlay_open || cx.stores.document.editable_textbox.is_some() {
+	let workspace = portfolio.panel_layout.desktop_workspace();
+	if !matches!(workspace, DesktopWorkspace::Rigging | DesktopWorkspace::Animation) || cx.stores.document.graph_view_overlay_open || cx.stores.document.editable_textbox.is_some() {
 		return;
 	}
 	let Some(doc) = portfolio.documents.get(portfolio.active_document_index).map(|d| d.id) else {
@@ -176,13 +177,21 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 	};
 	let Some(panel) = portfolio.animation_panels.get(&doc).filter(|p| !p.playing) else { return };
 	let Some((id, owner, rig)) = target(panel) else { return };
-	let Some(mut tool) = editor::peek_state::<Tool>(ui, id).filter(|tool| tool.mode != Mode::Pose) else {
-		return;
+	let mut tool = if workspace == DesktopWorkspace::Rigging {
+		editor::peek_state::<Tool>(ui, id).unwrap_or_default()
+	} else {
+		Tool::default()
 	};
-
-	// Keep viewport presses on the UI route. The editor selection tool must not
-	// open its own document transaction under the rest-pose gesture.
-	editor::frame(ui.ctx(), |frame| frame.kept_presses.push(viewport));
+	let skin = match tool.mode {
+		Mode::Pose if rig.meshes.iter().any(|m| m.vertices > 0) => Some(SkinRequest::Pose),
+		Mode::Pose => return,
+		Mode::Skin => weights::request(ui, id, rig),
+		_ => None,
+	};
+	// A pose remains interactive through the native IK gizmo.
+	if tool.mode != Mode::Pose {
+		editor::frame(ui.ctx(), |frame| frame.kept_presses.push(viewport));
+	}
 	let path = placement(ui, panel);
 	let center = (viewport.size() - inset) * 0.5;
 	let center = [f64::from(center.x), f64::from(center.y)];
@@ -199,16 +208,45 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 		rulers.rulers[1].sign,
 	];
 	let tick = portfolio.animation_views.get(&doc).map(|view| view.tick);
-	let key = id.with((center.map(f64::to_bits), camera.map(f64::to_bits), &path, tick, &panel.document_revision)).value();
+	let binding = match &skin {
+		Some(SkinRequest::Weights(b)) => Some((&b.slot, &b.attachment)),
+		_ => None,
+	};
+	let key = id
+		.with((
+			binding,
+			tool.mode == Mode::Pose,
+			center.map(f64::to_bits),
+			camera.map(f64::to_bits),
+			&path,
+			tick,
+			&panel.document_revision,
+		))
+		.value();
 	let Some((_, matrix)) = panel.rig_canvas.filter(|(received, _)| *received == key) else {
 		let request_id = id.with("request");
 		if editor::take_state::<u64>(ui, request_id) != Some(key) {
-			cx.commands.push(AnimationMessage::RequestRigCanvas { document_id: doc, key, center, path }.into());
+			cx.commands.push(
+				AnimationMessage::RequestRigCanvas {
+					document_id: doc,
+					key,
+					center,
+					path,
+					skin,
+				}
+				.into(),
+			);
 		}
 		editor::keep_state(ui, request_id, key);
 		return;
 	};
 	let to_screen = DAffine2::from_translation(point(viewport.min)) * DAffine2::from_cols_array(&matrix);
+	if tool.mode == Mode::Pose {
+		if let Some(canvas) = panel.skin_canvas.as_deref() {
+			weights::geometry(ui, viewport, to_screen, canvas, true);
+		}
+		return;
+	}
 	let gesture_id = id.with(("drag", key));
 	let mut gesture = editor::take_state::<Gesture>(ui, gesture_id).filter(|g| g.mode == tool.mode);
 	let (pos, pressed, released, cancel) = ui.input(|i| {
@@ -226,6 +264,17 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 		|| editor::last_frame(ui.ctx(), |frame| frame.text_field_focused || frame.menu_takes_keys || frame.viewport_covered)
 		|| ui.data(|data| data.get_temp::<bool>(Id::unique("workbench-preedit"))).unwrap_or_default();
 	let inside = |pos: Pos2| viewport.contains(pos) && editor::last_frame(ui.ctx(), |last| !last.in_floating_menu(pos));
+	if tool.mode == Mode::Skin {
+		paint(ui, viewport, to_screen, rig, &tool, None);
+		let pointer = weights::Pointer {
+			pos: pos.filter(|&p| inside(p)),
+			pressed,
+			released,
+			cancel: cancel || blocked,
+		};
+		weights::paint(ui, viewport, id, panel, to_screen, pointer, cx.commands);
+		return;
+	}
 	if blocked || cancel {
 		gesture = None;
 		if cancel && !blocked && matches!(tool.mode, Mode::Place(_)) {

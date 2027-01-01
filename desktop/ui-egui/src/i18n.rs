@@ -172,6 +172,41 @@ pub const DEFAULT_CATALOG: StaticCatalog = StaticCatalog::new(&[
 	entry!("rig.instance", "Instance", "实例"),
 	entry!("rig.build", "Draw bones", "连续建骨"),
 	entry!("rig.rest", "Rest pose", "初始姿势"),
+	entry!("skin.mode", "Skinning", "蒙皮"),
+	entry!(
+		"skin.help",
+		"Select a filled, closed path in Layers. Bind it, then choose bones and auto-skin.",
+		"在图层面板选择有填色的闭合路径，绑定后勾选骨骼并自动绑皮。"
+	),
+	entry!("skin.slot", "Slot", "插槽"),
+	entry!("skin.attachment", "Attachment", "附件"),
+	entry!("skin.default", "Set as default", "设为默认附件"),
+	entry!("skin.bind", "Bind selected layer", "绑定选中图层"),
+	entry!("skin.select", "Select one vector layer", "请选择一个矢量图层"),
+	entry!("skin.bones", "Bones for auto-skinning", "自动绑皮骨骼"),
+	entry!("skin.auto", "Auto-skin", "自动绑皮"),
+	entry!("skin.replace", "Regenerate weights", "重新生成权重"),
+	entry!("skin.brush", "Weight brush", "权重笔刷"),
+	entry!("skin.point", "Control points", "控制点"),
+	entry!("skin.vertex", "Mesh vertices", "网格顶点"),
+	entry!("skin.target", "Target weight", "目标权重"),
+	entry!("skin.radius", "Radius", "半径"),
+	entry!(
+		"skin.paint",
+		"Paint on the canvas. Set radius to 0 for one point. Esc cancels.",
+		"在画布上涂抹，半径为 0 时单点微调。按 Esc 取消。"
+	),
+	entry!(
+		"skin.field",
+		"Auto-skin to replace the continuous bend with editable weights.",
+		"自动绑皮会将连续弯曲场替换为可编辑权重。"
+	),
+	entry!(
+		"skin.cache",
+		"Mesh weights affect the fill cache. Edit control points for the vector outline.",
+		"网格权重用于填充缓存。要改变矢量轮廓，请编辑控制点。"
+	),
+	entry!("skin.source", "The first binding groups the path as the rig source.", "首次绑定会将路径编组为骨架源图层。"),
 	entry!("rig.pose", "Pose", "摆姿"),
 	entry!(
 		"rig.build_help",

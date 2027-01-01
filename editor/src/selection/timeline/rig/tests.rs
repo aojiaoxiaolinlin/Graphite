@@ -105,7 +105,7 @@ async fn blank_canvas_to_ik_drag_undo_redo_and_both_project_formats() {
 	round_trip(&mut editor);
 }
 
-fn round_trip(editor: &mut EditorTestUtils) {
+fn round_trip(editor: &mut EditorTestUtils) -> Vec<u8> {
 	let json = editor.active_document().serialize_document();
 	let saved = editor
 		.dispatch(DocumentMessage::SaveDocumentAs)
@@ -119,7 +119,7 @@ fn round_trip(editor: &mut EditorTestUtils) {
 		PortfolioMessage::OpenDocumentFile {
 			document_name: None,
 			document_path: None,
-			content: saved,
+			content: saved.clone(),
 			fresh_identity: true,
 		},
 		PortfolioMessage::OpenLegacyDocumentFile {
@@ -131,7 +131,11 @@ fn round_trip(editor: &mut EditorTestUtils) {
 		let mut reopened = EditorTestUtils::create();
 		reopened.dispatch(open);
 		assert_eq!(reopened.active_document().animation, editor.active_document().animation);
+		let doc = reopened.active_document();
+		doc.validate_attachment_layers(&doc.animation).unwrap();
+		skin::validate_sources(&doc.animation, &doc.network_interface).unwrap();
 	}
+	saved
 }
 
 #[tokio::test]
@@ -273,4 +277,232 @@ async fn unclipped_surface_binding_validates_real_source_and_rebinds_in_storage_
 	let quarter = pose.slots[0].points[contour.segments[1][0] as usize];
 	assert!(pose.joints["袖口"].world.translation.distance(quarter) < 1e-8);
 	round_trip(&mut editor);
+}
+
+#[tokio::test]
+async fn drawn_sleeve_bind_paint_ik_and_round_trip() {
+	use crate::messages::animation::contract::authoring::{AttachmentRef, Influence, SkinEdit, WeightPool, WeightRow};
+	let (mut editor, snapshot) = chain().await;
+	let snapshot = dispatch(&mut editor, &snapshot, json!({"op":"create_ik","chain":ik(),"targetLocal":[110,0]}));
+	let draw = serde_json::from_value(json!({"documentId":snapshot.document_id.0.to_string(),"revision":snapshot.document_revision,"shapes":[{
+		"name":"袖子","fill":"#2299ff","geometry":{"type":"path","closed":true,"start":[20,-6],"segments":[
+			{"type":"line","to":[70,-6]}, {"type":"line","to":[110,-4]},
+			{"type":"cubic","control1":[114,-3],"control2":[114,3],"to":[110,4]},
+			{"type":"line","to":[70,6]},{"type":"line","to":[20,6]}]}
+	}]}))
+	.unwrap();
+	editor.editor.create_shapes(&draw).unwrap();
+	editor.eval_graph_until_finished().await.unwrap();
+	let layer_id = editor.get_selected_layer().await.unwrap().to_node().0;
+	let make = |panel: &AnimationPanelState, operation| AuthoringCommit {
+		transaction: panel.authoring_header().unwrap(),
+		edit: AuthoringEdit::Skin {
+			definition_id: DefinitionId(1),
+			binding: AttachmentRef {
+				slot: "衣袖".into(),
+				attachment: "蓝".into(),
+			},
+			operation,
+		},
+	};
+	let submit = |editor: &mut EditorTestUtils, p: &AnimationPanelState, op| {
+		let commit = Box::new(make(p, op));
+		let messages = editor.dispatch(AnimationMessage::CommitRig { commit });
+		for m in &messages {
+			if let FrontendMessage::DisplayDialog { .. } = m {
+				panic!("{m:?}");
+			}
+		}
+		let next = panel(messages);
+		assert_ne!(p.document_revision, next.document_revision);
+		next
+	};
+	let initial = panel(editor.dispatch(AnimationMessage::SubscribeView));
+	let before = editor.active_document().animation.clone();
+	let bind = SkinEdit::BindLayer { layer_id, make_default: true };
+	let bound = submit(&mut editor, &initial, bind.clone());
+	editor.eval_graph_until_finished().await.unwrap();
+	let bound_animation = editor.active_document().animation.clone();
+	editor.active_document().validate_attachment_layers(&bound_animation).unwrap();
+	let slot = &bound_animation.definitions[&DefinitionId(1)].rig.slots[0];
+	assert_eq!(slot.default_attachment.as_deref(), Some("蓝"));
+	assert_eq!(slot.attachments["蓝"], Some(layer_id));
+	editor.handle_message(DocumentMessage::Undo).await;
+	assert_eq!(editor.active_document().animation, before);
+	assert_eq!(editor.active_document().metadata().all_layers().count(), 1);
+	editor.handle_message(DocumentMessage::Redo).await;
+	assert_eq!(editor.active_document().animation, bound_animation);
+	assert_eq!(editor.editor.read_timeline().unwrap().revision, bound.document_revision);
+	assert_eq!(editor.editor.commit_skin(&make(&initial, bind)).unwrap_err().code(), "StaleDocument");
+	let auto = SkinEdit::AutoSkin {
+		joints: vec!["前臂".into(), "上臂".into()],
+	};
+	let skinned = submit(&mut editor, &bound, auto);
+	let canvas = |skin| AnimationMessage::RequestRigCanvas {
+		document_id: snapshot.document_id,
+		key: 123,
+		center: [400., 300.],
+		path: vec![InstanceId(1)],
+		skin: Some(skin),
+	};
+	use crate::messages::animation::panel::SkinRequest;
+	let weights = panel(editor.dispatch(canvas(SkinRequest::Weights(AttachmentRef {
+		slot: "衣袖".into(),
+		attachment: "蓝".into(),
+	}))))
+	.skin_canvas
+	.unwrap();
+	let skin_state = editor.active_document().animation.clone();
+	let skin = &skin_state.definitions[&DefinitionId(1)].rig.slots[0].deformations["蓝"].skin.as_ref().unwrap();
+	let mesh = skin.mesh.as_ref().unwrap();
+	assert_eq!(skin.weights.len(), 8);
+	assert_eq!(weights.point_weights, skin.weights);
+	assert_eq!(weights.mesh_weights, mesh.weights);
+	assert_eq!(weights.vertices, mesh.vertices);
+	assert_eq!(weights.faces, mesh.triangles[0]);
+	assert_eq!(weights.contours[0].first(), weights.contours[0].last());
+	assert!(mesh.vertices.len() > 8 && !mesh.triangles[0].is_empty());
+	for row in skin.weights.iter().chain(&mesh.weights) {
+		assert!(row.iter().all(|i| matches!(i.joint, 1 | 2) && (0.0..=1.).contains(&i.weight)));
+		assert!((row.iter().map(|i| i.weight).sum::<f64>() - 1.).abs() < 1e-12);
+	}
+	let stroke = |pool, end| SkinEdit::SetWeights {
+		pool,
+		rows: [1, end]
+			.map(|index| WeightRow {
+				index,
+				influences: vec![Influence { joint: 1, weight: 0.4 }, Influence { joint: 2, weight: 0.6 }],
+			})
+			.into(),
+	};
+	assert!(editor.editor.commit_skin(&make(&skinned, stroke(WeightPool::ControlPoint, 500))).is_err());
+	assert_eq!(editor.active_document().animation, skin_state);
+	// Paint both sides of the elbow and a handle on the cuff. The latter
+	// exercises a transient curve crossing while the IK target is moving.
+	let mut brush = stroke(WeightPool::ControlPoint, 6);
+	if let SkinEdit::SetWeights { rows, .. } = &mut brush {
+		assert_eq!(weights.points[4], [70., 6.]);
+		rows.push(WeightRow {
+			index: 4,
+			influences: rows[0].influences.clone(),
+		});
+	}
+	let painted = submit(&mut editor, &skinned, brush);
+	let painted_state = editor.active_document().animation.clone();
+	editor.handle_message(DocumentMessage::Undo).await;
+	assert_eq!(editor.active_document().animation, skin_state);
+	editor.handle_message(DocumentMessage::Redo).await;
+	assert_eq!(editor.active_document().animation, painted_state);
+	let _ = submit(&mut editor, &painted, stroke(WeightPool::MeshVertex, 2));
+	let final_skin = editor.active_document().animation.definitions[&DefinitionId(1)].rig.slots[0].deformations["蓝"].skin.as_ref().unwrap();
+	assert_eq!(final_skin.weights[1], final_skin.mesh.as_ref().unwrap().weights[2]);
+	assert_eq!(final_skin.weights[2], skin.weights[2]);
+
+	editor.set_viewport_size(DVec2::ZERO, DVec2::new(800., 600.)).await;
+	editor.select_tool(ToolType::Select).await;
+	let viewport = editor.editor.dispatcher.message_handlers.viewport_message_handler;
+	let matrix = DocumentView::of(editor.active_document(), &viewport).document_to_viewport;
+	let from = matrix.transform_point2(DVec2::new(110., 0.));
+	let to = matrix.transform_point2(DVec2::new(85., 35.));
+	editor.move_mouse(from.x, from.y, Default::default(), Default::default()).await;
+	editor.left_mousedown(from.x, from.y, Default::default()).await;
+	assert!(editor.editor.animation_handler().is_rig_dragging(Some(snapshot.document_id)));
+	let mut previous = weights.contours[0].clone();
+	for step in 1..=8 {
+		let cursor = from.lerp(to, f64::from(step) / 8.);
+		editor.move_mouse(cursor.x, cursor.y, Default::default(), MouseKeys::LEFT).await;
+		let preview = panel(editor.dispatch(canvas(SkinRequest::Pose))).skin_canvas.unwrap();
+		let outline = &preview.contours[0];
+		assert_eq!(outline.first(), outline.last());
+		assert!(!preview.faces.is_empty(), "step {step} {outline:?}");
+		assert!(preview.vertices.iter().flatten().all(|v| v.is_finite()));
+		assert_ne!(&previous, outline);
+		previous.clone_from(outline);
+	}
+	editor.mouseup(EditorPointerState::from_keys_and_editor_position(0, to), Default::default()).await;
+	let sample: SampleTimeline = serde_json::from_value(json!({"instanceId":1,"tick":0})).unwrap();
+	let poses = editor.editor.sample_timeline(&sample).unwrap();
+	assert!(poses[0].joints["手腕"].world.translation.distance(DVec2::new(85., 35.)) < 1e-6);
+	let slot = &poses[0].slots[0];
+	let contour = &slot.contours[0];
+	assert!(contour.closed && slot.points.iter().all(|p| p.is_finite()));
+	assert_eq!(contour.segments.last().unwrap().last(), Some(&contour.start));
+	assert!(slot.points.iter().any(|p| p.y > 30.));
+	let saved = round_trip(&mut editor);
+	if let Some(bin) = std::env::var_os("GRAPHITE_SKIN_TEST_BIN") {
+		check_rendered_sleeve(&saved, slot, std::path::Path::new(&bin));
+	}
+}
+
+// Set GRAPHITE_SKIN_TEST_BIN to a directory containing the exporter and the
+// standalone animation-render to exercise the actual binary boundary.
+fn check_rendered_sleeve(saved: &[u8], slot: &crate::selection::timeline::SlotPose, bin: &std::path::Path) {
+	use std::{fs, process::Command};
+	let dir = bin.join("skin-acceptance");
+	fs::create_dir_all(&dir).unwrap();
+	let project = dir.join("sleeve.graphite");
+	let asset = dir.join("sleeve.g2da");
+	fs::write(&project, saved).unwrap();
+	assert!(Command::new(bin.join("graphite-animation-export")).arg(project).arg(&asset).status().unwrap().success());
+	assert!(
+		Command::new(bin.join("animation-render"))
+			.arg(asset)
+			.arg("scene")
+			.arg(&dir)
+			.args(["--end", "1", "--format", "svg"])
+			.status()
+			.unwrap()
+			.success()
+	);
+	let svg = fs::read_to_string(dir.join("frame-000000.svg")).unwrap();
+	let path = svg.split_once(" d=\"").unwrap().1.split('"').next().unwrap();
+	let numbers = path
+		.split(['M', 'L', 'C', 'Q', 'Z', ' '])
+		.filter(|s| !s.is_empty())
+		.map(|v| v.parse::<f64>().unwrap())
+		.collect::<Vec<_>>();
+	let contour = &slot.contours[0];
+	let indices = std::iter::once(&contour.start).chain(contour.segments.iter().flatten());
+	assert_eq!(numbers.len(), indices.clone().count() * 2);
+	let error = indices
+		.zip(numbers.chunks_exact(2))
+		.map(|(&i, p)| slot.points[i as usize].distance(DVec2::new(p[0], p[1])))
+		.fold(0., f64::max);
+	println!("G2DA sleeve control polygon maximum error {error:.9} px");
+	assert!(error < 0.5);
+}
+
+#[tokio::test]
+async fn direct_binding_checks_selection_before_moving_and_can_leave_a_slot_blank() {
+	use crate::messages::animation::contract::authoring::{AttachmentRef, SkinEdit};
+	let (mut editor, snapshot) = chain().await;
+	let draw = serde_json::from_value(json!({"documentId":snapshot.document_id.0.to_string(),"revision":snapshot.document_revision,"shapes":[{
+		"name":"cloth","fill":"#0099ff","geometry":{"type":"path","closed":true,"start":[0,0],"segments":[{"type":"line","to":[20,0]},{"type":"line","to":[10,6]}]}
+	}]}))
+	.unwrap();
+	editor.editor.create_shapes(&draw).unwrap();
+	editor.eval_graph_until_finished().await.unwrap();
+	let layer_id = editor.get_selected_layer().await.unwrap().to_node().0;
+	let p = panel(editor.dispatch(AnimationMessage::SubscribeView));
+	let bind = |layer_id| AuthoringCommit {
+		transaction: p.authoring_header().unwrap(),
+		edit: AuthoringEdit::Skin {
+			definition_id: DefinitionId(1),
+			binding: AttachmentRef {
+				slot: "cloth".into(),
+				attachment: "blue".into(),
+			},
+			operation: SkinEdit::BindLayer { layer_id, make_default: false },
+		},
+	};
+	assert!(editor.editor.commit_skin(&bind(12345)).is_err());
+	assert_eq!(editor.active_document().metadata().all_layers().count(), 1);
+	editor.editor.commit_skin(&bind(layer_id)).unwrap();
+	let def = &editor.active_document().animation.definitions[&DefinitionId(1)];
+	assert!(def.layer_id.is_some());
+	assert_eq!(def.rig.slots[0].default_attachment, None);
+	assert_eq!(def.rig.slots[0].attachments["blue"], Some(layer_id));
+	editor.handle_message(DocumentMessage::Undo).await;
+	assert_eq!(editor.editor.read_timeline().unwrap().revision, p.document_revision);
+	assert_eq!(editor.active_document().metadata().all_layers().count(), 1);
 }
