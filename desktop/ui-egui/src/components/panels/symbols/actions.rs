@@ -70,6 +70,7 @@ pub(crate) fn symbol_menu(response: &Response, commands: &mut Vec<Message>, pane
 			}
 		}
 		ui.separator();
+		authoring::placement_menu(ui, commands, panel, path);
 		if ui
 			.add_enabled(panel.clips.iter().any(|clip| clip.definition_id == path.definition_id), egui::Button::new(tr("symbols.locate")))
 			.clicked()
@@ -99,6 +100,8 @@ pub(crate) fn override_dialog(ui: &mut Ui, cx: &mut Cx) {
 	let Some(panel) = portfolio.documents.get(portfolio.active_document_index).and_then(|doc| portfolio.animation_panels.get(&doc.id)) else {
 		return;
 	};
+	// Both the library and timeline can launch this modal, including when the other dock is hidden.
+	super::super::timeline::authoring_dialog(ui, panel, cx.commands);
 	let id = Id::unique("instance-override").with(panel.document_id);
 	let Some(mut draft) = ui.data_mut(|data| data.remove_temp::<Option<OverrideDialog>>(id)).flatten() else {
 		return;

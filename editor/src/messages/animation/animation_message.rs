@@ -36,6 +36,8 @@ pub enum AnimationMessage {
 	},
 	/// One mouse release or explicit apply. Previews remain local to the originating UI.
 	CommitRig { commit: Box<super::contract::authoring::AuthoringCommit> },
+	/// Revision-locked symbol and timeline tools share the same history boundary as rig edits.
+	CommitAuthoring { commit: Box<super::contract::authoring::AuthoringCommit> },
 	/// Incremental viewport rig/IK gizmo drag, live preview, single-undo commit, or cancellation (Phase 5 contract).
 	RigGizmo { message: super::contract::RigGizmoMessage },
 	/// View-only hover target for viewport rig/IK gizmo highlighting (never enters undo history).

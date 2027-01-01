@@ -1,3 +1,6 @@
+mod authoring;
+pub(crate) use authoring::{authoring_dialog, new_clip};
+use graphite_editor::messages::animation::contract::authoring::{EditTransactionHeader, Exposure, TimelineEdit};
 mod curve_editor;
 mod menus;
 pub(crate) use menus::locate;
@@ -62,6 +65,7 @@ impl Default for SequenceDialogState {
 
 #[derive(Clone, Default)]
 struct TimelineUiState {
+	exposure_lock: Option<EditTransactionHeader>,
 	expanded_children: HashSet<Vec<InstanceId>>,
 	scroll_to_selection: bool,
 	selection: Option<TrackSelection>,
@@ -238,6 +242,15 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	}
 
 	menus::reveal(ui, &panel, &mut state);
+	let lock = panel.authoring_header().filter(|_| !panel.playing);
+	if state.exposure_lock != lock {
+		state.exposure_lock = lock;
+		if let Some(selection @ TrackSelection::Slot { path, .. }) = state.selection.clone().as_ref()
+			&& let Some((id, _, local, slot)) = selection.slot_at(clip, current_tick, view.timebase)
+		{
+			select_slot(&mut state, path, id, slot, (local.unwrap_or_default() / u64::from(ticks_per_frame)) as u32);
+		}
+	}
 	let valid = match &state.selection {
 		Some(TrackSelection::Child { path }) => child_track(clip, path).is_some(),
 		Some(selection @ TrackSelection::Slot { .. }) => selection.slot_at(clip, current_tick, view.timebase).is_some(),
@@ -291,7 +304,16 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 
 			if !clip.markers.is_empty() {
 				let row_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, ROW_HEIGHT));
-				draw_markers_row(ui, cx, id.with("markers"), row_rect, &row_layout, &clip.markers, 0, Some(current_tick as f64));
+				draw_markers_row(
+					ui,
+					cx,
+					id.with(("markers", &panel.document_revision)),
+					row_rect,
+					&row_layout,
+					&clip.markers,
+					Some(&panel),
+					Some(current_tick as f64),
+				);
 				y += ROW_HEIGHT;
 			}
 
@@ -369,7 +391,7 @@ fn select_slot(state: &mut TimelineUiState, path: &[InstanceId], clip_id: ClipId
 		.find(|name| Some(name.as_str()) != slot.default_attachment.as_deref())
 		.or_else(|| slot.attachments.first())
 		.cloned()
-		.unwrap_or_else(|| "redrawn".to_string());
+		.unwrap_or_default();
 	state.draft_start_frame = current_frame;
 	state.draft_end_frame = current_frame.saturating_add(1);
 }
@@ -422,6 +444,7 @@ fn show_toolbar(
 			}
 		}
 		ui.separator();
+		authoring::menu(ui, panel, current_tick, state);
 		let duration = panel.active_clip.as_ref().map_or(current_tick, |clip| u64::from(clip.duration));
 		let fps = view.timebase.fps();
 		let fps_text = if fps.q == 1 { format!("{} fps", fps.p) } else { format!("{}/{} fps", fps.p, fps.q) };
@@ -430,18 +453,19 @@ fn show_toolbar(
 			ui.add_space(tokens::SPACE_MD);
 			controls::readout(ui, &format!("{current_tick} tick"), &format!("{duration} tick"), tokens::FONT_MD, tokens::TEXT_SECONDARY);
 		}
-		if ui.available_width() > 210. {
+		let required = 245. + if panel.clips.len() > 1 { 120. } else { 0. } + if panel.editing.is_some() { 100. } else { 0. };
+		// FPS is also available on the frame tooltip. Keep exports one click away when possible.
+		if ui.available_width() > required + 125. {
 			ui.add_space(tokens::SPACE_MD);
 			controls::readout(ui, &fps_text, &fps_text, tokens::FONT_MD, tokens::TEXT_MUTED);
 		}
-		if ui.available_width() > 100.
+		if ui.available_width() > 130.
 			&& controls::icon_button(ui, Icon::Onion, tr("workbench.onion"), view.options.onion_skin.enabled)
 				.on_hover_text(workflow::ONION.name())
 				.clicked()
 		{
 			cx.commands.push(workflow::transport(workflow::ONION, panel, view).into());
 		}
-		let required = 245. + if panel.clips.len() > 1 { 120. } else { 0. } + if panel.editing.is_some() { 100. } else { 0. };
 		secondary_controls(ui, required, |ui| {
 			if let Some(active) = &panel.active_clip
 				&& panel.clips.len() > 1
@@ -770,7 +794,7 @@ fn draw_frame_ticks(ui: &Ui, lane: Rect, layout: &TrackLayout, tick: Option<f64>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_markers_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout, markers: &[MarkerEntry], depth: usize, tick: Option<f64>) {
+fn draw_markers_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout, markers: &[MarkerEntry], panel: Option<&AnimationPanelState>, tick: Option<f64>) {
 	controls::list_row_bg(ui, rect, false, false, false, true);
 	layout.grid(ui, rect);
 	let label = format!("{} ({})", i18n::tr_key(ui.ctx(), "timeline.markers"), markers.len());
@@ -780,16 +804,27 @@ fn draw_markers_row(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &Track
 		let x = layout.x_for_tick(u64::from(marker.time));
 		let end = markers.get(index + 1).map_or(rect.right(), |next| layout.x_for_tick(u64::from(next.time)) - 5.);
 		let badge = Rect::from_min_max(pos2(x - 4., rect.top()), pos2((x + 120.).min(end).max(x + 4.), rect.bottom()));
-		let resp = ui.interact(badge, id.with(index), if depth == 0 { Sense::click() } else { Sense::hover() });
+		let resp = ui.interact(badge, id.with(index), if panel.is_some() { Sense::click() } else { Sense::hover() });
 		let color = if resp.hovered() { tokens::TEXT_PRIMARY } else { MARKER_COLOR };
 		ui.painter().circle_filled(pos2(x, rect.center().y), 3.5, color);
 		fitted_text(ui, Rect::from_min_max(pos2(x + 7., rect.top()), badge.max), &marker.name, FontId::proportional(tokens::FONT_SM), color);
 		if resp.clicked() {
 			cx.commands.push(AnimationMessage::SetTick { tick: u64::from(marker.time) }.into());
 		}
+		if let Some(panel) = panel.filter(|p| !p.playing)
+			&& let Some(clip) = &panel.active_clip
+			&& let Some(source_index) = marker.source_index
+		{
+			workflow::context_menu(&resp, |ui| {
+				if ui.button(i18n::tr_key(ui.ctx(), "timeline.delete_marker")).clicked() {
+					authoring::open(ui, panel, TimelineEdit::DeleteMarker { clip_id: clip.clip_id, source_index });
+					ui.close();
+				}
+			});
+		}
 		resp.on_hover_text(format!("{} · {} tick", marker.name, marker.time));
 	}
-	playhead(ui, layout, rect, tick, depth > 0);
+	playhead(ui, layout, rect, tick, panel.is_none());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -807,7 +842,7 @@ fn draw_slot_row(
 	state: &mut TimelineUiState,
 ) {
 	let header = Rect::from_min_size(rect.min, vec2(layout.header_width, rect.height()));
-	let response = ui.interact(header, id.with("hdr"), Sense::click());
+	let response = ui.interact(header, id.with(("hdr", &state.exposure_lock.as_ref().map(|l| &l.revision))), Sense::click());
 	let selected = matches!(&state.selection,Some(TrackSelection::Slot{path:selected, name, ..}) if selected == path && name == &slot.slot);
 	controls::list_row_bg(ui, rect, selected, false, response.hovered(), false);
 	layout.grid(ui, rect);
@@ -827,7 +862,11 @@ fn draw_slot_row(
 		let end = layout.x_for_tick(u64::from(span.end));
 		let bar = Rect::from_min_max(pos2(start, rect.top() + 3.), pos2(end, rect.bottom() - 3.));
 		let active = tick.is_some_and(|t| t >= f64::from(span.start) && t < f64::from(span.end));
-		let resp = ui.interact(bar, id.with(("exp", idx, span.start, span.end, &span.attachment)), Sense::click());
+		let resp = ui.interact(
+			bar,
+			id.with(("exp", idx, span.start, span.end, &span.attachment, state.exposure_lock.as_ref().map(|l| &l.revision))),
+			Sense::click(),
+		);
 		menus::exposure_menu(&resp, cx, layout, slot, Some(span), tick, path, clip_id, state);
 		let border = if resp.hovered() {
 			tokens::TEXT_PRIMARY
@@ -966,7 +1005,7 @@ fn draw_child_subtree(
 	draw_frame_ticks(ui, layout.lane(ruler), &layout, tick, true);
 	y += CHILD_RULER_HEIGHT;
 	if !child.markers.is_empty() {
-		draw_markers_row(ui, cx, id.with("markers"), row(y, ROW_HEIGHT), &layout, &child.markers, depth + 1, tick);
+		draw_markers_row(ui, cx, id.with("markers"), row(y, ROW_HEIGHT), &layout, &child.markers, None, tick);
 		y += ROW_HEIGHT;
 	}
 	for slot in &child.slots {
@@ -1050,7 +1089,7 @@ fn show_exposure_editor_bar(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, clip: 
 				});
 		}
 
-		if let Some(local_tick) = slot_local_tick {
+		if let Some(local_tick) = slot_local_tick.filter(|_| !state.draft_attachment.is_empty()) {
 			let local_frame = local_tick / u64::from(ticks_per_frame);
 			if ui
 				.button(format!("{} F{local_frame}", i18n::tr_key(ui.ctx(), "timeline.redraw")))
@@ -1080,37 +1119,44 @@ fn show_exposure_editor_bar(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, clip: 
 			}
 			ui.add(egui::DragValue::new(&mut state.draft_end_frame).range((state.draft_start_frame + 1)..=max_frame));
 
-			if ui.button(i18n::tr_key(ui.ctx(), "timeline.set_exposure")).clicked() && !state.draft_attachment.is_empty() {
+			if ui
+				.add_enabled(state.exposure_lock.is_some(), egui::Button::new(i18n::tr_key(ui.ctx(), "timeline.set_exposure")))
+				.clicked()
+			{
 				let start = state.draft_start_frame.saturating_mul(ticks_per_frame);
 				let end = state.draft_end_frame.saturating_mul(ticks_per_frame).min(clip_duration);
 				if start < end {
-					cx.commands.push(
-						AnimationMessage::SetExposure {
+					authoring::submit(
+						cx.commands,
+						state.exposure_lock.clone(),
+						TimelineEdit::SetExposure {
 							clip_id: target_clip_id,
-							slot: slot.slot.clone(),
-							start,
-							end,
-							attachment: Some(state.draft_attachment.clone()),
-						}
-						.into(),
+							exposure: Exposure {
+								slot: slot.slot.clone(),
+								start,
+								end,
+								attachment: (!state.draft_attachment.is_empty()).then(|| state.draft_attachment.clone()),
+							},
+						},
 					);
 				}
 			}
 
-			if let Some(span) = active_span
+			if let Some(span) = active_span.filter(|_| state.exposure_lock.is_some())
 				&& ui
 					.button(i18n::tr_key(ui.ctx(), "timeline.clear_span"))
 					.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.clear_span_tooltip"))
 					.clicked()
 			{
-				cx.commands.push(
-					AnimationMessage::RemoveExposure {
+				authoring::submit(
+					cx.commands,
+					state.exposure_lock.clone(),
+					TimelineEdit::RemoveExposure {
 						clip_id: target_clip_id,
 						slot: slot.slot.clone(),
 						start: span.start,
 						end: span.end,
-					}
-					.into(),
+					},
 				);
 			}
 
@@ -1166,6 +1212,17 @@ mod tests {
 		commands: Vec<Message>,
 	}
 
+	fn expected_edit(operation: TimelineEdit) -> Message {
+		use graphite_editor::messages::animation::contract::authoring::{AuthoringCommit, AuthoringEdit};
+		AnimationMessage::CommitAuthoring {
+			commit: Box::new(AuthoringCommit {
+				transaction: swing_panel().authoring_header().unwrap(),
+				edit: AuthoringEdit::Timeline { operation },
+			}),
+		}
+		.into()
+	}
+
 	fn swing_host() -> TimelineHost {
 		let doc_id = DocumentId(1);
 		let mut host = TimelineHost::default();
@@ -1214,9 +1271,90 @@ mod tests {
 					let mut panel = ui.new_child(UiBuilder::new().max_rect(rect));
 					panel.shrink_clip_rect(rect);
 					show(&mut panel, &mut cx, Id::unique("timeline"));
+					super::super::symbols::override_dialog(ui, &mut cx);
 				},
 				swing_host(),
 			)
+	}
+
+	#[test]
+	fn authoring_dialog_uses_original_revision_and_preserves_chinese_names() {
+		for &locale in i18n::Locale::ALL {
+			let mut h = harness();
+			let tr = |key| i18n::translate(locale, key);
+			i18n::set_context_locale(&h.ctx, locale);
+			h.set_size(vec2(400., 540.));
+			h.run();
+			for action in ["timeline.new_clip", "timeline.new_slot", "timeline.new_marker"] {
+				h.state_mut().commands.clear();
+				h.get_by_label(tr("timeline.edit")).click();
+				h.run();
+				h.get_by_label(tr(action)).click();
+				h.run();
+				let name = if action == "timeline.new_marker" { "sword_pass" } else { "短剑" };
+				h.get_by_role(egui::Role::TextInput).click();
+				h.run();
+				h.get_by_role(egui::Role::TextInput).type_text(name);
+				h.run();
+				assert!(h.state().commands.is_empty());
+				h.get_by_label(tr("timeline.confirm")).click();
+				h.run();
+				let [Message::Animation(AnimationMessage::CommitAuthoring { commit })] = &h.state().commands[..] else {
+					panic!("expected one commit for {action}")
+				};
+				assert_eq!(commit.transaction, swing_panel().authoring_header().unwrap());
+				let graphite_editor::messages::animation::contract::authoring::AuthoringEdit::Timeline { operation } = &commit.edit else {
+					panic!()
+				};
+				match operation {
+					TimelineEdit::CreateClip { name, duration, .. } => {
+						assert_eq!(name, "短剑");
+						assert_eq!(duration.get(), 24000);
+					}
+					TimelineEdit::CreateSlot { slot, joint, .. } => {
+						assert_eq!(slot, "短剑");
+						assert_eq!(*joint, None);
+					}
+					TimelineEdit::CreateMarker { marker, .. } => {
+						assert_eq!(marker.name, "sword_pass");
+						assert_eq!(marker.time, 12000);
+					}
+					_ => panic!(),
+				}
+			}
+			h.state_mut().commands.clear();
+			h.get_by_label(tr("timeline.edit")).click();
+			h.run();
+			h.get_by_label(tr("timeline.add_exposure")).click();
+			h.run();
+			h.get_by_label(tr("timeline.confirm"));
+			h.state_mut().stores.portfolio.animation_panels.get_mut(&DocumentId(1)).unwrap().document_revision = "rev-2".into();
+			h.run();
+			assert!(h.query_by_label(tr("timeline.confirm")).is_none());
+			assert!(h.state().commands.is_empty());
+		}
+	}
+
+	#[test]
+	fn sorted_marker_context_deletion_commits_source_index_after_confirmation() {
+		let mut h = harness();
+		let panel = h.state_mut().stores.portfolio.animation_panels.get_mut(&DocumentId(1)).unwrap();
+		panel.active_clip.as_mut().unwrap().markers[0].source_index = Some(3);
+		h.run();
+		h.get_by_label("sword_pass · 12000 tick").click_secondary();
+		h.run();
+		h.get_by_label("Delete Marker").click();
+		h.run();
+		assert!(h.state().commands.is_empty());
+		h.get_by_label("Delete").click();
+		h.run();
+		assert_eq!(
+			h.state().commands,
+			[expected_edit(TimelineEdit::DeleteMarker {
+				clip_id: ClipId(101),
+				source_index: 3
+			})]
+		);
 	}
 
 	#[test]
@@ -1303,17 +1441,12 @@ mod tests {
 		h.state_mut().commands.clear();
 		h.get_by_label("Clear Span").click();
 		h.step();
-		assert!(
-			h.state().commands.contains(
-				&AnimationMessage::RemoveExposure {
-					clip_id: ClipId(101),
-					slot: "armArt".into(),
-					start: 12_000,
-					end: 14_000,
-				}
-				.into()
-			)
-		);
+		assert!(h.state().commands.contains(&expected_edit(TimelineEdit::RemoveExposure {
+			clip_id: ClipId(101),
+			slot: "armArt".into(),
+			start: 12000,
+			end: 14000
+		}),));
 
 		h.state_mut().commands.clear();
 		h.get_by_label("Undo").click();
@@ -1478,18 +1611,15 @@ mod tests {
 		h.run();
 		h.get_by_label("Set Exposure").click();
 		h.run();
-		assert!(
-			h.state().commands.contains(
-				&AnimationMessage::SetExposure {
-					clip_id: ClipId(101),
-					slot: "armArt".into(),
-					start: 12000,
-					end: 14000,
-					attachment: Some("smear".into())
-				}
-				.into()
-			)
-		);
+		assert!(h.state().commands.contains(&expected_edit(TimelineEdit::SetExposure {
+			clip_id: ClipId(101),
+			exposure: Exposure {
+				slot: "armArt".into(),
+				start: 12000,
+				end: 14000,
+				attachment: Some("smear".into())
+			}
+		})));
 		for label in ["hand #20 · Shared definition", "sword #30 · Shared definition", "glow #41 · Instance override", "light · lit"] {
 			h.get_by_label(label).click();
 			h.run();
@@ -1659,12 +1789,14 @@ mod tests {
 					h.run();
 					assert_eq!(
 						h.state().commands,
-						[Message::from(AnimationMessage::SetExposure {
+						[expected_edit(TimelineEdit::SetExposure {
 							clip_id: ClipId(101),
-							slot: "armArt".into(),
-							start,
-							end,
-							attachment: Some("smear".into()),
+							exposure: Exposure {
+								slot: "armArt".into(),
+								start,
+								end,
+								attachment: Some("smear".into())
+							}
 						})]
 					);
 				}

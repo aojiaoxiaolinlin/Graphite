@@ -2,6 +2,7 @@
 //! through a secondary wire, so the layer panel has one owner for the original child layers.
 
 mod bindings;
+pub(super) mod authoring;
 
 use bindings::{owner, sources};
 

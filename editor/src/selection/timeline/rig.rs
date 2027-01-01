@@ -1,6 +1,6 @@
 //! Rig operations only mutate the transaction's working copy. Joint storage order is
 //! independent of hierarchy order because the skin pools use numeric joint indices.
-use super::{Error, SelectionError, skin};
+use super::{Error, SelectionError, name_ok, skin};
 use crate::messages::animation::contract::authoring::{AuthoringEdit, RigEdit, SocketBinding};
 use crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface;
 use crate::selection::symbols::placement_matrix;
@@ -12,13 +12,6 @@ use std::collections::BTreeMap;
 
 fn invalid(reason: &str) -> Error {
 	SelectionError::InvalidParameter(reason.into()).into()
-}
-
-fn name_ok(name: &str) -> Result<(), Error> {
-	if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
-		return Err(invalid("Use a nonempty name without control characters or surrounding whitespace"));
-	}
-	Ok(())
 }
 
 // On a blank page the first click also creates the playable, metadata-only
