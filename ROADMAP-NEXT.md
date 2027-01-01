@@ -1,6 +1,6 @@
 # Graphite 近期开发路线
 
-**2027-01-01 · 集成基线 `develop@bf461089d`（PR #50）**。第八阶段已合入 Bevy 挂点跟随、分层播放、跨循环标记和可取消的多片段序列导出。桌面默认使用 egui。Windows 原生 IPC 和输入法仍待实机验证。
+**2027-01-01 · 集成基线 `develop@1b662b043`（PR #51）**。第八阶段已通过三工作区验收（2,228 项测试通过）。桌面默认使用 egui。**不等待 Windows 实机节点，第九阶段在 WSL 立即推进**：补齐画师“从零用 UI 搭建骨骼、蒙皮权重与元件/片段”的创作闭环，并并行完成上游交点切割（PR #5315）与画布文字工具（PR #5333）的评估融合；真人画师试用、Windows 原生 IPC、原生 IME 与硬件呈现复测留在 Windows 节点上线后执行。
 
 [长期路线](ROADMAP.md) · [桌面工作台设计](DESKTOP-UI-DESIGN.md) · [三工作区验收与复现命令](PROGRESS.md#第八阶段) · [动画创作](node-graph/rfcs/2d-animation.md) · [G2DA 格式](node-graph/rfcs/2d-animation-format.md)
 
@@ -28,14 +28,37 @@
 
 [五项交互各三轮](PROGRESS.md#第七阶段)使用 WSL2 的 Vulkan 软件渲染。在静态底图上播放并发 MCP，等待几何的写入从 351/360 降到 0/360，超过 25 ms 的窗口间隔从 25/996 降到 5/1,041，360 个标记全部呈现。四联图展开时拖帧输入 P95 从 81.295 降到 65.437 ms，压感输入 P95 从 99.947 升到 103.737 ms。压感另测三轮，合并六轮 P95 从 99.917 降到 96.539 ms，最大值从 140.255 升到 174.385 ms。需继续关注重负载下的视口更新，Windows 的单次编辑器停顿仍待同机复查。
 
-## 第六阶段待办 · Windows 节点上线后验收
+## 第九阶段 · WSL 并行推进（从零创作闭环 + 上游能力融合）
 
-两项均在 `backlog`，待 Windows 节点上线后由「规划执行测试1」从届时最新的 `develop` 分别切分支。将 `CARGO_TARGET_DIR` 设为表中 D 盘目录，临时文件放在 `D:\graphite_target\tmp`，在 PR 和任务中记录系统环境、命令与实测结果。PR #41 使用临时回环做性能测量，WSL2 实窗覆盖中文存取，以下两项仍需 Windows 原生验证。
+前八阶段已打通“打开已有角色工程 → 修帧/摆 IK/调曲线/AI 协作 → 导出 G2DA 与序列 → Bevy 回放”。第九阶段补齐**空白画布纯鼠标从零搭建角色骨架、蒙皮权重与元件/片段**的交互工具，并评估融合两项高价值上游改动。
+
+### Phase 9 契约先行
+
+先向 `develop` 合入轻量契约分支 `feature/phase9-authoring-contract`，约定新建/编辑骨骼、Rest Pose、2-bone IK 链、自动绑皮权重、插槽/挂点绑定，以及“选中图层转为共享元件 / 新建片段与标记”的 `editor` 消息、单步撤销事务与增量面板同步接口，再并行切出各分支。
+
+### 第一波并行分支（WSL 直接推进）
+
+| 建议分支 | 方向 | 首个可交付结果 | 验收方式 |
+| --- | --- | --- | --- |
+| `feature/rig-authoring` | 从零建骨 | 画布交互式建骨工具：点击创建/连接/删改父子骨骼、编辑绑定初始姿势（Rest Pose）、绑定 2-bone IK 链与命名挂点，全量走单步撤销事务 | 空白文档中纯鼠标建出“根骨 → 上臂 → 前臂 → 手腕”链与剑尖挂点，切换至绑定/动画工作区可直接拖拽 IK 摆姿，撤销/重做与保存重开一致。[绑定面板](desktop/ui-egui/src/components/panels/workbench/rig.rs) · [绑定覆盖层](editor/src/messages/portfolio/document/overlays/animation_overlays.rs) |
+| `feature/skin-weight-authoring` | 绑皮与权重 | 一键按骨骼距离自动生成蒙皮网格与初始权重 + 画布顶点权重微调/笔刷 + 图层到插槽/附件的桌面绑定入口，与绑定检查器打通 | 对手绘闭合矢量角色一键自动绑皮并微调肘部权重，拖拽 IK 目标时网格平滑变形、无断裂，导出 G2DA 在独立播放器与 Bevy 中与视口一致。[蒙皮运行时](animation-runtime/animation-rig/src/lib.rs) |
+| `feature/symbol-clip-authoring` | 从零建元件与片段 | 选中图层“一键转为共享元件（Convert to Symbol）”，并在时间轴/元件库直接新建 Clip、插槽、曝光区间与时间标记 | 从空白画布画一把剑并一键转为共享元件、复制出第二个实例、新建片段并添加曝光与 `sword_pass` 标记，修改共享定义同步生效，单步撤销准确。[元件面板](desktop/ui-egui/src/components/panels/symbols.rs) · [时间轴面板](desktop/ui-egui/src/components/panels/timeline.rs) |
+| `feature/upstream-topology-eval` | 上游几何融合 | 对照上游 [PR #5315](https://github.com/GraphiteEditor/Graphite/pull/5315) 的 `Intersection Points` / `Planar Cells` 与[本地拓扑切割](node-graph/libraries/vector-types/src/vector/topology.rs)，输出比对结论并按需融合算法与节点 | 复用重叠矩形、八字曲线、T 形交点样例，核对交点、面数、独立填色与拖动共享边界后的无缝衔接，无回归现有拓扑测试 |
+| `feature/upstream-canvas-text-eval` | 上游文字工具评估 | 对照上游 [PR #5333](https://github.com/GraphiteEditor/Graphite/pull/5333) 与本地 [egui 画布输入](desktop/ui-egui/src/components/panels/document/text_input.rs)，梳理面板与画布焦点、组合输入、选区、撤销与 F5–F9 快捷键抑制边界，沉淀适配方案或前置改造 | 在 Linux 实窗验证面板输入框与画布文字的焦点切换、中文预编辑、撤销及快捷键抑制，输出与 `AOJIAO-41` 衔接的验收清单 |
+
+### 第二波 · 第九阶段集成验收（WSL）
+
+在空白文档中**不依赖预设样例脚本**，纯桌面交互完成“矢量绘制 → 交点填色 → 一键转共享元件 → 建骨 + IK + 自动绑皮与权重微调 → 曝光与曲线打帧 → 导出 G2DA + PNG/SVG 序列 → Bevy 回放核对”，要求跨端最大轮廓误差严格 `< 0.5 px`，三工作区全量测试零退化，并更新 [PROGRESS.md](PROGRESS.md)。
+
+## Windows 实机专项（待 Windows 节点上线后验收）
+
+以下任务均需原生 Windows GPU / 键鼠压感 / 系统 IME 环境，在 Windows 节点上线后由「规划执行测试1」从届时最新的 `develop` 分别切分支执行。将 `CARGO_TARGET_DIR` 设为表中 D 盘目录，临时文件放在 `D:\graphite_target\tmp`，在 PR 和任务中记录系统环境、命令与实测结果。
 
 | 专项 | 剩余工作 | 验收条件 |
 | --- | --- | --- |
 | AOJIAO-44 · `feature/windows-native-ipc` · `D:\graphite_target\p6-w1-win-ipc` | 桌面仅监听 `127.0.0.1`，支持动态端口发现、`graphite-mcp --connect` 读取端点和断线重连。适配桌面验收与交互压测脚本，保留 Unix 套接字 | 跑通 Windows 桌面与 MCP 测试和 IPC 第 1–7 步，核对超时、`Busy` / `StaleDocument` 与 Linux 一致。另用第 8 步复核取消与批量重试 |
-| AOJIAO-41 · `feature/default-egui-and-ime-polish` · `D:\graphite_target\p6-w2-egui-ime` | 沿用 PR #44 的默认 egui 构建，选择性移植上游 [PR #5314](https://github.com/GraphiteEditor/Graphite/pull/5314) 的 IME 与修饰键修复 | Windows 实测默认启动，在面板和画布输入中文，检查预编辑下划线、提交与取消、焦点切换、修饰键同步、F5–F9 抑制和不同缩放下的候选窗位置 |
+| AOJIAO-41 · `feature/default-egui-and-ime-polish` · `D:\graphite_target\p6-w2-egui-ime` | 沿用 PR #44 的默认 egui 构建，结合第九阶段 `upstream-canvas-text-eval` 结论选择性移植上游 [PR #5314](https://github.com/GraphiteEditor/Graphite/pull/5314) 的 IME 与修饰键修复 | Windows 实测默认启动，在面板和画布输入中文，检查预编辑下划线、提交与取消、焦点切换、修饰键同步、F5–F9 抑制和不同缩放下的候选窗位置 |
+| 真人画师试用与硬件压测 | 在原生 Windows 硬件加速桌面完成[画师验收任务](DESKTOP-UI-DESIGN.md#画师验收任务)分段计时，并在 Windows 原生 IPC 就绪后用[五组负载](tools/graphite-mcp/tests/egui_interaction_bench.py)复测 PR #41 的长间隔 | 记录定位 F12、辨认共享范围、改左侧剑光、修帧与批量导出的耗时与误操作次数；压测区分编辑器执行、等待几何、回填结果和窗口呈现，保留每轮最大值、`>25 ms` 间隔数与可见标记数 |
 
 ## 共同验收场景
 
@@ -44,14 +67,7 @@
 - **序列导出**。指定 `ANIMATION_RENDER_BIN`，将第 11–14 帧 PNG RGBA 逐像素、SVG 逐字节对照。取消渲染中的 48 帧 PNG 批次，确认无残留，在原目录按 24000/1001 fps 重试，核对两段共 6 帧的文件名和清单。
 - **跨端播放**。用[同源工程](animation-bevy/acceptance.py)比较编辑器、独立播放器与 Bevy 的 `swing` / `run+swing`，剑尖和轮廓误差均须小于 0.5 px。另测挂点偏移、上下身混合和跨两圈的标记顺序，保持 `animation-runtime` 零 Bevy 依赖。
 
-## 下一阶段候选方向
-
-以下方向待排期，先用同一份双角色工程评估收益。
-
-1. **真人画师试用计时**。请同一位画师在旧版与候选版中完成[同一组任务](DESKTOP-UI-DESIGN.md#画师验收任务)。分段计时定位 F12、辨认共享范围、只改左侧剑光、修帧和批量导出，记录寻找入口、误改共享定义和撤销次数。
-2. **交点与封闭区域**。对照上游 [PR #5315](https://github.com/GraphiteEditor/Graphite/pull/5315) 的 `Intersection Points` / `Planar Cells` 与[本地拓扑切割](node-graph/libraries/vector-types/src/vector/topology.rs)。先复用重叠矩形、八字曲线、T 形交点样例，比对交点、面数和拖动后的共享边间隙，再决定算法复用范围。
-3. **画布文字编辑**。上游 [PR #5333](https://github.com/GraphiteEditor/Graphite/pull/5333) 将画布编辑交给文本工具，本地仍由 [egui 处理画布输入](desktop/ui-egui/src/components/panels/document/text_input.rs)。结合 AOJIAO-41 的 IME 实测，分别检查面板和画布的焦点、组合输入、选区、撤销及快捷键抑制，再评估移植。
-4. **硬件呈现与协作**。Windows 原生 IPC 就绪后，使用[五组负载](tools/graphite-mcp/tests/egui_interaction_bench.py)复测 PR #41 的长间隔。区分编辑器执行、等待几何、回填结果和窗口呈现。保留每轮最大值、超过 25 ms 的间隔数和可见标记数。
+- **从零搭建闭环（第九阶段新增）**。空白文档纯鼠标完成建元件、建骨、IK 与自动绑皮、打帧及导出，撤销/重做与保存重开一致，Bevy 回放轮廓误差 `< 0.5 px`。
 
 ## 分支与工作目录
 
