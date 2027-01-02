@@ -301,6 +301,32 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 			}),
 		},
 		ToolDefinition {
+			name: "import_svg",
+			description: "Import clean, semantically layered SVG artwork into editable native Graphite vector layers in a single undo step without altering selection. Author SVG with meaningful `<g id=\"部件名\">` / `<path id=\"部件名\">` (or `data-name`) groups and closed paths (`Z`) for animation and automatic skinning; avoid `<filter>`, `<mask>`, `<script>`, `<foreignObject>`, and external `<image>` hrefs. Returns the new rootLayerId, recursive layerTree (`id`, `name`, `parentId`, `kind`, `closed`), and structured animation/skinning `diagnostics` so follow-up `read_paths` / `edit_layers` refinements can target exact layer IDs.",
+			input_schema: json!({
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["documentId", "revision", "svg"],
+				"properties": {
+					"documentId": { "type": "string" },
+					"revision": { "type": "string" },
+					"requestId": { "type": "string", "description": "Optional idempotency key for safe retries" },
+					"clientId": { "type": "string", "description": "Optional reference key returned in refs" },
+					"svg": { "type": "string", "description": "Clean SVG XML string using semantic `<g id=\"部件名\">` / `<path id=\"部件名\">` names and closed contours for skinning" },
+					"name": { "type": "string", "description": "Optional display name override for the imported root group" },
+					"artboardId": { "type": "string", "description": "Optional target artboard ID (mutually exclusive with parentLayerId)" },
+					"parentLayerId": { "type": "string", "description": "Optional target container group/artboard ID (mutually exclusive with artboardId)" },
+					"targetBounds": {
+						"type": "array",
+						"minItems": 2,
+						"maxItems": 2,
+						"items": vec2_schema(),
+						"description": "Optional document-space [[minX, minY], [maxX, maxY]] box to aspect-fit and align the imported artwork's visual bounds"
+					}
+				}
+			}),
+		},
+		ToolDefinition {
 			name: "edit_layers",
 			description: "Edit fill (solid hex or linear/radial gradient), stroke, opacity, blendMode, document-space transform, and path anchors/segments/insertAnchors/removeAnchors across arbitrary layers by ID in one undo step without altering selection. Supports optimistic locking (documentId+revision) and requestId idempotency.",
 			input_schema: json!({
@@ -483,7 +509,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 		},
 		ToolDefinition {
 			name: "apply_document_batch",
-			description: "Execute multiple document operations (createShapes, editLayers, groupLayers, booleanLayers, editLayerParameters, addProceduralModifier, deleteLayers, duplicateLayers, moveLayers) atomically in a single transaction and single undo step. Supports clientId / $ref in-batch references and requestId idempotency.",
+			description: "Execute multiple document operations (createShapes, importSvg, editLayers, groupLayers, booleanLayers, editLayerParameters, addProceduralModifier, deleteLayers, duplicateLayers, moveLayers) atomically in a single transaction and single undo step. Supports clientId / $ref in-batch references and requestId idempotency.",
 			input_schema: json!({
 				"type": "object",
 				"additionalProperties": false,
@@ -501,7 +527,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
 							"properties": {
 								"op": {
 									"type": "string",
-									"enum": ["createShapes", "editLayers", "groupLayers", "booleanLayers", "editLayerParameters", "addProceduralModifier", "deleteLayers", "duplicateLayers", "moveLayers"]
+									"enum": ["createShapes", "importSvg", "editLayers", "groupLayers", "booleanLayers", "editLayerParameters", "addProceduralModifier", "deleteLayers", "duplicateLayers", "moveLayers"]
 								}
 							}
 						}

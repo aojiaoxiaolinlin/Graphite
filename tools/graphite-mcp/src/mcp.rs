@@ -14,7 +14,7 @@ use std::time::Duration;
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 
-const SERVER_INSTRUCTIONS: &str = "Graphite vector document MCP server (supports headless and live desktop IPC backends). Start a session with `new_document` or `open_document` (or inspect the active document when connected to desktop), inspect the layer tree non-intrusively via `read_document` / `read_layers` / `read_paths`, apply single-undo edits using `apply_document_batch` or per-operation tools with `documentId` + `revision` optimistic locking and optional `requestId` idempotency, inspect rendered output via `export_png` (file path and/or inline MCP image), and persist projects with `save_document`.";
+const SERVER_INSTRUCTIONS: &str = "Graphite vector document MCP server (supports headless and live desktop IPC backends). Start a session with `new_document` or `open_document` (or inspect the active document when connected to desktop), draft semantically layered vector artwork via `import_svg` (using `<g id=\"部件名\">` / `<path id=\"部件名\">` with closed contours for animation/skinning) or `create_shapes`, inspect the layer tree non-intrusively via `read_document` / `read_layers` / `read_paths`, apply single-undo edits using `apply_document_batch` or per-operation tools with `documentId` + `revision` optimistic locking and optional `requestId` idempotency, inspect rendered output via `export_png` (file path and/or inline MCP image), and persist projects with `save_document`.";
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -229,6 +229,7 @@ impl<B: EngineBackend> McpServer<B> {
 			"read_paths" => map_engine_result(self.backend.read_paths(args).await),
 			"read_layer_parameters" => map_engine_result(self.backend.read_layer_parameters(args).await),
 			"create_shapes" => map_engine_result(self.backend.create_shapes(args).await),
+			"import_svg" => map_engine_result(self.backend.import_svg(args).await),
 			"edit_layers" => map_engine_result(self.backend.edit_layers(args).await),
 			"edit_layer_parameters" => map_engine_result(self.backend.edit_layer_parameters(args).await),
 			"add_procedural_modifier" => map_engine_result(self.backend.add_procedural_modifier(args).await),

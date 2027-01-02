@@ -26,6 +26,7 @@ pub(super) enum Cached {
 #[derive(Debug, Default)]
 pub(crate) struct IdempotencyCache {
 	entries: HashMap<(DocumentId, String), Cached>,
+	svg_imports: HashMap<(DocumentId, String), Arc<super::svg::ImportSvgOutcome>>,
 	order: VecDeque<(DocumentId, String)>,
 }
 
@@ -42,8 +43,19 @@ impl IdempotencyCache {
 		self.entries.get(&(document_id, request_id.to_owned()))
 	}
 
+	pub(super) fn get_svg_import(&self, document_id: DocumentId, request_id: &str) -> Option<&Arc<super::svg::ImportSvgOutcome>> {
+		self.svg_imports.get(&(document_id, request_id.to_owned()))
+	}
+
 	pub(crate) fn insert(&mut self, document_id: DocumentId, request_id: String, record: IdempotentRecord) {
+		self.svg_imports.remove(&(document_id, request_id.clone()));
 		self.cache(document_id, request_id, Cached::Edit(record));
+	}
+
+	pub(super) fn insert_svg_import(&mut self, document_id: DocumentId, request_id: String, record: IdempotentRecord, outcome: Arc<super::svg::ImportSvgOutcome>) {
+		let key = (document_id, request_id.clone());
+		self.cache(document_id, request_id, Cached::Edit(record));
+		self.svg_imports.insert(key, outcome);
 	}
 
 	pub(super) fn cache(&mut self, document_id: DocumentId, request_id: String, record: Cached) {
@@ -53,6 +65,7 @@ impl IdempotencyCache {
 				&& let Some(oldest) = self.order.pop_front()
 			{
 				self.entries.remove(&oldest);
+				self.svg_imports.remove(&oldest);
 			}
 			self.order.push_back(key.clone());
 		}

@@ -31,6 +31,7 @@ mod procedural;
 mod procedural_bake;
 #[cfg(test)]
 mod procedural_tests;
+mod svg;
 mod symbols;
 pub mod timeline;
 mod transform;
@@ -48,6 +49,7 @@ pub use procedural_bake::{
 	AuthoringBakeDiagnostic, BakeDiagnosticCode, BakeDiagnosticSeverity, BakePeriodicMotion, BakePeriodicMotionOutcome, BakeableProceduralLayer, PeriodicFitMode, ProceduralBakeAnalysis,
 	SuggestedBakeStrategy,
 };
+pub use svg::{ImportSvg, ImportSvgOutcome, ImportedSvgLayerNode, SvgFeatureNotice, SvgImportDiagnostics, SvgOpenPathDiagnostic};
 pub use symbols::{EditSymbol, SymbolDefinition, SymbolInstance, SymbolOperation, SymbolSnapshot};
 pub use transform::SelectionTransform;
 
@@ -297,6 +299,8 @@ pub enum SelectionError {
 	InvalidParameter(String),
 	#[error("{0}")]
 	InvalidSymbol(String),
+	#[error("{0}")]
+	InvalidSvg(String),
 }
 
 fn layer_id(layer: LayerNodeIdentifier) -> String {
@@ -790,6 +794,22 @@ impl Editor {
 			Some(idempotency::Cached::Proposal(_)) => Err(SelectionError::InvalidRequestId),
 			None => Ok(None),
 		}
+	}
+
+	fn check_idempotent_svg(&self, document_id: &str, request_id: &str) -> Result<Option<ImportSvgOutcome>, SelectionError> {
+		if self.cached_request(document_id, request_id)?.is_none() {
+			return Ok(None);
+		}
+		let (id, document) = self.selection_document()?;
+		let Some(saved) = self.idempotency.get_svg_import(id, request_id) else {
+			return Err(SelectionError::InvalidRequestId);
+		};
+		let mut outcome = (**saved).clone();
+		outcome.document_id = id.0.to_string();
+		outcome.revision = document.current_hash().to_string();
+		outcome.geometry_pending = self.dispatcher.message_handlers.portfolio_message_handler.executor.geometry_pending(id);
+		outcome.replayed = true;
+		Ok(Some(outcome))
 	}
 
 	fn cached_request(&self, document_id: &str, request_id: &str) -> Result<Option<&idempotency::Cached>, SelectionError> {

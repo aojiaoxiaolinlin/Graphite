@@ -30,6 +30,7 @@ pub trait EngineBackend {
 	fn read_paths(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>>;
 	fn read_layer_parameters(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>>;
 	fn create_shapes(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>>;
+	fn import_svg(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>>;
 	fn edit_layers(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>>;
 	fn edit_layer_parameters(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>>;
 	fn add_procedural_modifier(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>>;
@@ -101,6 +102,13 @@ impl EngineBackend for HeadlessEngine {
 		Box::pin(async move {
 			let request = serde_json::from_value(args).map_err(|e| EngineError::invalid_params(format!("Invalid arguments for create_shapes: {e}")))?;
 			to_value(HeadlessEngine::create_shapes(self, &request).await?)
+		})
+	}
+
+	fn import_svg(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>> {
+		Box::pin(async move {
+			let request = serde_json::from_value(args).map_err(|e| EngineError::invalid_params(format!("Invalid arguments for import_svg: {e}")))?;
+			to_value(HeadlessEngine::import_svg(self, &request).await?)
 		})
 	}
 
@@ -435,6 +443,10 @@ impl EngineBackend for DesktopIpcBackend {
 
 	fn create_shapes(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>> {
 		Box::pin(async move { self.call("create_shapes", args).await })
+	}
+
+	fn import_svg(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>> {
+		Box::pin(async move { self.call("import_svg", args).await })
 	}
 
 	fn edit_layers(&mut self, args: Value) -> BoxFuture<'_, EngineResult<Value>> {

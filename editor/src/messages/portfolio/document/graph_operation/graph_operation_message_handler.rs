@@ -588,8 +588,8 @@ impl MessageHandler<GraphOperationMessage, GraphOperationMessageContext<'_>> for
 				insert_index,
 				center,
 			} => {
-				let tree = match parse_imported_svg(&svg) {
-					Ok(t) => t,
+				let (tree, node_names) = match parse_imported_svg_with_names(&svg) {
+					Ok(parsed) => parsed,
 					Err(e) => {
 						responses.add(DialogMessage::DisplayDialogError {
 							title: "SVG parsing failed".to_string(),
@@ -602,8 +602,8 @@ impl MessageHandler<GraphOperationMessage, GraphOperationMessageContext<'_>> for
 
 				// The placement transform positions the root group in document space.
 				// When centering (paste at cursor/viewport), shift so the SVG is centered at the transform origin.
-				// When not centering (file-open flow), content stays at viewport coordinates (usvg's viewBox mapping
-				// already places it in [0, width] × [0, height]); the artboard's X/Y handles the viewBox origin offset.
+				// When not centering (file-open / exact-bounds flow), content stays at viewport coordinates (usvg's viewBox
+				// mapping already places it in [0, width] × [0, height]); the artboard's X/Y handles the viewBox origin offset.
 				let mut placement_transform = if center {
 					// Center on the actual rendered content bounds rather than the viewbox size.
 					// An SVG may have a viewbox larger than its content, so using viewport_size/2 would place the cursor
@@ -616,7 +616,9 @@ impl MessageHandler<GraphOperationMessage, GraphOperationMessageContext<'_>> for
 				} else {
 					transform
 				};
-				placement_transform.translation = placement_transform.translation.round();
+				if center {
+					placement_transform.translation = placement_transform.translation.round();
+				}
 
 				let gradient_info = SvgGradientInfo {
 					graphite_gradients: extract_graphite_gradient_stops(&svg),
@@ -625,13 +627,21 @@ impl MessageHandler<GraphOperationMessage, GraphOperationMessageContext<'_>> for
 
 				// Pass identity so each leaf layer receives only its SVG-native transform from `abs_transform`.
 				// The placement offset is then applied once to the root group layer below.
-				import_usvg_node(&mut modify_inputs, &usvg::Node::Group(Box::new(tree.root().clone())), id, parent, insert_index, &gradient_info);
+				import_usvg_node(
+					&mut modify_inputs,
+					&usvg::Node::Group(Box::new(tree.root().clone())),
+					id,
+					parent,
+					insert_index,
+					&gradient_info,
+					&node_names,
+				);
 
 				// After import, `layer_node` is set to the root group. Apply the placement transform to it
 				// (skipped automatically when identity, so file-open with content at origin creates no Transform node).
 				modify_inputs.transform_set(placement_transform, TransformIn::Local, false);
 
-				if let Some(name) = name {
+				if let Some(name) = name.or(node_names.root_name) {
 					network_interface.set_display_name(&id, name, &[]);
 				}
 			}
@@ -650,9 +660,127 @@ struct ArtboardInfo {
 	merge_node: NodeId,
 }
 
+const INKSCAPE_NAMESPACE: &str = "http://www.inkscape.org/namespaces/inkscape";
+const SYNTHETIC_SVG_NAME_PREFIX: &str = "__graphite_svg_name_";
+
+/// Semantic layer names pre-parsed from raw SVG XML (`id`, `data-name`, `inkscape:label`).
+#[derive(Debug, Default)]
+pub(crate) struct SvgNodeNames {
+	pub(crate) root_name: Option<String>,
+	pub(crate) id_to_label: HashMap<String, String>,
+}
+
+fn prepare_svg_semantic_names(svg: &str) -> (std::borrow::Cow<'_, str>, SvgNodeNames) {
+	let Ok(doc) = usvg::roxmltree::Document::parse(svg) else {
+		return (std::borrow::Cow::Borrowed(svg), SvgNodeNames::default());
+	};
+
+	let mut names = SvgNodeNames::default();
+	let mut injections: Vec<(usize, String)> = Vec::new();
+	let mut counter: usize = 0;
+
+	let element_label = |node: usvg::roxmltree::Node<'_, '_>| -> Option<String> {
+		node.attribute("data-name")
+			.or_else(|| node.attribute((INKSCAPE_NAMESPACE, "label")))
+			.map(str::trim)
+			.filter(|s| !s.is_empty())
+			.map(str::to_owned)
+	};
+
+	let root = doc.root_element();
+	if root.tag_name().name() == "svg" {
+		names.root_name = element_label(root).or_else(|| root.attribute("id").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+	}
+
+	let bytes = svg.as_bytes();
+	for node in doc.descendants() {
+		if !node.is_element() || node == root {
+			continue;
+		}
+		if !matches!(
+			node.tag_name().name(),
+			"g" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "text" | "image" | "use"
+		) {
+			continue;
+		}
+
+		let Some(label) = element_label(node) else { continue };
+		if let Some(existing_id) = node.attribute("id").map(str::trim).filter(|s| !s.is_empty()) {
+			names.id_to_label.insert(existing_id.to_owned(), label);
+			continue;
+		}
+
+		// Inject a synthetic `id` right after `<tagName` so usvg preserves the node and its identity.
+		let start = node.range().start;
+		if start >= bytes.len() || bytes[start] != b'<' {
+			continue;
+		}
+		let mut pos = start + 1;
+		while pos < bytes.len() && !matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+			pos += 1;
+		}
+		if pos <= start + 1 || pos >= bytes.len() {
+			continue;
+		}
+
+		let mut synthetic_id = format!("{SYNTHETIC_SVG_NAME_PREFIX}{counter}");
+		counter += 1;
+		while svg.contains(&synthetic_id) {
+			synthetic_id = format!("{SYNTHETIC_SVG_NAME_PREFIX}{counter}");
+			counter += 1;
+		}
+		injections.push((pos, synthetic_id.clone()));
+		names.id_to_label.insert(synthetic_id, label);
+	}
+
+	if injections.is_empty() {
+		return (std::borrow::Cow::Borrowed(svg), names);
+	}
+
+	let extra_len: usize = injections.iter().map(|(_, id)| id.len() + 6).sum();
+	let mut rewritten = String::with_capacity(svg.len() + extra_len);
+	let mut cursor = 0;
+	for (offset, synthetic_id) in injections {
+		if offset >= cursor && offset <= svg.len() {
+			rewritten.push_str(&svg[cursor..offset]);
+			rewritten.push_str(" id=\"");
+			rewritten.push_str(&synthetic_id);
+			rewritten.push('"');
+			cursor = offset;
+		}
+	}
+	rewritten.push_str(&svg[cursor..]);
+	(std::borrow::Cow::Owned(rewritten), names)
+}
+
+fn resolve_svg_node_name(node: &usvg::Node, node_names: &SvgNodeNames) -> Option<String> {
+	let raw_id = node.id().trim();
+	if raw_id.is_empty() {
+		return None;
+	}
+	if let Some(label) = node_names.id_to_label.get(raw_id) {
+		return Some(label.clone());
+	}
+	if raw_id.starts_with(SYNTHETIC_SVG_NAME_PREFIX) {
+		return None;
+	}
+	Some(raw_id.to_owned())
+}
+
+/// Parses an SVG to import, returning both the `usvg::Tree` and pre-parsed semantic layer names.
+pub(crate) fn parse_imported_svg_with_names(svg: &str) -> Result<(usvg::Tree, SvgNodeNames), usvg::Error> {
+	let (prepared_svg, node_names) = prepare_svg_semantic_names(svg);
+	let tree = parse_imported_svg_raw(&prepared_svg)?;
+	Ok((tree, node_names))
+}
+
 /// Parses an SVG to import, where the bundled fallback font stands in for every font family.
 /// usvg drops any `<text>` it has no font to lay out with, and it has none by default.
 pub fn parse_imported_svg(svg: &str) -> Result<usvg::Tree, usvg::Error> {
+	parse_imported_svg_raw(svg)
+}
+
+fn parse_imported_svg_raw(svg: &str) -> Result<usvg::Tree, usvg::Error> {
 	let fonts = usvg::FontdbResolver::new(|| {
 		let mut font_database = usvg::fontdb::Database::new();
 		font_database.load_font_data(FALLBACK_FONT_RESOURCE.to_vec());
@@ -908,13 +1036,25 @@ fn parse_hex_stop_color(hex: &str, opacity: f32) -> Option<Color> {
 /// interact with any existing layers in the parent stack. All descendant layers use a lightweight
 /// O(n) import path that skips collision detection and instead calculates positions directly from
 /// the known tree structure.
-fn import_usvg_node(modify_inputs: &mut ModifyInputsContext, node: &usvg::Node, id: NodeId, parent: LayerNodeIdentifier, insert_index: usize, gradient_info: &SvgGradientInfo) {
+fn import_usvg_node(
+	modify_inputs: &mut ModifyInputsContext,
+	node: &usvg::Node,
+	id: NodeId,
+	parent: LayerNodeIdentifier,
+	insert_index: usize,
+	gradient_info: &SvgGradientInfo,
+	node_names: &SvgNodeNames,
+) {
 	let layer = modify_inputs.create_layer(id);
 
 	modify_inputs.network_interface.move_layer_to_stack(layer, parent, insert_index, &[]);
 	modify_inputs.layer_node = Some(layer);
 	if let Some(upstream_layer) = layer.next_sibling(modify_inputs.network_interface.document_metadata()) {
 		modify_inputs.network_interface.shift_node(&upstream_layer.to_node(), IVec2::new(0, STACK_VERTICAL_GAP), &[]);
+	}
+
+	if let Some(display_name) = resolve_svg_node_name(node, node_names) {
+		modify_inputs.network_interface.set_display_name(&id, display_name, &[]);
 	}
 
 	match node {
@@ -928,7 +1068,7 @@ fn import_usvg_node(modify_inputs: &mut ModifyInputsContext, node: &usvg::Node, 
 			modify_inputs.import = true;
 
 			for child in group.children() {
-				if let Some(extent) = import_usvg_node_inner(modify_inputs, child, NodeId::new(), layer, 0, gradient_info, &mut group_extents_map) {
+				if let Some(extent) = import_usvg_node_inner(modify_inputs, child, NodeId::new(), layer, 0, gradient_info, node_names, &mut group_extents_map) {
 					child_extents_svg_order.push(extent);
 				}
 			}
@@ -963,6 +1103,7 @@ fn import_usvg_node(modify_inputs: &mut ModifyInputsContext, node: &usvg::Node, 
 ///
 /// The subtree extent represents the additional vertical grid units that this node's descendants
 /// occupy below the node's position. This is used to calculate correct y_offsets between siblings.
+#[allow(clippy::too_many_arguments)]
 fn import_usvg_node_inner(
 	modify_inputs: &mut ModifyInputsContext,
 	node: &usvg::Node,
@@ -970,6 +1111,7 @@ fn import_usvg_node_inner(
 	parent: LayerNodeIdentifier,
 	insert_index: usize,
 	gradient_info: &SvgGradientInfo,
+	node_names: &SvgNodeNames,
 	group_extents_map: &mut HashMap<LayerNodeIdentifier, Vec<u32>>,
 ) -> Option<u32> {
 	if !usvg_node_makes_layer(node) {
@@ -981,11 +1123,15 @@ fn import_usvg_node_inner(
 	modify_inputs.network_interface.move_layer_to_stack_for_import(layer, parent, insert_index, &[]);
 	modify_inputs.layer_node = Some(layer);
 
+	if let Some(display_name) = resolve_svg_node_name(node, node_names) {
+		modify_inputs.network_interface.set_display_name(&id, display_name, &[]);
+	}
+
 	match node {
 		usvg::Node::Group(group) => {
 			let mut child_extents: Vec<u32> = Vec::new();
 			for child in group.children() {
-				if let Some(extent) = import_usvg_node_inner(modify_inputs, child, NodeId::new(), layer, 0, gradient_info, group_extents_map) {
+				if let Some(extent) = import_usvg_node_inner(modify_inputs, child, NodeId::new(), layer, 0, gradient_info, node_names, group_extents_map) {
 					child_extents.push(extent);
 				}
 			}
@@ -1018,7 +1164,7 @@ fn import_usvg_node_inner(
 
 /// Whether importing a node gives it a layer, which hidden text and an image that's hidden or holds an SVG don't get, nor a group of nothing else (as usvg wraps each image in one).
 /// O(1) for most groups, as the search ends at the first child that gets a layer.
-fn usvg_node_makes_layer(node: &usvg::Node) -> bool {
+pub(crate) fn usvg_node_makes_layer(node: &usvg::Node) -> bool {
 	match node {
 		usvg::Node::Group(group) => group.children().iter().any(usvg_node_makes_layer),
 		usvg::Node::Image(image) => image.is_visible() && usvg_raster_image_data(image).is_some(),

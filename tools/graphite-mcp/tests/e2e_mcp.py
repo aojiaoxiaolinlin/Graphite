@@ -124,6 +124,7 @@ def run_e2e(binary: Path, output: Path):
             "read_paths",
             "read_layer_parameters",
             "create_shapes",
+            "import_svg",
             "edit_layers",
             "edit_layer_parameters",
             "add_procedural_modifier",
@@ -571,6 +572,153 @@ def run_e2e(binary: Path, output: Path):
         assert override[0]["joints"]["arm"]["local"]["rotation"] == 0.25
         assert override[0]["slots"][0]["attachment"] == "redrawn"
         print("Layered preview matched IK sample, placement skin and IK weight overrides verified")
+
+        # 7. AI SVG draft -> visual inspect -> point-by-point refinement -> undo/redo/idempotency/diagnostics/reopen
+        def find_tree_node(node, target_name):
+            if node["name"] == target_name:
+                return node
+            for child in node.get("children", []):
+                found = find_tree_node(child, target_name)
+                if found is not None:
+                    return found
+            return None
+
+        svg_doc, _ = client.call_tool("new_document", {"name": "AI SVG 短剑协作"})
+        svg_initial_count = len(svg_doc["layers"])
+        sword_svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 300" width="200" height="300">
+            <defs>
+                <linearGradient id="bladeGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#e3f2fd"/>
+                    <stop offset="100%" stop-color="#546e7a"/>
+                </linearGradient>
+            </defs>
+            <g id="短剑">
+                <path id="剑身" d="M 100 20 L 116 180 L 84 180 Z" fill="url(#bladeGrad)" stroke="#263238" stroke-width="2"/>
+                <rect id="护手" x="55" y="180" width="90" height="18" fill="#d4af37" stroke="#5d4037" stroke-width="2"/>
+                <path data-name="剑柄" d="M 90 198 L 110 198 L 110 270 L 90 270 Z" fill="#5d4037"/>
+            </g>
+        </svg>"""
+        svg_payload = {
+            **version(svg_doc),
+            "requestId": "mcp-svg-sword-1",
+            "svg": sword_svg,
+            "name": "短剑素材",
+            "targetBounds": [[40.0, 20.0], [240.0, 320.0]],
+        }
+        svg_out, _ = client.call_tool("import_svg", svg_payload)
+        assert svg_out["replayed"] is False
+        assert svg_out["layerTree"]["name"] == "短剑素材"
+        sword_grp = find_tree_node(svg_out["layerTree"], "短剑")
+        svg_blade = find_tree_node(svg_out["layerTree"], "剑身")
+        svg_guard = find_tree_node(svg_out["layerTree"], "护手")
+        svg_handle = find_tree_node(svg_out["layerTree"], "剑柄")
+        assert sword_grp is not None and sword_grp["kind"] == "group"
+        assert svg_blade is not None and svg_blade["closed"] is True
+        assert svg_guard is not None and svg_guard["closed"] is True
+        assert svg_handle is not None and svg_handle["closed"] is True
+        assert svg_out["diagnostics"]["pathCount"] == 3
+        assert svg_out["diagnostics"]["groupCount"] >= 2
+        assert svg_out["diagnostics"]["openPaths"] == []
+        assert svg_out["diagnostics"]["featureNotices"] == []
+        assert svg_out["diagnostics"]["skinningFriendly"] is True
+
+        # Verify targetBounds alignment in document coordinates
+        svg_snap, _ = client.call_tool("read_document")
+        root_layer = next(l for l in svg_snap["layers"] if l["id"] == svg_out["rootLayerId"])
+        bmin, bmax = root_layer["documentBounds"]
+        assert bmin[0] >= 35.0 and bmin[1] >= 15.0 and bmax[0] <= 245.0 and bmax[1] <= 325.0, root_layer["documentBounds"]
+
+        # Idempotent replay with identical requestId must not duplicate layers
+        svg_replay, _ = client.call_tool("import_svg", svg_payload)
+        assert svg_replay["replayed"] is True
+        assert svg_replay["rootLayerId"] == svg_out["rootLayerId"]
+        assert len(client.call_tool("read_document")[0]["layers"]) == len(svg_snap["layers"])
+
+        # Stale revision with new requestId must return StaleDocument
+        client.call_tool(
+            "import_svg",
+            {**svg_payload, "requestId": "mcp-svg-sword-stale"},
+            expect_error="StaleDocument",
+        )
+
+        # Export PNG before local refinement
+        svg_before_path = output / "11_svg_imported.png"
+        client.call_tool("export_png", {"path": str(svg_before_path)})
+        svg_before_png = svg_before_path.read_bytes()
+
+        # Use read_paths + edit_layers on returned IDs: recolor 护手 and stretch 剑身 tip anchor
+        svg_paths, _ = client.call_tool("read_paths", {**version(svg_snap), "layerIds": [svg_blade["id"]]})
+        blade_anchors = svg_paths[0]["anchors"]
+        tip_anchor = min(blade_anchors, key=lambda a: a["position"][1])
+        stretched_tip = [tip_anchor["position"][0], tip_anchor["position"][1] - 35.0]
+        client.call_tool(
+            "edit_layers",
+            {
+                **version(svg_snap),
+                "requestId": "mcp-svg-refine-1",
+                "edits": [
+                    {"layerId": svg_guard["id"], "fill": "#e53935"},
+                    {
+                        "layerId": svg_blade["id"],
+                        "anchors": [{"id": tip_anchor["id"], "position": stretched_tip}],
+                    },
+                ],
+            },
+        )
+        svg_after_path = output / "12_svg_refined.png"
+        client.call_tool("export_png", {"path": str(svg_after_path)})
+        svg_after_png = svg_after_path.read_bytes()
+        assert svg_after_png != svg_before_png, "SVG refinement should visibly change rendered PNG"
+
+        # Undo refinement -> matches pre-refinement PNG; undo import_svg -> restores blank canvas; redo twice -> matches refined PNG
+        client.call_tool("undo")
+        svg_undo_edit_path = output / "13_svg_undo_edit.png"
+        client.call_tool("export_png", {"path": str(svg_undo_edit_path)})
+        assert svg_undo_edit_path.read_bytes() == svg_before_png
+
+        after_undo_import, _ = client.call_tool("undo")
+        assert len(after_undo_import["layers"]) == svg_initial_count
+
+        client.call_tool("redo")
+        client.call_tool("redo")
+        svg_redo_path = output / "14_svg_redo_refined.png"
+        client.call_tool("export_png", {"path": str(svg_redo_path)})
+        assert svg_redo_path.read_bytes() == svg_after_png
+
+        # Save & reopen .graphite and verify point-by-point editability persists
+        svg_project = output / "mcp_svg_sword.graphite"
+        client.call_tool("save_document", {"path": str(svg_project)})
+        svg_reopened, _ = client.call_tool("open_document", {"path": str(svg_project)})
+        reopened_blade = next(l for l in svg_reopened["layers"] if l["name"] == "剑身")
+        reopened_blade_paths, _ = client.call_tool("read_paths", {**version(svg_reopened), "layerIds": [reopened_blade["id"]]})
+        reopened_tip = min(reopened_blade_paths[0]["anchors"], key=lambda a: a["position"][1])
+        assert abs(reopened_tip["position"][1] - stretched_tip[1]) < 1e-3, (reopened_tip, stretched_tip)
+        client.call_tool(
+            "edit_layers",
+            {
+                **version(svg_reopened),
+                "edits": [
+                    {
+                        "layerId": reopened_blade["id"],
+                        "anchors": [{"id": reopened_tip["id"], "position": [reopened_tip["position"][0], reopened_tip["position"][1] - 10.0]}],
+                    }
+                ],
+            },
+        )
+
+        # Diagnostics check: <filter> + open path
+        diag_snap, _ = client.call_tool("read_document")
+        diag_svg = """<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120">
+            <defs><filter id="blur1"><feGaussianBlur stdDeviation="2"/></filter></defs>
+            <path id="剑气弧线" d="M 10 10 Q 60 5 110 40" fill="none" stroke="#80deea" stroke-width="3" filter="url(#blur1)"/>
+        </svg>"""
+        diag_out, _ = client.call_tool("import_svg", {**version(diag_snap), "svg": diag_svg, "name": "诊断样本"})
+        assert diag_out["diagnostics"]["skinningFriendly"] is False
+        assert len(diag_out["diagnostics"]["openPaths"]) == 1
+        assert diag_out["diagnostics"]["openPaths"][0]["name"] == "剑气弧线"
+        notice_features = {n["feature"] for n in diag_out["diagnostics"]["featureNotices"]}
+        assert "filter" in notice_features, diag_out["diagnostics"]["featureNotices"]
+        print("AI SVG import, semantic names, targetBounds, point edit, undo/redo, idempotency, diagnostics & reopen verified")
 
         elapsed = perf_counter() - t0
         print(

@@ -182,6 +182,19 @@ pub enum DocumentOp {
 		layer_id: String,
 		modifier: ProceduralModifier,
 	},
+	ImportSvg {
+		#[serde(default)]
+		client_id: Option<String>,
+		svg: String,
+		#[serde(default)]
+		name: Option<String>,
+		#[serde(default)]
+		artboard_id: Option<String>,
+		#[serde(default, alias = "parentId")]
+		parent_layer_id: Option<String>,
+		#[serde(default)]
+		target_bounds: Option<[[f64; 2]; 2]>,
+	},
 }
 
 fn resolve_ref(id: &str, refs: &HashMap<String, String>) -> Result<String, SelectionError> {
@@ -658,6 +671,47 @@ impl Editor {
 						let (msgs, _node_id) = plan_add_procedural_modifier(&resolved_layer, modifier, network)?;
 						push_affected(vec![resolved_layer]);
 						msgs
+					}
+					DocumentOp::ImportSvg {
+						client_id,
+						svg,
+						name,
+						artboard_id,
+						parent_layer_id,
+						target_bounds,
+					} => {
+						let resolved_artboard = resolve_opt_ref(artboard_id.as_ref(), &refs)?;
+						let resolved_parent = resolve_opt_ref(parent_layer_id.as_ref(), &refs)?;
+						let prepared = super::svg::prepare_svg_import(
+							svg,
+							name.as_deref(),
+							resolved_artboard.as_deref(),
+							resolved_parent.as_deref(),
+							*target_bounds,
+							client_id.as_deref(),
+							network,
+							geometry_pending,
+						)?;
+						let root_id = prepared.root_id;
+						if let Some(cid) = client_id
+							&& refs.insert(cid.clone(), root_id.0.to_string()).is_some()
+						{
+							return Err(SelectionError::InvalidReference(cid.clone()));
+						}
+						all_frontend.extend(self.handle_message(GraphOperationMessage::NewSvg {
+							id: root_id,
+							svg: svg.clone(),
+							name: prepared.name,
+							transform: prepared.transform,
+							parent: prepared.parent,
+							insert_index: 0,
+							center: false,
+						}));
+						let (_, updated_doc) = self.selection_document()?;
+						let ids = super::svg::collect_imported_layer_ids(LayerNodeIdentifier::new_unchecked(root_id), &updated_doc.network_interface);
+						created_layer_ids.extend(ids.iter().cloned());
+						push_affected(ids);
+						Vec::new()
 					}
 				};
 
