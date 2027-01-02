@@ -65,7 +65,7 @@ Or in project-level `.mcp.json`:
 
 ## Available MCP Tools
 
-The server advertises 29 tools and their input schemas through `tools/list`. Each row lists the top-level arguments for one tool. A trailing `?` marks an optional argument. [Tool definitions](src/schema.rs) · [Discovery and editing tests](tests/e2e_mcp.py)
+The server advertises 30 tools and their input schemas through `tools/list`. Each row lists the top-level arguments for one tool. A trailing `?` marks an optional argument. [Tool definitions](src/schema.rs) · [Discovery and editing tests](tests/e2e_mcp.py)
 
 ### Session Lifecycle
 
@@ -93,6 +93,7 @@ The following tools check `documentId` and `revision` before editing. Supply a `
 | Tool | Key Arguments | Description |
 | --- | --- | --- |
 | `create_shapes` | `documentId`, `revision`, `shapes`, `parentId?`, `artboardId?`, `selectCreated?`, `requestId?` | Batch-create named rectangles, circles, ellipses and cubic/quadratic/line paths in one undo step. Choose at most one of `parentId` and `artboardId`. Set `selectCreated` to `false` to preserve selection (default `true`). |
+| `import_svg` | `documentId`, `revision`, `svg`, `name?`, `artboardId?`, `parentLayerId?`, `targetBounds?`, `clientId?`, `requestId?` | Import semantically layered SVG (`<g id>` / `<path id>` / `data-name`) into editable native vector layers in one undo step without altering selection; returns `rootLayerId`, recursive `layerTree`, and animation/skinning `diagnostics`. |
 | `edit_layers` | `documentId`, `revision`, `edits`, `requestId?` | Cross-selection per-layer fill (solid/linear/radial gradient), stroke, `opacity`, `blendMode`, document-space transform, path anchors/segments, `insertAnchors` (`splitSegment` / `appendAnchor`), and `removeAnchors` (`bridge`) in one undo step. |
 | `edit_layer_parameters` | `documentId`, `revision`, `edits`, `requestId?` | Each edit takes `layerId` and a `parameters` array of `{name, value}` pairs. Use `nodeId` or `node` to disambiguate parameters with the same name. |
 | `add_procedural_modifier` | `documentId`, `revision`, `layerId`, `modifier`, `requestId?` | Set `modifier.type` to `repeatArray` or `repeatRadial`. Arrays accept an optional total `direction` or per-step `spacing` and an optional `angle`. Radial repeats accept optional `startAngle` and `radius`. Both default to `count = 5`. |

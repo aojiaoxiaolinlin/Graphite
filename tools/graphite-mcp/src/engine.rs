@@ -12,8 +12,8 @@ use graphite_editor::messages::input_mapper::utility_types::pointer::{EditorPoin
 use graphite_editor::messages::prelude::*;
 use graphite_editor::node_graph_executor::NodeRuntime;
 use graphite_editor::selection::{
-	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DocumentSnapshot, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers,
-	LayerParameters, LayerPath, MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, SelectionError, WriteOutcome,
+	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DocumentSnapshot, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers, ImportSvg,
+	ImportSvgOutcome, LayerParameters, LayerPath, MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, SelectionError, WriteOutcome,
 };
 use graphite_editor::task::{Spawn, Task};
 use serde::{Deserialize, Serialize};
@@ -140,6 +140,7 @@ pub fn selection_error_code(err: &SelectionError) -> &'static str {
 		SelectionError::InvalidBooleanLayers => "InvalidBooleanLayers",
 		SelectionError::InvalidParameter(_) => "InvalidParameter",
 		SelectionError::InvalidSymbol(_) => "InvalidSymbol",
+		SelectionError::InvalidSvg(_) => "InvalidSvg",
 	}
 }
 
@@ -434,6 +435,16 @@ impl HeadlessEngine {
 		self.ensure_active_document()?;
 		let messages = self.editor.create_shapes(request).map_err(EngineError::from_selection)?;
 		self.settle_snapshot(messages, Pending::Geometry).await
+	}
+
+	pub async fn import_svg(&mut self, request: &ImportSvg) -> EngineResult<ImportSvgOutcome> {
+		self.ensure_active_document()?;
+		let (messages, mut outcome) = self.editor.import_svg(request).map_err(EngineError::from_selection)?;
+		let (snapshot, _) = self.finish(messages, Pending::Geometry).await?;
+		outcome.document_id = snapshot.document_id;
+		outcome.revision = snapshot.revision;
+		outcome.geometry_pending = snapshot.geometry_pending;
+		Ok(outcome)
 	}
 
 	pub async fn edit_layers(&mut self, request: &EditLayers) -> EngineResult<WriteOutcome> {
