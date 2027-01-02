@@ -112,6 +112,10 @@ impl PortfolioStore {
 				self.animation_views.insert(view.document_id, view);
 			}
 			FrontendMessage::UpdateAnimationPanel { state } => {
+				// A definition can be bound or unbound without changing the layer tree.
+				if self.animation_panels.get(&state.document_id).is_none_or(|old| old.definitions != state.definitions) {
+					self.layer_structure_generation += 1;
+				}
 				self.animation_panels.insert(state.document_id, state);
 			}
 			FrontendMessage::UpdateAnimationPlayhead { document_id, tick } => {
@@ -263,6 +267,7 @@ mod tests {
 				document_id: DocumentId(id),
 				document_revision: String::new(),
 				playing: id == 2,
+				looping: true,
 				timebase: Default::default(),
 				active_clip: None,
 				unclipped_rig: None,

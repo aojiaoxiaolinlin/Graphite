@@ -48,7 +48,7 @@ pub(crate) struct Exact<'a> {
 
 pub(crate) fn flex(ui: &Ui, props: &Props) -> FlexItem {
 	let text = display_text(props, props.value.map(|value| within_limits(props, value)));
-	let label = (!props.label.is_empty()).then_some(props.label.as_str());
+	let label = (!props.label.is_empty()).then(|| crate::i18n::tr_ui(ui.ctx(), &props.label));
 	let width = field_input::natural_width(
 		ui,
 		&FieldInputProps {
@@ -197,7 +197,7 @@ impl Instance<'_> {
 		}
 
 		let text_when_focused = self.text_when_focused();
-		let label = (!self.props.label.is_empty()).then_some(self.props.label.as_str());
+		let label = (!self.props.label.is_empty()).then(|| crate::i18n::tr_ui(ui.ctx(), &self.props.label));
 		let focus = std::mem::take(&mut self.state.focus_requested);
 		let style = self.style(ui, false);
 		let output = place(ui, rect, |ui| {

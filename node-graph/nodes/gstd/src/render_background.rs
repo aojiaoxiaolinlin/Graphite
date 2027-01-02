@@ -281,6 +281,7 @@ impl WgpuPipeline for CompositeBackground {
 		let queue = &executor.context().queue;
 
 		let checker_size_doc = 8. / zoom;
+		let colors = executor.viewport_checker().map(|[r, g, b]| [r, g, b, 255].map(|v| f32::from(v) / 255.));
 		let screen_to_document = document_to_screen.inverse();
 		let viewport_size = output.size();
 		let viewport_size = Vec2::new(viewport_size.width as f32, viewport_size.height as f32);
@@ -289,7 +290,7 @@ impl WgpuPipeline for CompositeBackground {
 		let foreground_view = foreground.create_view(&wgpu::TextureViewDescriptor::default());
 
 		let checker_draws = if backgrounds.is_empty() {
-			let uniforms = CompositeUniforms::fullscreen(viewport_size, screen_to_document, checker_size_doc).create_buffer(executor);
+			let uniforms = CompositeUniforms::fullscreen(viewport_size, screen_to_document, checker_size_doc).create_buffer(executor, colors);
 			vec![(3, self.create_checker_bind_group(device, &uniforms), uniforms)]
 		} else {
 			backgrounds
@@ -305,7 +306,7 @@ impl WgpuPipeline for CompositeBackground {
 						return None;
 					}
 
-					let uniforms = CompositeUniforms::rect(min, max, document_to_screen, viewport_size, checker_size_doc).create_buffer(executor);
+					let uniforms = CompositeUniforms::rect(min, max, document_to_screen, viewport_size, checker_size_doc).create_buffer(executor, colors);
 					Some((6, self.create_checker_bind_group(device, &uniforms), uniforms))
 				})
 				.collect()
@@ -396,6 +397,7 @@ struct CompositeUniforms {
 	pattern_origin: [f32; 2],
 	checker_size: f32,
 	_pad: f32,
+	colors: [[f32; 4]; 2],
 }
 
 impl CompositeUniforms {
@@ -418,13 +420,15 @@ impl CompositeUniforms {
 			pattern_origin: pattern_origin.to_array(),
 			checker_size,
 			_pad: 0.,
+			colors: Default::default(),
 		}
 	}
 
-	fn create_buffer(&self, executor: &WgpuExecutor) -> Buffer {
+	fn create_buffer(mut self, executor: &WgpuExecutor, colors: [[f32; 4]; 2]) -> Buffer {
+		self.colors = colors;
 		executor.create_buffer_init(&wgpu::util::BufferInitDescriptor {
 			label: Some("background_checker_uniforms"),
-			contents: bytemuck::bytes_of(self),
+			contents: bytemuck::bytes_of(&self),
 			usage: wgpu::BufferUsages::UNIFORM,
 		})
 	}

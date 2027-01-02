@@ -63,7 +63,10 @@ fn clip_picker(ui: &mut Ui, panel: &AnimationPanelState, view: &AnimationView, c
 		.show_ui(ui, |ui| {
 			for entry in &panel.clips {
 				let active = panel.active_clip.as_ref().is_some_and(|clip| entry.clip_id == clip.clip_id);
-				if ui.selectable_label(active, format!("{} · {} #{}", entry.name, entry.definition_name, entry.clip_id.0)).clicked() && !active {
+				let option = ui
+					.selectable_label(active, format!("{} · {}", entry.name, entry.definition_name))
+					.on_hover_text(format!("#{}", entry.clip_id.0));
+				if option.clicked() && !active {
 					let mut options = view.options.clone();
 					options.clip_id = Some(entry.clip_id);
 					options.editing = options.editing.filter(|path| path.definition_id == entry.definition_id);
@@ -135,7 +138,11 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 						ui.horizontal_wrapped(|ui| {
 							ui.label(translate(locale, "rig.instance"));
 							for root in roots {
-								if controls::compact_button(ui, &format!("#{}", root.instance_id.0), selected == root.instance_id).clicked() {
+								let name = super::symbols::instance_name(panel, root.instance_id);
+								if controls::compact_button(ui, &name, selected == root.instance_id)
+									.on_hover_text(format!("#{}", root.instance_id.0))
+									.clicked()
+								{
 									selected = root.instance_id;
 									ui.data_mut(|data| data.insert_temp(key, selected));
 								}

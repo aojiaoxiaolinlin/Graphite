@@ -45,7 +45,7 @@ fn scene_counts_include_repeated_nested_placements_and_offsets_are_path_specific
 	panel.instances.push(hand);
 	assert_eq!(scene_count(&panel, DefinitionId(4)), 4);
 	let status = |ids: &[u64]| instance_status(&panel, &path(4, ids).instance_path, Locale::EnUs).unwrap().0;
-	assert_eq!(status(&[10, 20, 30, 40]), "Instance override · 0 tick");
+	assert_eq!(status(&[10, 20, 30, 40]), "Instance override · F0");
 	assert_eq!(status(&[10, 20, 30]), "Inherited");
 	assert_eq!(status(&[10, 21, 30, 40]), "Inherited");
 	assert_eq!(status(&[11]), "Instance override");
@@ -97,13 +97,13 @@ fn top_bar_navigates_the_active_path_and_switches_only_the_dock_tree() {
 	let mut h = window(true);
 	h.run();
 	h.check_accessibility();
-	for label in ["F12", "character #10", "glow", "Instance override · 0 tick"] {
+	for label in ["F12", "character 1", "glow 1", "Instance override · F0"] {
 		h.get_by_label(label);
 	}
 	let enter = |path| Message::from(AnimationMessage::EnterSymbolEdit { document_id: DOC, path });
 	for (label, command) in [
-		("sword", enter(path(3, &[10, 20, 30]))),
-		("hand", enter(path(2, &[10, 20]))),
+		("sword 1", enter(path(3, &[10, 20, 30]))),
+		("hand 1", enter(path(2, &[10, 20]))),
 		("Shared definition × 2", enter(path(4, &[]))),
 		("Scene", AnimationMessage::ExitSymbolEdit { document_id: DOC }.into()),
 	] {
@@ -141,7 +141,7 @@ fn mixed_names_and_window_drag_survive_locale_size_and_scale_changes() {
 	let mut h = window(false);
 	let panel = h.state_mut().stores.portfolio.animation_panels.get_mut(&DOC).unwrap();
 	let long_name = "右手长剑 / Sword · Blade highlight";
-	panel.instances.iter_mut().find(|i| i.instance_id == InstanceId(30)).unwrap().definition_name = long_name.into();
+	panel.instances.iter_mut().find(|i| i.instance_id == InstanceId(30)).unwrap().alias = long_name.into();
 	for scale in [1., 1.25, 1.5, 2.] {
 		h.set_pixels_per_point(scale);
 		h.step();
@@ -231,7 +231,7 @@ fn four_workspaces_keep_the_path_and_fold_the_inspector_without_changing_docks()
 					let store = &h.state().stores.portfolio;
 					assert_eq!(store.animation_views[&DOC].tick, 12000);
 					assert_eq!(store.animation_panels[&DOC].editing, Some(path(4, &[10, 20, 30, 40])));
-					h.get_by_label("glow");
+					h.get_by_label("glow 1");
 					let narrow = width < 720.;
 					let docks = store.panel_layout.clone();
 					let inspector = || {
@@ -346,7 +346,7 @@ fn artist_workflow_shortcuts_and_breadcrumb_menus_at_each_scale() {
 				assert_eq!(h.state().commands, [Message::from(command)], "{key:?} {locale:?} {scale}");
 			}
 			h.state_mut().commands.clear();
-			h.get_by_label("glow").click_secondary();
+			h.get_by_label("glow 1").click_secondary();
 			h.run();
 			let locate = h.get_by_label(translate(locale, "symbols.locate"));
 			assert!(locate.rect().right() <= 480.);
@@ -436,7 +436,7 @@ fn artist_workflow_override_modal_and_restore_are_scoped_to_the_selected_actor()
 	use graphite_editor::messages::animation::view::InstanceEdit;
 	let mut h = window(true);
 	h.run();
-	h.get_by_label("glow").click_secondary();
+	h.get_by_label("glow 1").click_secondary();
 	h.run();
 	h.get_by_label("Edit this instance only").click();
 	h.run();
@@ -489,7 +489,7 @@ fn artist_workflow_frame_12_shared_scope_redraw_and_undo_in_the_main_window() {
 	h.run();
 	assert!(h.query_all_by_label("F12").count() >= 2);
 	h.get_by_label("sword · Shared definition × 2");
-	h.get_by_label("character #11 · Instance override");
+	h.get_by_label("character 2 · Instance override");
 	h.state_mut().commands.clear();
 	h.get_by_label("armArt · smear").click_secondary();
 	h.run();

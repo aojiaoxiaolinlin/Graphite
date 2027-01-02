@@ -49,6 +49,15 @@ impl WgpuExecutor {
 	pub fn context(&self) -> &WgpuContext {
 		&self.inner.context
 	}
+
+	/// Optional sRGB checker colors scoped to this viewport's executor.
+	pub fn set_viewport_checker(&self, colors: [[u8; 3]; 2]) {
+		*self.inner.viewport_checker.lock().unwrap_or_else(PoisonError::into_inner) = Some(colors);
+	}
+
+	pub fn viewport_checker(&self) -> [[u8; 3]; 2] {
+		self.inner.viewport_checker.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or([[255; 3], [204; 3]])
+	}
 }
 
 #[derive(dyn_any::DynAny)]
@@ -58,6 +67,7 @@ pub struct WgpuExecutorInner {
 	vello_renderer: VelloRenderer,
 	/// The canvas the node graph renders documents on.
 	document_canvas: Mutex<VelloCanvas>,
+	viewport_checker: Mutex<Option<[[u8; 3]; 2]>>,
 }
 
 impl std::fmt::Debug for WgpuExecutor {
@@ -226,6 +236,7 @@ impl WgpuExecutor {
 				texture_cache: texture_cache.into(),
 				vello_renderer,
 				document_canvas: Mutex::default(),
+				viewport_checker: Mutex::default(),
 			}),
 		})
 	}

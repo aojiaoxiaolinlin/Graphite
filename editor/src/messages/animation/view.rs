@@ -138,15 +138,19 @@ pub struct AnimationView {
 }
 
 impl AnimationView {
+	pub(super) fn resolve_clip(animation: &Animation, options: &AnimationViewOptions) -> Option<ClipId> {
+		let owner = options.editing.as_ref().map(|path| path.definition_id);
+		let matches_owner = |clip: &document_format::animation::Clip| owner.is_none_or(|id| id == clip.definition_id);
+		options
+			.clip_id
+			.filter(|id| animation.clips.get(id).is_some_and(matches_owner))
+			.or_else(|| animation.clips.iter().find_map(|(&id, clip)| matches_owner(clip).then_some(id)))
+	}
+
 	pub(super) fn new(document_id: DocumentId, animation: &Animation, tick: u64, mut options: AnimationViewOptions) -> Self {
 		// A history change can remove a placement or clip while this tab is inactive.
 		options.editing = options.editing.filter(|path| path.valid(animation));
-		let owner = options.editing.as_ref().map(|path| path.definition_id);
-		let matches_owner = |clip: &document_format::animation::Clip| owner.is_none_or(|id| id == clip.definition_id);
-		options.clip_id = options
-			.clip_id
-			.filter(|id| animation.clips.get(id).is_some_and(matches_owner))
-			.or_else(|| animation.clips.iter().find_map(|(&id, clip)| matches_owner(clip).then_some(id)));
+		options.clip_id = Self::resolve_clip(animation, &options);
 		let mut view = Self {
 			document_id,
 			timebase: animation.timebase,

@@ -105,6 +105,7 @@ enum AnimationState {
 struct Playback {
 	/// Used to re-send the UI on the next frame after playback starts
 	live_preview_recently_zero: bool,
+	play_once: bool,
 	position: PlaybackPosition,
 	animation_state: AnimationState,
 }
@@ -229,7 +230,16 @@ impl AnimationMessageHandler {
 			responses.add(FrontendMessage::UpdateAnimationView { view: Box::new(view) });
 			responses.add(OverlaysMessage::Draw);
 		}
-		let panel = AnimationPanelState::new(id, document_revision, animation, self.is_playing(Some(id)), active_clip, editing);
+		let mut panel = AnimationPanelState::new(id, document_revision, animation, self.is_playing(Some(id)), active_clip, editing);
+		panel.looping = !self.playback(Some(id)).play_once;
+		for instance in &mut panel.instances {
+			if let Some(layer) = instance.layer_id {
+				let name = document.network_interface.display_name(&NodeId(layer), &[]);
+				if name != instance.definition_name {
+					instance.alias = name;
+				}
+			}
+		}
 		if self.last_panel.as_ref() != Some(&panel) {
 			self.last_panel = Some(panel.clone());
 			responses.add(FrontendMessage::UpdateAnimationPanel { state: Box::new(panel) });
@@ -650,6 +660,16 @@ impl AnimationMessageHandler {
 		document_id.and_then(|document_id| self.playbacks.get(&document_id)).copied().unwrap_or_default()
 	}
 
+	fn preview_duration(&self, portfolio: &PortfolioMessageHandler) -> Option<u64> {
+		let id = portfolio.active_document_id?;
+		let animation = &portfolio.documents.get(&id)?.animation;
+		let clip = match self.last_view.as_ref().filter(|view| view.document_id == id) {
+			Some(view) => view.options.clip_id?,
+			None => AnimationView::resolve_clip(animation, &self.view_options(id))?,
+		};
+		Some(u64::from(animation.clips.get(&clip)?.duration.get()))
+	}
+
 	fn document_timebase(portfolio: &PortfolioMessageHandler, document_id: Option<DocumentId>) -> Timebase {
 		document_id
 			.and_then(|id| portfolio.documents.get(&id))
@@ -897,11 +917,21 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				AnimationState::Playing { .. } => responses.add(AnimationMessage::DisableLivePreview),
 				AnimationState::Paused => responses.add(AnimationMessage::EnableLivePreview),
 			},
+			AnimationMessage::SetLooping { looping } => {
+				if let Some(playback) = self.active_playback_mut(portfolio) {
+					playback.play_once = !looping;
+				}
+				self.refresh_view(portfolio, responses);
+			}
 			AnimationMessage::EnableLivePreview => {
 				let timebase = Self::document_timebase(portfolio, portfolio.active_document_id);
 				let mode = self.animation_time_mode;
+				let duration = self.preview_duration(portfolio);
 				if let Some(playback) = self.active_playback_mut(portfolio) {
-					let current = playback.position_at(timestamp, timebase, mode);
+					let mut current = playback.position_at(timestamp, timebase, mode);
+					if duration.is_some_and(|end| current.tick >= end) {
+						current = PlaybackPosition::ZERO;
+					}
 					playback.position = current;
 					playback.animation_state = AnimationState::Playing {
 						anchor_timestamp_ms: timestamp,
@@ -996,6 +1026,8 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				}
 				self.timestamp = time;
 				responses.add(AnimationMessage::UpdateTime);
+				// Publish only the position after applying the clip boundary.
+				return;
 			}
 			AnimationMessage::IncrementFrameCounter => {
 				let timebase = Self::document_timebase(portfolio, portfolio.active_document_id);
@@ -1010,17 +1042,35 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 					}
 					responses.add(AnimationMessage::UpdateTime);
 				}
+				return;
 			}
 			AnimationMessage::UpdateTime => {
+				let duration = self.preview_duration(portfolio);
+				let timebase = Self::document_timebase(portfolio, portfolio.active_document_id);
 				let active_playback = portfolio.active_document_id.and_then(|document_id| self.playbacks.get_mut(&document_id));
 				if let Some(playback) = active_playback
 					&& playback.is_playing()
 				{
+					let mut position = playback.position_at(timestamp, timebase, self.animation_time_mode);
+					if let Some(end) = duration.filter(|&end| position.tick >= end) {
+						if playback.play_once {
+							let step = u64::from(timebase.ticks_per_frame());
+							playback.position = PlaybackPosition::exact((end - 1) / step * step);
+							playback.animation_state = AnimationState::Paused;
+						} else {
+							// Preserve overshoot (even across multiple cycles) and the sub-tick phase.
+							position.tick %= end;
+							playback.seek(position, timestamp);
+						}
+					}
 					Self::redraw_at_new_time(portfolio, responses);
-					if playback.live_preview_recently_zero {
+					if playback.live_preview_recently_zero || !playback.is_playing() {
 						// Update the restart and pause/play buttons
 						responses.add(PortfolioMessage::UpdateDocumentWidgets);
 						playback.live_preview_recently_zero = false;
+					}
+					if !playback.is_playing() {
+						self.refresh_view(portfolio, responses);
 					}
 				}
 			}
@@ -1111,6 +1161,37 @@ mod tests {
 				_ => None,
 			})
 			.expect("SaveDocumentAs should produce a .graphite archive")
+	}
+
+	#[tokio::test]
+	async fn preview_wraps_at_the_exclusive_end_or_pauses_on_the_last_frame() {
+		let mut editor = EditorTestUtils::create();
+		editor.dispatch(PortfolioMessage::OpenLegacyDocumentFile {
+			document_name: None,
+			document_path: None,
+			document_serialized_content: include_str!("../portfolio/document/storage_tests/fixtures/swing.graphite").into(),
+		});
+		let id = active_doc_id(&editor);
+		let initial = editor.dispatch(AnimationMessage::SubscribeView);
+		assert!(initial.iter().any(|m| matches!(m, FrontendMessage::UpdateAnimationPanel { state } if state.looping)));
+		editor.dispatch(AnimationMessage::SetTime { time: 0. });
+		editor.dispatch(AnimationMessage::EnableLivePreview);
+		let updates = editor.dispatch(AnimationMessage::SetTime { time: 1000. });
+		assert_eq!(playback_pos(&editor, id), PlaybackPosition::ZERO);
+		assert!(!updates.iter().any(|m| matches!(m, FrontendMessage::UpdateAnimationPlayhead { tick, .. } if *tick >= 24_000)));
+		editor.dispatch(AnimationMessage::SetTime { time: 3100.03125 });
+		assert_eq!(playback_pos(&editor, id).sample_tick(), 2400.75);
+		editor.dispatch(AnimationMessage::SetLooping { looping: false });
+		let updates = editor.dispatch(AnimationMessage::SetTime { time: 4001. });
+		assert!(updates.iter().any(|m| matches!(m, FrontendMessage::UpdateAnimationPanel { state } if !state.playing && !state.looping)));
+		editor.dispatch(AnimationMessage::SetTime { time: 5000. });
+		assert_eq!(playback_pos(&editor, id), PlaybackPosition::exact(23_000));
+
+		editor.dispatch(AnimationMessage::SetAnimationTimeMode { animation_time_mode: AnimationTimeMode::FrameBased });
+		editor.dispatch(AnimationMessage::SetLooping { looping: true });
+		editor.dispatch(AnimationMessage::EnableLivePreview);
+		editor.dispatch(AnimationMessage::IncrementFrameCounter);
+		assert_eq!(playback_pos(&editor, id), PlaybackPosition::ZERO);
 	}
 
 	#[tokio::test]

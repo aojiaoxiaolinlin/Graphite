@@ -43,6 +43,10 @@ use target::Target;
 struct LayersState {
 	layers: Vec<LayerListingInfo>,
 	layers_built_from: Option<u64>,
+	source_document: Option<u64>,
+	sources_expanded: bool,
+	source_count: usize,
+	root_count: usize,
 
 	first_rendered: usize,
 	end_rendered: usize,
@@ -157,6 +161,21 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	let input = FrameInput::read(ui);
 
 	rebuild_layer_hierarchy(&mut state, cx, &styles);
+	let mut list_area = list_area;
+	if state.source_count > 0 {
+		let footer = list_area.with_min_y((list_area.bottom() - crate::theme::tokens::ROW_HEIGHT).max(list_area.top()));
+		list_area.max.y = footer.top();
+		let name = crate::i18n::tr_key(ui.ctx(), "layers.sources");
+		let arrow = if state.sources_expanded { "▾" } else { "▸" };
+		let label = format!("{arrow}  {name} ({})", state.source_count);
+		if ui.put(footer, egui::Button::new(label).selected(state.sources_expanded)).clicked() {
+			state.sources_expanded = !state.sources_expanded;
+			state.layers_built_from = None;
+			state.pending_edit = None;
+			state.editing = None;
+			rebuild_layer_hierarchy(&mut state, cx, &styles);
+		}
+	}
 	let pixels_per_point = ui.pixels_per_point();
 	let shown_scroll_top = state.scroll_top.round_to_pixels(pixels_per_point);
 	handle_layer_panel_key_down(ui, &mut state);
@@ -384,6 +403,46 @@ mod tests {
 	fn into_folder(insert_index: u32) -> Option<DropTarget> {
 		let parent = LayerNodeIdentifier::new_unchecked(NodeId(1));
 		Some(DropTarget::Ingest(IngestAction::DropOnLayers { parent, insert_index }))
+	}
+
+	#[test]
+	fn source_disclosure_folds_only_hidden_definition_subtrees_and_preserves_drop_indices() {
+		use graphite_editor::messages::frontend::utility_types::DocumentInfo;
+		let mut panel = Panel::new();
+		let mut animation = super::super::timeline::swing_panel();
+		animation.definitions[0].layer_id = Some(1);
+		animation.definitions[1].layer_id = Some(4);
+		let portfolio = &mut panel.stores.portfolio;
+		portfolio.documents.push(DocumentInfo {
+			id: animation.document_id,
+			name: "Scene".into(),
+			path: None,
+			is_saved: true,
+			session: None,
+			session_token: None,
+		});
+		portfolio.animation_panels.insert(animation.document_id, Box::new(animation));
+		portfolio.layer_structure[0].visible = false;
+		portfolio.layer_structure.push(LayerStructureEntry { visible: false, ..listing(3, vec![]) });
+		portfolio.layer_structure.push(listing(4, vec![]));
+		let mut state = LayersState::default();
+		let mut output = panel.ctx.run_ui(egui::RawInput::default(), |ui| {
+			let cx = Cx {
+				stores: &mut panel.stores,
+				commands: &mut Vec::new(),
+			};
+			let styles = Styles::of(ui);
+			rebuild_layer_hierarchy(&mut state, &cx, &styles);
+			assert_eq!(state.source_count, 1);
+			assert_eq!(state.root_count, 3);
+			assert_eq!(state.layers.iter().map(|l| (l.id.0, l.folder_index)).collect::<Vec<_>>(), [(3, 1), (4, 2)]);
+			state.sources_expanded = true;
+			state.layers_built_from = None;
+			rebuild_layer_hierarchy(&mut state, &cx, &styles);
+			assert_eq!(state.layers.iter().map(|l| l.id.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+			assert!(!state.layers[1].parents_visible);
+		});
+		output.textures_delta.clear();
 	}
 
 	#[test]

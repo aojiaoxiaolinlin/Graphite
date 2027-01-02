@@ -22,6 +22,7 @@ impl UiBackend for Ui {
 			UiCommand::Resized { width, height } => egui::UiCommand::Resized { width, height },
 			UiCommand::ScaleChanged(scale) => egui::UiCommand::ScaleChanged(scale),
 			UiCommand::SetLocale(locale) => egui::UiCommand::SetLocale(egui::i18n::Locale::from_code(&locale).unwrap_or_default()),
+			UiCommand::SetCanvasBackground(background) => egui::UiCommand::SetCanvasBackground(background),
 			UiCommand::UpdateAiWorkbench(snapshot) => egui::UiCommand::UpdateAiWorkbench(snapshot),
 			UiCommand::Refresh => egui::UiCommand::Refresh,
 			UiCommand::Message(messages) => egui::UiCommand::Message(messages),
@@ -41,6 +42,7 @@ impl UiBackend for Ui {
 			egui::UiEvent::KeptAreas(areas) => UiEvent::KeptAreas(areas),
 			egui::UiEvent::ImeArea(area) => UiEvent::ImeArea(area),
 			egui::UiEvent::LocaleChanged(locale) => UiEvent::LocaleChanged(locale.code().to_string()),
+			egui::UiEvent::CanvasBackgroundChanged(background) => UiEvent::CanvasBackgroundChanged(background),
 			egui::UiEvent::PreviewScene { document_id, revision, reply } => UiEvent::Message(DesktopWrapperMessage::PreviewScene { document_id, revision, reply }),
 			egui::UiEvent::ExportG2da(document_id) => UiEvent::Message(DesktopWrapperMessage::ExportG2da { document_id }),
 			egui::UiEvent::ExportSequence(request, control) => UiEvent::Message(DesktopWrapperMessage::ExportSequence {

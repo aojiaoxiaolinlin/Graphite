@@ -46,6 +46,8 @@ pub enum AnimationMessage {
 		target: Option<(Vec<document_format::animation::InstanceId>, super::contract::RigGizmoHandle)>,
 	},
 	ToggleLivePreview,
+	/// Preview transport preference for the active document only.
+	SetLooping { looping: bool },
 	EnableLivePreview,
 	DisableLivePreview,
 	RestartAnimation,

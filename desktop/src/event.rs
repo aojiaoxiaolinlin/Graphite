@@ -15,6 +15,8 @@ pub(crate) enum AppEvent {
 	KeptAreasChange(Vec<WindowArea>),
 	ImeAreaChange(Option<WindowArea>),
 	LocaleChanged(String),
+	#[cfg(feature = "ui_egui")]
+	CanvasBackgroundChanged(graphite_desktop_ui_types::CanvasBackground),
 	AiWorkbenchAction(AiWorkbenchAction),
 	UiInitialized,
 	DesktopWrapperMessage(DesktopWrapperMessage),

@@ -17,6 +17,19 @@ const GRAPH_PAD_Y: f32 = 12.;
 const HANDLE_HIT_RADIUS: f32 = 8.;
 const KEY_HIT_RADIUS: f32 = 7.;
 
+pub(super) fn display_label(cx: &Cx, document_id: DocumentId, curve: &CurveTrackDetail) -> String {
+	use graphite_editor::messages::animation::panel::property_short_name;
+	let (id, property) = match &curve.target {
+		Target::Instance { instance, property } => (*instance, property_short_name(*property)),
+		Target::Parameter { instance, name } => (*instance, name.as_str()),
+		_ => return curve.label.clone(),
+	};
+	let Some(panel) = cx.stores.portfolio.animation_panels.get(&document_id) else {
+		return property.into();
+	};
+	format!("{}.{property}", super::super::symbols::instance_name(panel, id))
+}
+
 #[derive(Clone)]
 pub(super) struct CurveDragSession {
 	channel: Id,
@@ -200,10 +213,11 @@ pub(super) fn draw_curve_channel(
 	let row = Rect::from_min_size(pos2(origin_x, y), vec2(width, tokens::ROW_HEIGHT));
 	let header = Rect::from_min_size(row.min, vec2(layout.header_width, row.height()));
 	let response = ui.interact(row, id.with("hdr"), Sense::click());
-	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &curve.label));
+	let label = display_label(cx, document_id, curve);
+	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
 	controls::list_row_bg(ui, row, selected, false, response.hovered(), false);
 	let badge = interpolation_short_label(ui.ctx(), curve.interpolation);
-	track_header(ui, header, indent, Icon::Keyframe, &curve.label, tokens::CURVE_STROKE, Some(expanded), Some(badge));
+	track_header(ui, header, indent, Icon::Keyframe, &label, tokens::CURVE_STROKE, Some(expanded), Some(badge));
 	layout.grid(ui, row);
 	playhead(ui, layout, row, current_tick, indent > 0);
 	let mut menu_key = None;
@@ -324,7 +338,7 @@ fn draw_sparkline(ui: &mut Ui, id: Id, rect: Rect, layout: &TrackLayout, curve: 
 	let mut hit = None;
 	for (index, (&tick, &value)) in curve.keys.iter().zip(&curve.values).enumerate() {
 		let center = pos(f64::from(tick), value);
-		let resp = ui.interact(Rect::from_center_size(center, vec2(14., 14.)), id.with(("summary", index)), Sense::click());
+		let resp = ui.interact(Rect::from_center_size(center, vec2(14., 14.)), id.with(("summary", index)), Sense::click_and_drag());
 		if resp.secondary_clicked() || resp.context_menu_opened() {
 			*menu_key = Some((resp.clone(), index));
 		}
@@ -349,6 +363,8 @@ fn draw_curve_controls(
 	current_tick: Option<f64>,
 	state: &mut TimelineUiState,
 ) {
+	// Keep transport gestures out of the interpolation and key editing controls.
+	ui.interact(rect, id.with("controls-background"), Sense::click_and_drag());
 	controls::panel_toolbar(ui, id.with("ctrl"), rect, false, |ui| {
 		let value_now = current_tick.map(|tick| curve.evaluate(tick));
 		if rect.width() > 620.
@@ -740,9 +756,11 @@ fn curve_menu(
 		}
 		let locale = i18n::context_locale(ui.ctx());
 		let tr = |key| i18n::translate(locale, key);
+		let label = display_label(cx, document_id, curve);
 		let mut commit = |operation| cx.commands.push(make_commit(document_id, revision, clip_id, &curve.target, vec![operation]).into());
 		if let Some(tick) = tick.filter(|&tick| tick <= layout.duration) {
-			ui.label(format!("{} · {tick} tick", curve.label));
+			ui.label(format!("{label} · F{}", tick / layout.ticks_per_frame))
+				.on_hover_text(format!("{} · {tick} tick", curve.label));
 			if ui.add_enabled(index.is_none(), egui::Button::new(tr("timeline.insert"))).clicked() {
 				commit(CurveEditOperation::InsertKeyframe {
 					tick,

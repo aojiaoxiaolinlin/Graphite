@@ -190,6 +190,8 @@ impl App {
 			let _ = runtime_wake_sender.send(RuntimeCommand::Run);
 		};
 		let wgpu_executor = WgpuExecutor::with_context(wgpu_context).expect("Failed to create WgpuExecutor");
+		#[cfg(feature = "ui_egui")]
+		wgpu_executor.set_viewport_checker(preferences::read_canvas_background().colors());
 		let (desktop_wrapper, mut node_runtime) = DesktopWrapper::new(
 			rand::rng().random(),
 			Arc::new(resource_storage),
@@ -1419,6 +1421,8 @@ impl App {
 				self.ui_initialized = true;
 				self.ui_frame_received = false;
 				self.ui.send(UiCommand::SetLocale(self.locale.clone()));
+				#[cfg(feature = "ui_egui")]
+				self.ui.send(UiCommand::SetCanvasBackground(preferences::read_canvas_background()));
 				self.sync_ai_workbench_document();
 				self.push_ai_workbench_snapshot();
 				for message in self.ui_startup_buffer.drain(..) {
@@ -1433,6 +1437,11 @@ impl App {
 				if let Some(window) = &mut self.window {
 					window.update_ime(area);
 				}
+			}
+			#[cfg(feature = "ui_egui")]
+			AppEvent::CanvasBackgroundChanged(background) => {
+				self.wgpu_executor.set_viewport_checker(background.colors());
+				preferences::write_canvas_background(background);
 			}
 			AppEvent::LocaleChanged(locale) => {
 				if self.locale != locale {

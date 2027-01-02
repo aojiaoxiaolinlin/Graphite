@@ -14,6 +14,19 @@ use graphite_editor::messages::animation::view::SymbolEditPath;
 use graphite_editor::messages::prelude::Message;
 use std::collections::BTreeMap;
 
+/// Number placements in document ID order, independent of expansion, sorting, and the current edit path.
+pub(crate) fn instance_name(panel: &AnimationPanelState, id: InstanceId) -> String {
+	let Some(entry) = panel.instances.iter().find(|entry| entry.instance_id == id) else {
+		return "–".into();
+	};
+	let alias = entry.alias.trim();
+	if !alias.is_empty() && alias != "Untitled Layer" && alias != entry.definition_name && !alias.contains(&format!("#{}", id.0)) && alias.parse::<u64>().is_err() {
+		return alias.into();
+	}
+	let ordinal = 1 + panel.instances.iter().filter(|other| other.definition_name == entry.definition_name && other.instance_id < id).count();
+	format!("{} {ordinal}", entry.definition_name)
+}
+
 const HEADER_HEIGHT: f32 = tokens::TOOLBAR_HEIGHT;
 const SECTION_HEADER_HEIGHT: f32 = tokens::SECTION_HEADER_HEIGHT;
 const ROW_HEIGHT: f32 = tokens::LIST_ROW_HEIGHT;
@@ -203,7 +216,7 @@ fn instance_tree(
 	} else {
 		("workspace.inherited", tokens::TEXT_MUTED)
 	};
-	let name = format!("{} #{}", inst.definition_name, inst.instance_id.0);
+	let name = instance_name(panel, inst.instance_id);
 	let response = row(
 		ui,
 		id.with(("instance", &path, &panel.document_revision)),
@@ -221,6 +234,7 @@ fn instance_tree(
 	symbol_menu(&response, commands, panel, &target);
 	let mut enter = response.double_clicked().then_some(target);
 	response.on_hover_ui(|ui| {
+		ui.label(format!("#{}", inst.instance_id.0));
 		ui.label(inst.clip_name.as_ref().map_or(name.clone(), |clip| format!("{name} · {clip}")));
 		if let Some(binding) = offset {
 			ui.label(format!("{} = {} ticks", translate(locale, "symbols.offset"), binding.offset));
@@ -302,6 +316,7 @@ mod tests {
 				document_id: doc_id,
 				document_revision: "rev-1".into(),
 				playing: false,
+				looping: true,
 				timebase: Timebase::default(),
 				active_clip: None,
 				unclipped_rig: None,
@@ -333,6 +348,7 @@ mod tests {
 				instances: vec![
 					SymbolInstanceEntry {
 						instance_id: InstanceId(10),
+						alias: String::new(),
 						definition_id: DefinitionId(1),
 						definition_name: "character".into(),
 						parent_definition_id: None,
@@ -349,6 +365,7 @@ mod tests {
 					},
 					SymbolInstanceEntry {
 						instance_id: InstanceId(11),
+						alias: String::new(),
 						definition_id: DefinitionId(1),
 						definition_name: "character".into(),
 						parent_definition_id: None,
@@ -365,6 +382,7 @@ mod tests {
 					},
 					SymbolInstanceEntry {
 						instance_id: InstanceId(30),
+						alias: String::new(),
 						definition_id: DefinitionId(3),
 						definition_name: "sword".into(),
 						parent_definition_id: Some(DefinitionId(1)),
@@ -452,7 +470,7 @@ mod tests {
 				}
 			));
 			h.state_mut().commands.clear();
-			h.get_by_label(&format!("character #11 · {}", tr("workbench.override"))).click_secondary();
+			h.get_by_label(&format!("character 2 · {}", tr("workbench.override"))).click_secondary();
 			h.run();
 			h.get_by_label(tr("symbols.duplicate")).click();
 			h.run();
@@ -564,10 +582,10 @@ mod tests {
 					h.set_size(vec2(width, 720.));
 					h.run();
 					h.get_by_label(&format!("Sword / 长剑 · Blade highlight · {shared} × 2"));
-					h.get_by_label(&format!("character #10 · {inherited}"));
-					h.get_by_label(&format!("character #11 · {overridden}"));
-					h.get_by_label(&format!("glow #40 · {overridden}"));
-					h.get_by_label(&format!("glow #40 · {inherited}"));
+					h.get_by_label(&format!("character 1 · {inherited}"));
+					h.get_by_label(&format!("character 2 · {overridden}"));
+					h.get_by_label(&format!("glow 1 · {overridden}"));
+					h.get_by_label(&format!("glow 1 · {inherited}"));
 					let mut bounds = Vec::new();
 					for clipped in &h.output().shapes {
 						if let egui::Shape::Text(text) = &clipped.shape {
@@ -612,7 +630,7 @@ mod tests {
 		h.run();
 		assert!(matches!(&h.state().commands[..], [Message::Animation(AnimationMessage::EnterSymbolEdit { path, .. })] if path.definition_id == DefinitionId(3) && path.instance_path.is_empty()));
 		h.state_mut().commands.clear();
-		h.get_by_label("character #11 · Instance override").click_secondary();
+		h.get_by_label("character 2 · Instance override").click_secondary();
 		h.run();
 		h.get_by_label("Restore inheritance").click();
 		h.run();
