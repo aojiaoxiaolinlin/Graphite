@@ -31,7 +31,7 @@ use crate::spawner::TokioSpawner;
 use crate::ui::{AiWorkbenchAction, InputEvent, Ui, UiBackend, UiCommand};
 use crate::window::Window;
 use crate::wrapper::mcp_ipc::{IpcDispatchOutcome, IpcError};
-use crate::wrapper::messages::{DataTransfer, DesktopFrontendMessage, DesktopWrapperMessage, DocumentId, FrontendMessage, IngestAction, InputMessage, SaveFileDialogContext};
+use crate::wrapper::messages::{DataTransfer, DataTransferItem, DataType, DesktopFrontendMessage, DesktopWrapperMessage, DocumentId, FrontendMessage, IngestAction, InputMessage, RawData, SaveFileDialogContext};
 use crate::wrapper::{DesktopWrapper, FolderStore, MmapResourceStorage, WgpuContext, WgpuExecutor, WgpuFeatures};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -84,6 +84,7 @@ pub(crate) struct App {
 	locale: String,
 	launch_documents: Option<Vec<PathBuf>>,
 	async_runtime_handle: tokio::runtime::Handle,
+	mcp_ipc_default_config: Option<McpIpcConfig>,
 	mcp_ipc_handle: Option<McpIpcHandle>,
 	ai_workbench: AiWorkbenchHost,
 	pending_mcp_requests: VecDeque<McpIpcRequest>,
@@ -171,6 +172,7 @@ impl App {
 			.expect("failed to construct tokio runtime");
 		let async_runtime_handle = async_runtime.handle().clone();
 
+		let mcp_ipc_default_config = mcp_ipc_config.clone();
 		let mcp_ipc_handle = mcp_ipc_config.and_then(|config| match mcp_ipc::start(&async_runtime_handle, config, app_event_scheduler.clone()) {
 			Ok(handle) => Some(handle),
 			Err(err) => {
@@ -178,6 +180,10 @@ impl App {
 				None
 			}
 		});
+		let initial_mcp_config_json = mcp_ipc::build_client_mcp_config_json(
+			&mcp_ipc::resolve_mcp_binary_path(),
+			mcp_ipc_handle.as_ref().and_then(McpIpcHandle::discovery_path),
+		);
 
 		let resource_storage = MmapResourceStorage::new(dirs::app_resources_dir()).expect("Failed to initialize on-disk resource storage");
 
@@ -282,7 +288,12 @@ impl App {
 			locale: preferences::read_locale(),
 			launch_documents: Some(launch_documents),
 			async_runtime_handle,
-			ai_workbench: AiWorkbenchHost::new(mcp_ipc_handle.as_ref().map(|handle| handle.socket_path().to_path_buf())),
+			mcp_ipc_default_config,
+			ai_workbench: AiWorkbenchHost::new(
+				mcp_ipc_handle.as_ref().map(|handle| handle.socket_path().to_path_buf()),
+				mcp_ipc_handle.as_ref().and_then(McpIpcHandle::discovery_path).map(std::path::Path::to_path_buf),
+				Some(initial_mcp_config_json),
+			),
 			mcp_ipc_handle,
 			pending_mcp_requests: VecDeque::new(),
 			active_mcp_ipc: None,
@@ -958,6 +969,20 @@ impl App {
 			self.accept_ai_candidate(&args.candidate_id, Some(req.reply));
 			return;
 		}
+		if req.method == "desktop_ai_propose_svg_candidates" || req.method == "propose_svg_candidates" {
+			self.sync_ai_workbench_document();
+			match self.ai_workbench.propose_svg_candidates(&req.params) {
+				Ok(_) => {
+					self.push_ai_workbench_snapshot();
+					let result = serde_json::to_value(self.ai_workbench.snapshot()).map_err(|e| IpcError::new("InternalError", e.to_string()));
+					let _ = req.reply.send(result);
+				}
+				Err(err) => {
+					let _ = req.reply.send(Err(err));
+				}
+			}
+			return;
+		}
 		if req.method == "desktop_ai_workbench_reject" {
 			#[derive(serde::Deserialize)]
 			#[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1037,14 +1062,7 @@ impl App {
 				});
 				self.poll_active_mcp_ipc();
 			}
-			Ok(IpcDispatchOutcome::WaitOutcome(outcome)) => {
-				let outcome_val = match serde_json::to_value(outcome) {
-					Ok(v) => v,
-					Err(e) => {
-						let _ = req.reply.send(Err(IpcError::new("InternalError", e.to_string())));
-						return;
-					}
-				};
+			Ok(IpcDispatchOutcome::WaitOutcome(outcome_val)) => {
 				self.active_mcp_ipc = Some(PendingMcpIpc {
 					kind: PendingMcpKind::WaitOutcome { outcome: outcome_val },
 					track,
@@ -1084,8 +1102,8 @@ impl App {
 		let revision_before = before_state.as_ref().map(|s| s.revision.clone());
 		let history_len_before = before_state.as_ref().map_or(0, |s| s.history_len);
 
-		let (request_id, payload) = match self.ai_workbench.candidate_accept_payload(candidate_id) {
-			Ok(pair) => pair,
+		let (method, request_id, payload) = match self.ai_workbench.candidate_accept_payload(candidate_id, before_state.as_ref()) {
+			Ok(triple) => triple,
 			Err(err) => {
 				self.ai_workbench.record_candidate_error(candidate_id, &err, revision_before);
 				self.push_ai_workbench_snapshot();
@@ -1097,7 +1115,7 @@ impl App {
 		};
 
 		let track = McpActivityTrack {
-			method: "edit_timeline".to_string(),
+			method: method.to_string(),
 			request_id: Some(request_id),
 			params: payload.clone(),
 			revision_before: revision_before.clone(),
@@ -1105,19 +1123,10 @@ impl App {
 			accepted_candidate_id: Some(candidate_id.to_string()),
 		};
 
-		let dispatched = self.desktop_wrapper.dispatch_ipc("edit_timeline", payload, self.viewport_logical_offset);
+		let dispatched = self.desktop_wrapper.dispatch_ipc(method, payload, self.viewport_logical_offset);
 		self.handle_desktop_frontend_messages(dispatched.frontend_messages);
 		match dispatched.outcome {
-			Ok(IpcDispatchOutcome::WaitOutcome(outcome)) => {
-				let outcome_val = match serde_json::to_value(outcome) {
-					Ok(v) => v,
-					Err(e) => {
-						if let Some(reply) = reply {
-							let _ = reply.send(Err(IpcError::new("InternalError", e.to_string())));
-						}
-						return;
-					}
-				};
+			Ok(IpcDispatchOutcome::WaitOutcome(outcome_val)) => {
 				self.active_mcp_ipc = Some(PendingMcpIpc {
 					kind: PendingMcpKind::WaitOutcome { outcome: outcome_val },
 					track: Some(track),
@@ -1156,6 +1165,108 @@ impl App {
 				if let Some(reply) = reply {
 					let _ = reply.send(Err(err));
 				}
+			}
+		}
+	}
+
+	fn start_mcp_ipc(&mut self) {
+		if self.mcp_ipc_handle.is_some() {
+			return;
+		}
+		let config = self.mcp_ipc_default_config.clone().unwrap_or_else(McpIpcConfig::default_local);
+		match mcp_ipc::start(&self.async_runtime_handle, config, self.app_event_scheduler.clone()) {
+			Ok(handle) => {
+				let socket = handle.socket_path().to_path_buf();
+				let discovery = handle.discovery_path().map(std::path::Path::to_path_buf);
+				let config_json = mcp_ipc::build_client_mcp_config_json(&mcp_ipc::resolve_mcp_binary_path(), discovery.as_deref());
+				self.ai_workbench.set_ipc_running(socket, discovery, config_json);
+				self.mcp_ipc_handle = Some(handle);
+			}
+			Err(err) => {
+				tracing::error!("Failed to start MCP IPC listener: {err}");
+				self.ai_workbench.set_status_notice(Some(format!("Failed to start MCP IPC: {err}")));
+			}
+		}
+		self.push_ai_workbench_snapshot();
+	}
+
+	fn stop_mcp_ipc(&mut self) {
+		drop(self.mcp_ipc_handle.take());
+		let discovery = self.mcp_ipc_default_config.as_ref().and_then(McpIpcConfig::discovery_path);
+		let config_json = mcp_ipc::build_client_mcp_config_json(&mcp_ipc::resolve_mcp_binary_path(), discovery);
+		self.ai_workbench.set_ipc_stopped(config_json);
+		self.push_ai_workbench_snapshot();
+	}
+
+	fn copy_mcp_config(&mut self) {
+		let discovery = self
+			.mcp_ipc_handle
+			.as_ref()
+			.and_then(McpIpcHandle::discovery_path)
+			.or_else(|| self.mcp_ipc_default_config.as_ref().and_then(McpIpcConfig::discovery_path));
+		let config_json = mcp_ipc::build_client_mcp_config_json(&mcp_ipc::resolve_mcp_binary_path(), discovery);
+		if let Some(item) = DataTransferItem::from_raw(DataType::Text, RawData::Text(config_json.clone())) {
+			self.app_event_scheduler.schedule(AppEvent::ClipboardWrite(DataTransfer(vec![item])));
+		}
+		self.ai_workbench.set_mcp_config_copied(config_json);
+		self.push_ai_workbench_snapshot();
+	}
+
+	fn import_svg_from_panel(&mut self, svg: String, name: Option<String>) {
+		let before_state = self.desktop_wrapper.active_document_state();
+		self.ai_workbench.sync_document(before_state.as_ref());
+		let revision_before = before_state.as_ref().map(|s| s.revision.clone());
+		let history_len_before = before_state.as_ref().map_or(0, |s| s.history_len);
+
+		let Some(state) = before_state else {
+			let err = IpcError::new("NoDocument", "No active document");
+			self.ai_workbench.record_error("import_svg", None, &serde_json::json!({}), &err, None);
+			self.push_ai_workbench_snapshot();
+			return;
+		};
+
+		let mut params = serde_json::Map::new();
+		params.insert("documentId".into(), serde_json::Value::String(state.document_id.0.to_string()));
+		params.insert("revision".into(), serde_json::Value::String(state.revision.clone()));
+		params.insert("svg".into(), serde_json::Value::String(svg));
+		if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+			params.insert("name".into(), serde_json::Value::String(name));
+		}
+		let params = serde_json::Value::Object(params);
+		let track = McpActivityTrack {
+			method: "import_svg".to_string(),
+			request_id: None,
+			params: params.clone(),
+			revision_before: revision_before.clone(),
+			history_len_before,
+			accepted_candidate_id: None,
+		};
+
+		let dispatched = self.desktop_wrapper.dispatch_ipc("import_svg", params, self.viewport_logical_offset);
+		self.handle_desktop_frontend_messages(dispatched.frontend_messages);
+		match dispatched.outcome {
+			Ok(IpcDispatchOutcome::WaitOutcome(outcome_val)) => {
+				self.active_mcp_ipc = Some(PendingMcpIpc {
+					kind: PendingMcpKind::WaitOutcome { outcome: outcome_val },
+					track: Some(track),
+					reply: None,
+				});
+				self.poll_active_mcp_ipc();
+			}
+			Ok(IpcDispatchOutcome::Immediate(value)) => {
+				let history_after = self.desktop_wrapper.active_document_state().map_or(history_len_before, |s| s.history_len);
+				let delta = (history_after as i32) - (history_len_before as i32);
+				self.ai_workbench.record_success("import_svg", None, &track.params, &value, track.revision_before, delta, None);
+				self.push_ai_workbench_snapshot();
+			}
+			Ok(_) => {
+				let err = IpcError::new("InternalError", "Unexpected dispatch outcome while importing SVG");
+				self.ai_workbench.record_error("import_svg", None, &track.params, &err, revision_before);
+				self.push_ai_workbench_snapshot();
+			}
+			Err(err) => {
+				self.ai_workbench.record_error("import_svg", None, &track.params, &err, revision_before);
+				self.push_ai_workbench_snapshot();
 			}
 		}
 	}
@@ -1450,6 +1561,10 @@ impl App {
 				}
 			}
 			AppEvent::AiWorkbenchAction(action) => match action {
+				AiWorkbenchAction::StartMcpIpc => self.start_mcp_ipc(),
+				AiWorkbenchAction::StopMcpIpc => self.stop_mcp_ipc(),
+				AiWorkbenchAction::CopyMcpConfig => self.copy_mcp_config(),
+				AiWorkbenchAction::ImportSvg { svg, name } => self.import_svg_from_panel(svg, name),
 				AiWorkbenchAction::AcceptCandidate { candidate_id } => self.accept_ai_candidate(&candidate_id, None),
 				AiWorkbenchAction::RejectCandidate { candidate_id } => {
 					if self.ai_workbench.reject_candidate(&candidate_id).is_ok() {

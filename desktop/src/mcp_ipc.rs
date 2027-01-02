@@ -40,6 +40,7 @@ fn command_with_ipc<C: crate::Parser>() -> clap::Command {
 		})
 }
 
+#[derive(Clone)]
 pub(crate) struct McpIpcConfig {
 	socket_path: PathBuf,
 	discovery_paths: Vec<PathBuf>,
@@ -47,6 +48,14 @@ pub(crate) struct McpIpcConfig {
 }
 
 impl McpIpcConfig {
+	pub(crate) fn default_local() -> Self {
+		Self::from_cli(Some("auto"), None, None).expect("default local MCP IPC config is always valid")
+	}
+
+	pub(crate) fn discovery_path(&self) -> Option<&Path> {
+		self.discovery_paths.first().map(PathBuf::as_path)
+	}
+
 	pub(crate) fn from_cli(mcp_ipc: Option<&str>, discovery: Option<PathBuf>, token_override: Option<String>) -> Option<Self> {
 		let arg = mcp_ipc?;
 		let auto = arg == "auto" || arg.trim().is_empty();
@@ -189,6 +198,39 @@ impl McpIpcHandle {
 	pub(crate) fn socket_path(&self) -> &Path {
 		&self.info.socket_path
 	}
+
+	pub(crate) fn discovery_path(&self) -> Option<&Path> {
+		self.discovery_paths.first().map(PathBuf::as_path)
+	}
+}
+
+/// Resolve the sibling `graphite-mcp` executable next to `graphite`, falling back to `PATH`.
+pub(crate) fn resolve_mcp_binary_path() -> PathBuf {
+	let binary_name = if cfg!(windows) { "graphite-mcp.exe" } else { "graphite-mcp" };
+	if let Ok(exe) = std::env::current_exe()
+		&& let Some(dir) = exe.parent()
+	{
+		let sibling = dir.join(binary_name);
+		if sibling.is_file() {
+			return sibling;
+		}
+	}
+	PathBuf::from("graphite-mcp")
+}
+
+/// Build a standard MCP client configuration JSON snippet (compatible with Claude Desktop / Cursor / generic MCP clients).
+pub(crate) fn build_client_mcp_config_json(mcp_binary: &Path, discovery_path: Option<&Path>) -> String {
+	let default_discovery = runtime_dir().join("graphite-desktop.json");
+	let connect_target = discovery_path.unwrap_or(&default_discovery).to_string_lossy().into_owned();
+	let payload = serde_json::json!({
+		"mcpServers": {
+			"graphite": {
+				"command": mcp_binary.to_string_lossy(),
+				"args": ["--connect", connect_target],
+			}
+		}
+	});
+	serde_json::to_string_pretty(&payload).expect("serializing MCP client config JSON cannot fail")
 }
 
 impl Drop for McpIpcHandle {
@@ -469,5 +511,46 @@ mod tests {
 		assert!(tokio::net::UnixStream::connect(&socket).await.is_ok());
 		drop(handle);
 		assert!(!socket.exists() && !path.exists());
+	}
+
+	#[tokio::test]
+	async fn dynamic_start_stop_restart_maintains_discovery_and_client_config() {
+		let path = temp_path();
+		let config = McpIpcConfig::from_cli(Some("tcp://127.0.0.1:0"), Some(path.clone()), None).unwrap();
+
+		let first = listen(&Handle::current(), config.clone(), drop).unwrap();
+		assert_eq!(first.discovery_path(), Some(path.as_path()));
+		let first_info: DiscoveryInfo = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+		let first_addr = tcp_address(&first_info.socket_path).unwrap().unwrap();
+		assert!(TcpStream::connect(first_addr).await.is_ok());
+
+		let config_json = build_client_mcp_config_json(Path::new("graphite-mcp"), first.discovery_path());
+		let parsed: Value = serde_json::from_str(&config_json).unwrap();
+		assert_eq!(parsed["mcpServers"]["graphite"]["command"], "graphite-mcp");
+		assert_eq!(parsed["mcpServers"]["graphite"]["args"][0], "--connect");
+		assert_eq!(parsed["mcpServers"]["graphite"]["args"][1], path.to_string_lossy().as_ref());
+
+		let fallback_json = build_client_mcp_config_json(Path::new("graphite-mcp"), None);
+		let fallback_parsed: Value = serde_json::from_str(&fallback_json).unwrap();
+		assert_eq!(fallback_parsed["mcpServers"]["graphite"]["args"][0], "--connect");
+		assert!(
+			fallback_parsed["mcpServers"]["graphite"]["args"][1]
+				.as_str()
+				.is_some_and(|p| p.ends_with("graphite-desktop.json")),
+			"offline config should point to default discovery file"
+		);
+
+		// Stopping removes the discovery file cleanly.
+		drop(first);
+		assert!(!path.exists());
+
+		// Restarting binds a fresh listener and restores the discovery file.
+		let second = listen(&Handle::current(), config, drop).unwrap();
+		let second_info: DiscoveryInfo = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+		let second_addr = tcp_address(&second_info.socket_path).unwrap().unwrap();
+		assert!(TcpStream::connect(second_addr).await.is_ok());
+
+		drop(second);
+		assert!(!path.exists());
 	}
 }
