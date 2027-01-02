@@ -12,6 +12,8 @@ use egui::{Context, Rect, pos2, vec2};
 use egui_system_font_provider::SystemFontProvider;
 use graphite_desktop_ui_types::{InputEvent, InputEventKind, PointerAction, WindowArea};
 use graphite_editor::messages::animation::AnimationMessage;
+use graphite_editor::messages::portfolio::workspace::{CanvasSubMode, DesktopInteractionPolicy};
+use graphite_editor::messages::prelude::WorkspaceMessage;
 use graphite_wasm_wrapper::EditorCommand;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -333,6 +335,12 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 				initialized = true;
 				editor.commands.push(EditorCommand::InitPortfolio {}.into());
 				editor.commands.push(AnimationMessage::SubscribeView.into());
+				editor.commands.push(
+					WorkspaceMessage::SyncDesktopInteractionPolicy {
+						policy: Some(DesktopInteractionPolicy::new(editor.stores.portfolio.panel_layout.desktop_workspace(), CanvasSubMode::Normal)),
+					}
+					.into(),
+				);
 				if crashed {
 					editor.commands.push(EditorCommand::ResendAllLayouts {}.into());
 				}

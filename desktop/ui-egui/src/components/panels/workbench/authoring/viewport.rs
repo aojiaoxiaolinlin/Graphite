@@ -192,37 +192,63 @@ pub(super) fn placement(ui: &Ui, panel: &AnimationPanelState) -> Vec<InstanceId>
 pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 	let portfolio = &cx.stores.portfolio;
 	let workspace = portfolio.panel_layout.desktop_workspace();
-	if !matches!(workspace, DesktopWorkspace::Rigging | DesktopWorkspace::Animation) || cx.stores.document.graph_view_overlay_open || cx.stores.document.editable_textbox.is_some() {
+	let workspace_name = format!("{workspace:?}");
+	if workspace == DesktopWorkspace::Drawing || cx.stores.document.graph_view_overlay_open || cx.stores.document.editable_textbox.is_some() {
+		pose::update_snapshot(|snap| {
+			snap.workspace = workspace_name;
+			snap.viewport_rect = Some(pose::rect_array(viewport));
+			snap.trial_pose_active = false;
+			snap.trial_record_button_rect = None;
+			snap.trial_revert_button_rect = None;
+			snap.play_prompt_open = false;
+			snap.handles.clear();
+		});
 		return;
 	}
+	// Non-Drawing workspaces always capture canvas primary/stylus presses inside egui
+	// so empty clicks, loading frames, boneless rigs, or playback can never leak into
+	// native drawing tools. Middle-click and Space+drag pan bypass kept_presses in InputManager.
+	editor::frame(ui.ctx(), |frame| frame.kept_presses.push(viewport));
+	if workspace != DesktopWorkspace::Animation {
+		pose::update_snapshot(|snap| {
+			snap.workspace = workspace_name;
+			snap.viewport_rect = Some(pose::rect_array(viewport));
+			snap.trial_pose_active = false;
+			snap.trial_record_button_rect = None;
+			snap.trial_revert_button_rect = None;
+			snap.play_prompt_open = false;
+			snap.handles.clear();
+		});
+	}
+
 	let Some(doc) = portfolio.documents.get(portfolio.active_document_index).map(|d| d.id) else {
 		return;
 	};
 	let Some(panel) = portfolio.animation_panels.get(&doc) else { return };
-	let Some((id, owner, rig)) = target(panel) else { return };
 	let animated = workspace == DesktopWorkspace::Animation;
-	if panel.playing && !animated {
+	let export_stage = workspace == DesktopWorkspace::Export;
+	if panel.playing && !animated && !export_stage {
 		return;
 	}
-	let mut tool = editor::peek_state::<Tool>(ui, id).unwrap_or_default();
-	if animated {
-		if rig.joints.is_empty() || panel.authoring_header().is_none() {
-			return;
+	let rig_target = target(panel);
+	let Some((id, owner, rig)) = rig_target else {
+		if animated || export_stage {
+			pose::stage_without_rig(ui, cx, viewport, inset, doc);
 		}
+		return;
+	};
+	let mut tool = editor::peek_state::<Tool>(ui, id).unwrap_or_default();
+	if animated || export_stage {
 		tool.mode = Mode::Pose;
 	}
 	let skin = match tool.mode {
-		Mode::Pose if animated => None,
+		Mode::Pose if animated || export_stage => None,
 		Mode::Pose if rig.meshes.iter().any(|m| m.vertices > 0) => Some(SkinRequest::Pose),
-		Mode::Pose => return,
+		Mode::Pose => None,
 		Mode::Skin => weights::request(ui, id, rig),
 		_ => None,
 	};
-	// A pose remains interactive through the native IK gizmo.
-	if tool.mode != Mode::Pose {
-		editor::frame(ui.ctx(), |frame| frame.kept_presses.push(viewport));
-	}
-	let path = if animated { vec![] } else { placement(ui, panel) };
+	let path = if animated || export_stage { vec![] } else { placement(ui, panel) };
 	let center = (viewport.size() - inset) * 0.5;
 	let center = [f64::from(center.x), f64::from(center.y)];
 	let rulers = &cx.stores.document.rulers;
@@ -244,19 +270,19 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 	};
 	let key = id
 		.with((
-			animated,
+			animated || export_stage,
 			binding,
 			tool.mode == Mode::Pose,
 			center.map(f64::to_bits),
 			camera.map(f64::to_bits),
 			&path,
-			tick.filter(|_| !animated),
+			tick.filter(|_| !animated && !export_stage),
 			&panel.document_revision,
 		))
 		.value();
 	let cached = id.with(("camera", key));
 	let received = panel.rig_canvas.filter(|(received, _)| *received == key).map(|(_, matrix)| matrix);
-	let Some(matrix) = received.or_else(|| editor::peek_state::<[f64; 6]>(ui, cached).filter(|_| animated)) else {
+	let Some(matrix) = received.or_else(|| editor::peek_state::<[f64; 6]>(ui, cached).filter(|_| animated || export_stage)) else {
 		let request_id = id.with("request");
 		if editor::take_state::<u64>(ui, request_id) != Some(key) {
 			cx.commands.push(
@@ -274,6 +300,11 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 		return;
 	};
 	let to_screen = DAffine2::from_translation(point(viewport.min)) * DAffine2::from_cols_array(&matrix);
+	if export_stage {
+		editor::keep_state(ui, cached, matrix);
+		pose::export_canvas(ui, cx, viewport, to_screen, doc, tick.unwrap_or(0));
+		return;
+	}
 	if animated {
 		editor::keep_state(ui, cached, matrix);
 		pose::canvas(ui, cx, viewport, to_screen, doc, tick.unwrap_or(0));
@@ -283,19 +314,21 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 		if let Some(canvas) = panel.skin_canvas.as_deref() {
 			weights::geometry(ui, viewport, to_screen, canvas, true);
 		}
+		paint(ui, viewport, to_screen, rig, &tool, None);
 		return;
 	}
 	let gesture_id = id.with(("drag", key));
 	let mut gesture = editor::take_state::<Gesture>(ui, gesture_id).filter(|g| g.mode == tool.mode);
-	let (pos, pressed, released, cancel) = ui.input(|i| {
+	let (pos, pressed, released, cancel, space_down) = ui.input(|i| {
 		(
 			i.pointer.interact_pos(),
 			i.pointer.primary_pressed(),
 			i.pointer.primary_released(),
 			i.key_pressed(Key::Escape) || i.pointer.secondary_pressed() || !i.focused,
+			i.key_down(Key::Space),
 		)
 	});
-	let blocked = blocked(ui, cx);
+	let blocked = blocked(ui, cx) || space_down;
 	if matches!(tool.mode, Mode::Build | Mode::Rest | Mode::Place(_)) {
 		let key = match tool.mode {
 			Mode::Build => "guide.build_hint",

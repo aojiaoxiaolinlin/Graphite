@@ -932,6 +932,88 @@ impl App {
 			let _ = req.reply.send(Ok(serde_json::json!({ "locale": self.locale })));
 			return;
 		}
+		if req.method == "desktop_pose_ui_state" {
+			#[cfg(feature = "ui_egui")]
+			{
+				self.ui.send(UiCommand::Refresh);
+				self.ui.send(UiCommand::BeginFrame);
+				self.frame_pacer.request_runtime_update();
+				let snapshot = graphite_desktop_ui_egui::pose_ui_snapshot();
+				let result = serde_json::to_value(snapshot).map_err(|e| IpcError::new("InternalError", e.to_string()));
+				let _ = req.reply.send(result);
+			}
+			#[cfg(not(feature = "ui_egui"))]
+			{
+				let _ = req.reply.send(Err(IpcError::new("Unsupported", "desktop_pose_ui_state requires ui_egui")));
+			}
+			return;
+		}
+		if req.method == "desktop_ui_pointer" {
+			#[derive(serde::Deserialize)]
+			#[serde(rename_all = "camelCase", deny_unknown_fields)]
+			struct Args {
+				action: String,
+				#[serde(default)]
+				screen_position: Option<[f64; 2]>,
+				#[serde(default)]
+				document_position: Option<[f64; 2]>,
+				#[serde(default)]
+				button: Option<String>,
+				#[serde(default)]
+				shift: bool,
+			}
+			let args: Args = match serde_json::from_value(req.params) {
+				Ok(a) => a,
+				Err(e) => {
+					let _ = req.reply.send(Err(IpcError::invalid_params(format!("Invalid arguments for desktop_ui_pointer: {e}"))));
+					return;
+				}
+			};
+			let logical = if let Some([x, y]) = args.screen_position {
+				DVec2::new(x, y)
+			} else if let Some([x, y]) = args.document_position {
+				match self.desktop_wrapper.document_point_to_viewport(DVec2::new(x, y)) {
+					Ok(pt) => pt + self.viewport_logical_offset,
+					Err(err) => {
+						let _ = req.reply.send(Err(err));
+						return;
+					}
+				}
+			} else {
+				let _ = req.reply.send(Err(IpcError::invalid_params("desktop_ui_pointer requires screenPosition or documentPosition")));
+				return;
+			};
+			let button = match args.button.as_deref().unwrap_or("left") {
+				"left" => MouseButton::Left,
+				"middle" => MouseButton::Middle,
+				"right" => MouseButton::Right,
+				other => {
+					let _ = req.reply.send(Err(IpcError::invalid_params(format!("Invalid button: {other}"))));
+					return;
+				}
+			};
+			let physical = PhysicalPosition::new(logical.x * self.window_scale, logical.y * self.window_scale);
+			let pointer = InputEvent::pointer().position(physical);
+			let event = match args.action.as_str() {
+				"move" => pointer.moved(),
+				"down" => pointer.pressed(button, 1),
+				"up" => pointer.released(button, 1),
+				other => {
+					let _ = req.reply.send(Err(IpcError::invalid_params(format!("Invalid action: {other}"))));
+					return;
+				}
+			};
+			self.ui.send(UiCommand::Input(InputEvent::window_focused(true).build()));
+			self.ui.send(UiCommand::Input(event.shift(args.shift).build()));
+			self.ui.send(UiCommand::BeginFrame);
+			self.frame_pacer.request_runtime_update();
+			let _ = req.reply.send(Ok(serde_json::json!({
+				"ok": true,
+				"logical": [logical.x, logical.y],
+				"scale": self.window_scale,
+			})));
+			return;
+		}
 		if req.method == "desktop_ai_workbench_state" {
 			self.sync_ai_workbench_document();
 			let snapshot = self.ai_workbench.snapshot();

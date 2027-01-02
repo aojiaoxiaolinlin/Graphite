@@ -37,6 +37,7 @@ pub(crate) struct InputManager {
 	viewport_pointer_interaction_ongoing: bool,
 	latest_press: Option<(MouseButton, Pos2)>,
 	direct_input: Option<bool>,
+	space_held: bool,
 	shake: ShakeDetector,
 	drag_out_press: Option<DragOutPress>,
 	following_drag_out: bool,
@@ -129,7 +130,8 @@ impl InputManager {
 				if button == MouseButton::Unknown {
 					frame.other_button_press = Some(position);
 				}
-				if frame.kept_presses.iter().any(|kept| kept.contains(position)) {
+				let pan_bypass = frame.targets_canvas(position) && (button == MouseButton::Middle || (button == MouseButton::Left && self.space_held && !frame.text_field_focused));
+				if !pan_bypass && frame.kept_presses.iter().any(|kept| kept.contains(position)) {
 					self.latest_press = None;
 					return;
 				}
@@ -255,6 +257,9 @@ impl InputManager {
 			}
 			Translated::Key { name, down, repeat, modifiers } => {
 				let Some(name) = name else { return };
+				if name == "Space" {
+					self.space_held = down && !frame.text_field_focused;
+				}
 				if down && frame.text_field_focused && !cfg!(target_os = "macos") && name == "Insert" && modifiers == ModifierKeys::SHIFT {
 					commands.push(ClipboardMessage::PasteText.into());
 					return;
@@ -1117,5 +1122,73 @@ mod tests {
 			captured(pos2(8., 100.), MouseButton::Right, MouseKeys::LEFT | MouseKeys::RIGHT, false).is_empty(),
 			"while another button is held"
 		);
+	}
+
+	#[test]
+	fn kept_presses_block_left_click_while_middle_and_space_left_pan_bypass_over_canvas() {
+		let kept_frame = || {
+			let mut frame = frame_with_rulers();
+			frame.kept_presses = vec![frame.viewport.unwrap()];
+			frame
+		};
+
+		// Plain Left press inside kept viewport is swallowed by egui overlay (zero editor commands).
+		let mut pointer = Pointer::on(kept_frame());
+		assert!(pointer.press(400., 300.).is_empty(), "plain left click in kept_presses must stay in egui");
+
+		// Middle press over canvas bypasses kept_presses so viewport panning always works.
+		let mut middle_cmds = Vec::new();
+		InputManager::default().handle(
+			Translated::PointerPressed {
+				position: pos2(400., 300.),
+				button: MouseButton::Middle,
+				buttons: MouseKeys::MIDDLE,
+				modifiers: ModifierKeys::empty(),
+				observe_only: false,
+			},
+			0.,
+			&Stores::default(),
+			&mut kept_frame(),
+			&mut middle_cmds,
+		);
+		assert!(
+			middle_cmds.iter().any(|cmd| matches!(cmd, Message::InputPreprocessor(_))),
+			"middle-click pan over canvas must bypass kept_presses, got {middle_cmds:?}"
+		);
+
+		// Space + Left over canvas bypasses kept_presses when no text field is focused.
+		let mut space_pointer = Pointer::on(kept_frame());
+		let _ = space_pointer.send(Translated::Key {
+			name: Some("Space".into()),
+			down: true,
+			repeat: false,
+			modifiers: ModifierKeys::empty(),
+		});
+		let space_left_cmds = space_pointer.press(400., 300.);
+		assert!(
+			space_left_cmds.iter().any(|cmd| matches!(cmd, Message::InputPreprocessor(_))),
+			"Space + Left pan over canvas must bypass kept_presses, got {space_left_cmds:?}"
+		);
+
+		// When a text field is focused, Space + Left must NOT bypass kept_presses.
+		let mut text_frame = kept_frame();
+		text_frame.text_field_focused = true;
+		let mut text_pointer = Pointer::on(text_frame);
+		let _ = text_pointer.send(Translated::Key {
+			name: Some("Space".into()),
+			down: true,
+			repeat: false,
+			modifiers: ModifierKeys::empty(),
+		});
+		assert!(text_pointer.press(400., 300.).is_empty(), "Space + Left must not bypass when text field is focused");
+
+		// Releasing Space restores kept_presses blocking.
+		let _ = space_pointer.send(Translated::Key {
+			name: Some("Space".into()),
+			down: false,
+			repeat: false,
+			modifiers: ModifierKeys::empty(),
+		});
+		assert!(space_pointer.press(400., 300.).is_empty(), "Left click after Space release must be blocked again");
 	}
 }

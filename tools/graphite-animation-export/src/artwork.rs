@@ -2,9 +2,10 @@ use crate::Result;
 use crate::procedural_bake::diagnostics::{BakeDiagnostic, BakeStrategy, DiagnosticCode, DiagnosticReport, DiagnosticSeverity};
 use animation_asset::{Attachment, Contour, FillRule, Path, Segment, Stroke, Winding};
 use animation_player::{DAffine2, DVec2};
+use graph_craft::application_io::{PlatformApplicationIo, PlatformEditorApi};
 use graph_craft::document::NodeId;
 use graph_executor::{GraphExecutor, LegacyGraphExecutor, Wrapping};
-use graphene_cli::{OpenedDocument, TokioSpawner, compile_into, editor_api};
+use graphene_cli::{OpenedDocument, TokioSpawner, compile_into};
 use graphene_std::application_io::RenderConfig;
 use graphene_std::blending::BlendMode;
 use graphene_std::color::SRGBA8;
@@ -64,7 +65,15 @@ impl Artwork {
 			}
 		}
 		// Keep the raw output: raster and SVG export both discard editor:layer_path tags.
-		let (_, api) = editor_api(doc.gdd.as_ref()).await;
+		// Vector artwork extraction evaluates pure CPU vector nodes and never renders on GPU;
+		// avoid spinning up a fresh wgpu device per preview/export snapshot.
+		let mut application_io = PlatformApplicationIo::default();
+		if let Some(gdd) = doc.gdd.as_ref() {
+			application_io.inject_resource_proxy(Box::new(gdd.resource_proxy()));
+		}
+		let api = Arc::new(PlatformEditorApi {
+			application_io: Some(Arc::new(application_io)),
+		});
 		let runtime = AsyncRuntime::new(Arc::new(TokioSpawner::default()));
 		let mut executor = LegacyGraphExecutor::default();
 		let graph = executor.register_graph(Wrapping::Raw);

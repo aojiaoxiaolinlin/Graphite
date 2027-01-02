@@ -433,7 +433,11 @@ fn show_toolbar(
 		] {
 			let button = controls::icon_button(ui, icon, tr(label), active).on_hover_text(key.name());
 			if button.clicked() {
-				cx.commands.push(workflow::transport(key, panel, view).into());
+				if key == workflow::PLAY {
+					super::workbench::authoring::pose::request_play(ui.ctx(), panel, view.tick, cx.commands);
+				} else {
+					cx.commands.push(workflow::transport(key, panel, view).into());
+				}
 			}
 			if key == workflow::PLAY {
 				workflow::context_menu(&button, |ui| {
@@ -444,7 +448,11 @@ fn show_toolbar(
 						("workbench.onion", workflow::ONION),
 					] {
 						if ui.add(egui::Button::new(tr(label)).shortcut_text(key.name())).clicked() {
-							cx.commands.push(workflow::transport(key, panel, view).into());
+							if key == workflow::PLAY {
+								super::workbench::authoring::pose::request_play(ui.ctx(), panel, view.tick, cx.commands);
+							} else {
+								cx.commands.push(workflow::transport(key, panel, view).into());
+							}
 							ui.close();
 						}
 					}

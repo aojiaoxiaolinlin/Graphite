@@ -15,6 +15,70 @@ pub enum DesktopWorkspace {
 	Export,
 }
 
+/// Non-persisted canvas sub-mode within a desktop workspace.
+/// `FrameEdit` is reserved for Phase 11-D ("edit current frame artwork") so workspace policy
+/// does not need to be redesigned when frame-level drawing lands inside Animation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CanvasSubMode {
+	#[default]
+	Normal,
+	FrameEdit,
+}
+
+/// Transient desktop canvas interaction policy derived from `DesktopWorkspace` + `CanvasSubMode`.
+///
+/// Kept completely outside persisted `OverlaysVisibilitySettings` so Web/CEF/headless editors
+/// preserve their original default behavior while the desktop `egui` shell enforces strict
+/// four-workspace canvas permissions and single-authority rig rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DesktopInteractionPolicy {
+	pub workspace: DesktopWorkspace,
+	pub sub_mode: CanvasSubMode,
+}
+
+impl DesktopInteractionPolicy {
+	pub const fn new(workspace: DesktopWorkspace, sub_mode: CanvasSubMode) -> Self {
+		Self { workspace, sub_mode }
+	}
+
+	/// Whether native drawing/content-editing tools and canvas commits are allowed.
+	pub const fn allows_drawing_tools(self) -> bool {
+		matches!(self.workspace, DesktopWorkspace::Drawing) || (matches!(self.workspace, DesktopWorkspace::Animation) && matches!(self.sub_mode, CanvasSubMode::FrameEdit))
+	}
+
+	/// Whether canvas content edits (paste/drop/delete/duplicate/transform/group) are allowed.
+	pub const fn allows_content_editing(self) -> bool {
+		self.allows_drawing_tools()
+	}
+
+	/// Whether native editor rig/slot/socket overlays and rig gizmo hit-testing should be drawn.
+	/// On the egui desktop shell, Drawing/Export hide rig overlays completely, and Rigging/Animation
+	/// use `egui` as the sole authoritative rig renderer & hit-test source (zero double-overlay ghosting).
+	pub const fn allows_native_rig_overlay(self) -> bool {
+		false
+	}
+
+	/// Whether native editor onion-skin contours may be rendered into the wgpu overlay pass.
+	/// Drawing (and reserved Animation `FrameEdit`) use native onion skin; Animation `Normal`
+	/// composites onion skin inside `egui` above sampled artwork and below pose handles so it
+	/// is never obscured by the scene stage or double-drawn; Rigging and Export hide onion skin.
+	pub const fn allows_onion_skin(self) -> bool {
+		self.allows_drawing_tools()
+	}
+
+	/// Whether native editor guides, grid, selection outlines, and tool overlays may be drawn.
+	/// Export is pure navigation/framing/playback with no guides, selection boxes, or rig overlays.
+	pub const fn allows_editor_overlays(self) -> bool {
+		!matches!(self.workspace, DesktopWorkspace::Export)
+	}
+
+	/// Whether native tool selection/editing overlays (selection outline, transform cage, snapping,
+	/// hover outline) should be suppressed in favor of clean workspace presentation.
+	pub const fn suppresses_selection_and_tool_overlays(self) -> bool {
+		!self.allows_drawing_tools()
+	}
+}
+
 impl From<WorkspacePreset> for DesktopWorkspace {
 	fn from(preset: WorkspacePreset) -> Self {
 		match preset {

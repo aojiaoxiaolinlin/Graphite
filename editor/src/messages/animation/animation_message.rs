@@ -47,7 +47,31 @@ pub enum AnimationMessage {
 	},
 	/// Incremental viewport rig/IK gizmo drag, live preview, single-undo commit, or cancellation (Phase 5 contract).
 	RigGizmo { message: super::contract::RigGizmoMessage },
-	/// Animation workspace release. Only create a clip for an unclipped definition.
+	/// Register a versioned desktop viewport pose drag gesture with the kernel so concurrent MCP
+	/// edits receive `Busy` while the user drags an egui rig/IK handle.
+	BeginPoseGesture {
+		document_id: DocumentId,
+		gesture_id: u64,
+		instance_path: Vec<document_format::animation::InstanceId>,
+		clip_id: ClipId,
+		tick: Tick,
+		handle: super::contract::RigGizmoHandle,
+	},
+	/// Atomically verify and end a versioned desktop pose gesture, optionally committing a
+	/// single-undo pose keyframe in the same handler without self-rejecting via `is_rig_dragging`.
+	EndPoseGesture {
+		document_id: DocumentId,
+		gesture_id: u64,
+		commit: Option<Box<super::contract::RigGizmoCommit>>,
+		create_clip: bool,
+		clip_name: String,
+	},
+	/// Cancel an active versioned desktop pose gesture on cancel, focus loss, or UI unmount.
+	CancelPoseGesture {
+		document_id: DocumentId,
+		gesture_id: u64,
+	},
+	/// Animation workspace release or explicit "Record This Pose". Only create a clip for an unclipped definition.
 	AutoKey {
 		commit: Box<super::contract::RigGizmoCommit>,
 		create_clip: bool,

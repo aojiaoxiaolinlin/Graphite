@@ -20,6 +20,16 @@ impl Editor {
 		&self.dispatcher.message_handlers.animation_message_handler
 	}
 
+	/// Active transient desktop interaction policy, or `None` on Web/CEF/headless sessions.
+	pub fn desktop_interaction_policy(&self) -> Option<crate::messages::portfolio::workspace::DesktopInteractionPolicy> {
+		self.dispatcher.message_handlers.portfolio_message_handler.workspace.effective_interaction_policy()
+	}
+
+	/// Currently active editor tool type.
+	pub fn active_tool_type(&self) -> crate::messages::tool::utility_types::ToolType {
+		self.dispatcher.message_handlers.tool_message_handler.tool_state.tool_data.active_tool_type
+	}
+
 	pub fn handle_message<T: Into<Message>>(&mut self, message: T) -> Vec<FrontendMessage> {
 		self.dispatcher.handle_message(message, true);
 

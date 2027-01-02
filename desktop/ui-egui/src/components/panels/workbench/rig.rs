@@ -3,10 +3,9 @@ use super::{Inspector, Message, Ui, WorkbenchIcon, controls, heading, tokens};
 use crate::components::editor::{Cx, Unmount, keep_mounted};
 use egui::{DragValue, Id};
 use graphite_editor::messages::animation::AnimationMessage;
-use graphite_editor::messages::animation::contract::{EditTransactionHeader, RigGizmoCommit, RigGizmoDelta, RigGizmoHandle, RigGizmoMessage};
+use graphite_editor::messages::animation::contract::RigGizmoHandle;
 use graphite_editor::messages::animation::panel::{Parameter, ParameterValue};
-use graphite_editor::messages::portfolio::document::overlays::utility_types::OverlaysType;
-use graphite_editor::messages::prelude::{DocumentId, DocumentMessage};
+use graphite_editor::messages::prelude::DocumentId;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Default)]
@@ -40,22 +39,6 @@ impl Unmount for Highlight {
 	}
 }
 
-fn commit(inspector: &Inspector, commands: &mut Vec<Message>, delta: RigGizmoDelta) {
-	let message = RigGizmoMessage::Commit(RigGizmoCommit {
-		transaction: EditTransactionHeader {
-			document_id: inspector.panel.document_id.0.to_string(),
-			revision: inspector.panel.document_revision.clone(),
-			request_id: None,
-		},
-		instance_path: inspector.path.clone(),
-		clip_id: inspector.clip.clip_id,
-		tick: inspector.view.tick as u32,
-		delta,
-		record_keyframe: true,
-	});
-	commands.push(AnimationMessage::RigGizmo { message }.into());
-}
-
 pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Message>) {
 	let tr = |key| inspector.tr(key);
 	let clip = inspector.clip;
@@ -71,17 +54,6 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 	controls::group(ui, tokens::SURFACE_PANEL, |ui| {
 		ui.horizontal_wrapped(|ui| {
 			heading(ui, WorkbenchIcon::Rig, tr("rig.hierarchy"));
-			for (key, visible) in [("rig.show", true), ("rig.hide", false)] {
-				if controls::compact_button(ui, tr(key), false).clicked() {
-					commands.push(
-						DocumentMessage::SetOverlaysVisibility {
-							visible,
-							overlays_type: Some(OverlaysType::AnimationRig),
-						}
-						.into(),
-					);
-				}
-			}
 		});
 		if rig.joints.is_empty() {
 			ui.label(tr("rig.none"));
@@ -113,9 +85,8 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 	let mut params = inspector.parameters();
 	params.extend(live.params.clone());
 	let mut pose = Pose::sample(clip, &params, tick, live.skin.as_deref());
-	let can_write = !inspector.path.is_empty() && !inspector.panel.playing && tick <= u64::from(clip.duration) && !inspector.panel.document_revision.is_empty();
-	if !can_write && !rig.joints.is_empty() {
-		ui.colored_label(tokens::WARNING, tr("rig.readonly"));
+	if !rig.joints.is_empty() {
+		ui.label(tr("rig.trial_only"));
 	}
 	let joint = &selection.joint;
 	let base_rotation = pose.local.get(joint).map_or(0., |t| t.rotation.to_degrees());
@@ -139,15 +110,11 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 					transform.rotation = draft.value.to_radians();
 					live.pose.rotations.insert(joint.clone(), transform.rotation);
 				}
-				if ui.add_enabled_ui(can_write, |ui| controls::compact_button(ui, tr("rig.key"), false)).inner.clicked() {
-					commit(
-						inspector,
-						commands,
-						RigGizmoDelta::JointRotation {
-							joint_id: joint.clone(),
-							rotation_radians: transform.rotation,
-						},
-					);
+				let modified = (draft.value - base_rotation).abs() > 1e-6;
+				if ui.add_enabled_ui(modified, |ui| controls::compact_button(ui, tr("rig.reset_pose"), false)).inner.clicked() {
+					draft.value = base_rotation;
+					transform.rotation = base_rotation.to_radians();
+					live.pose.rotations.remove(joint);
 				}
 			});
 		});
@@ -172,6 +139,7 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 			let ik = rig.ik.iter().find(|ik| ik.tip == selection.tip).unwrap_or(&rig.ik[0]);
 			selection.tip = ik.tip.clone();
 			let key = id.with(("target", &ik.tip));
+			let base_target = [scalar(&params, &ik.target.x), scalar(&params, &ik.target.y)];
 			let mut draft = ui
 				.data(|data| data.get_temp::<Draft<IkTarget>>(key))
 				.filter(|d| d.tick == tick && d.revision == inspector.panel.document_revision)
@@ -179,7 +147,7 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 					revision: inspector.panel.document_revision.clone(),
 					tick,
 					value: IkTarget {
-						target: [scalar(&params, &ik.target.x), scalar(&params, &ik.target.y)],
+						target: base_target,
 						weight: ik.weight,
 						clockwise: ik.clockwise,
 					},
@@ -208,25 +176,26 @@ pub(super) fn show(ui: &mut Ui, inspector: &Inspector, commands: &mut Vec<Messag
 						draft.value.clockwise = clockwise;
 					}
 				}
+				let modified = (draft.value.target[0] - base_target[0]).abs() > 1e-6
+					|| (draft.value.target[1] - base_target[1]).abs() > 1e-6
+					|| (draft.value.weight - ik.weight).abs() > 1e-6
+					|| draft.value.clockwise != ik.clockwise;
+				if ui.add_enabled_ui(modified, |ui| controls::compact_button(ui, tr("rig.reset_pose"), false)).inner.clicked() {
+					draft.value = IkTarget {
+						target: base_target,
+						weight: ik.weight,
+						clockwise: ik.clockwise,
+					};
+					params.insert(ik.target.x.clone(), ParameterValue::Scalar(base_target[0]));
+					params.insert(ik.target.y.clone(), ParameterValue::Scalar(base_target[1]));
+					live.params.remove(&ik.target.x);
+					live.params.remove(&ik.target.y);
+					live.pose.ik_clockwise.remove(&ik.tip);
+					live.weights.remove(&ik.tip);
+				}
 			});
-			// The gizmo contract can write target and weight. Keep the alternate bend local.
 			if draft.value.clockwise != ik.clockwise {
 				ui.colored_label(tokens::WARNING, tr("rig.pole_preview"));
-			}
-			if ui
-				.add_enabled_ui(can_write && draft.value.clockwise == ik.clockwise, |ui| controls::compact_button(ui, tr("rig.apply"), false))
-				.inner
-				.clicked()
-			{
-				commit(
-					inspector,
-					commands,
-					RigGizmoDelta::TwoBoneIkTarget {
-						tip_joint_id: ik.tip.clone(),
-						target_local: draft.value.target,
-						weight: Some(draft.value.weight),
-					},
-				);
 			}
 			if draft.value.clockwise != ik.clockwise {
 				live.pose.ik_clockwise.insert(ik.tip.clone(), draft.value.clockwise);

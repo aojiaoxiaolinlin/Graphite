@@ -85,6 +85,7 @@ pub struct DocumentMessageContext<'a> {
 	pub animation: &'a AnimationMessageHandler,
 	pub resource_storage: &'a ResourceStorageMessageHandler,
 	pub fonts: &'a FontsMessageHandler,
+	pub desktop_policy: Option<crate::messages::portfolio::workspace::DesktopInteractionPolicy>,
 }
 
 /// The selection split by how it's duplicated and copied.
@@ -347,7 +348,34 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 			resource_storage,
 			fonts,
 			animation,
+			desktop_policy,
 		} = context;
+
+		// Commit-layer guard: non-Drawing desktop workspaces forbid canvas/layer content mutations
+		// triggered by stray shortcuts, menu items, or drops (explicit MCP transactions go through
+		// `Editor::apply_document_op` and bypass this path).
+		if desktop_policy.is_some_and(|policy| !policy.allows_content_editing())
+			&& matches!(
+				message,
+				DocumentMessage::CreateEmptyFolder
+					| DocumentMessage::DeleteNode { .. }
+					| DocumentMessage::DeleteSelectedLayers
+					| DocumentMessage::DuplicateSelectedLayers
+					| DocumentMessage::DuplicateSelectedLayersTo { .. }
+					| DocumentMessage::BlendSelectedLayers
+					| DocumentMessage::MorphSelectedLayers
+					| DocumentMessage::ExpandFillStrokeOnSelectedLayers
+					| DocumentMessage::GroupSelectedLayers { .. }
+					| DocumentMessage::UngroupSelectedLayers
+					| DocumentMessage::UngroupLayer { .. }
+					| DocumentMessage::NudgeSelectedLayers { .. }
+					| DocumentMessage::PasteChainNodes { .. }
+					| DocumentMessage::PasteNodes { .. }
+					| DocumentMessage::InsertImage { .. }
+					| DocumentMessage::InsertSvg { .. }
+			) {
+			return;
+		}
 
 		match message {
 			// Sub-messages
@@ -388,6 +416,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 						visibility_settings,
 						viewport,
 						graph_open: self.graph_view_overlay_open,
+						desktop_policy,
 					},
 				);
 			}
@@ -940,7 +969,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				}
 			}
 			DocumentMessage::AnimationOverlays { context: mut overlay_context } => {
-				animation_overlay(self, document_id, animation, &mut overlay_context);
+				animation_overlay(self, document_id, animation, desktop_policy, &mut overlay_context);
 			}
 			DocumentMessage::CommitDocumentAttributes { deltas, action } => {
 				// Like any other edit, one made while a step in the history is previewed goes on from that step

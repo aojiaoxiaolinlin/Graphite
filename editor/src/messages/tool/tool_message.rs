@@ -78,6 +78,11 @@ pub enum ToolMessage {
 	ActivateTool {
 		tool_type: ToolType,
 	},
+	/// Applies a transient desktop workspace interaction policy (remembering the Drawing tool,
+	/// aborting in-flight drawing gestures/snapping, and enforcing safe fallback tools).
+	ApplyDesktopPolicy {
+		policy: Option<crate::messages::portfolio::workspace::DesktopInteractionPolicy>,
+	},
 	DeactivateTools,
 	DrawSnappingOverlays {
 		context: OverlayContext,

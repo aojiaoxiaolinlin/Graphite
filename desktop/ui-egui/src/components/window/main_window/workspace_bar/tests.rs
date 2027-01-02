@@ -552,10 +552,9 @@ fn guide_reopens_at_each_scale_and_demo_opens_a_new_animation_tab() {
 				..
 			}),
 			Message::Portfolio(graphite_editor::messages::prelude::PortfolioMessage::Workspace(WorkspaceMessage::SwitchDesktopWorkspace { preset: DesktopWorkspace::Animation })),
-			_,
 		] = h.state().commands.as_slice()
 		else {
-			panic!("demo commands");
+			panic!("demo commands: {:?}", h.state().commands);
 		};
 		assert!(document_serialized_content.contains("sword_pass"));
 	}

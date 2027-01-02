@@ -6,6 +6,7 @@ use crate::application::generate_uuid;
 use crate::messages::layout::utility_types::menu_sections::*;
 use crate::messages::layout::utility_types::widget_prelude::*;
 use crate::messages::portfolio::document::overlays::utility_types::OverlayProvider;
+use crate::messages::portfolio::workspace::DesktopInteractionPolicy;
 use crate::messages::prelude::*;
 use crate::messages::tool::common_functionality::edit_target::EditTarget;
 use crate::messages::tool::guide_drag::guide_drag_message_handler::{GUIDE_DRAG_OVERLAY_PROVIDER, GuideDragMessageContext};
@@ -28,6 +29,7 @@ pub struct ToolMessageContext<'a> {
 	pub node_graph: &'a NodeGraphExecutor,
 	pub preferences: &'a PreferencesMessageHandler,
 	pub viewport: &'a ViewportMessageHandler,
+	pub desktop_policy: Option<DesktopInteractionPolicy>,
 }
 
 #[derive(Debug, Default, ExtractField)]
@@ -42,6 +44,10 @@ pub struct ToolMessageHandler {
 	pub tool_is_active: bool,
 	/// What the active tool would edit in the selected layers, as last shown in the Layers panel.
 	pub edit_target: EditTarget,
+	/// Transient desktop policy applied to tool dispatch and action collection.
+	pub desktop_policy: Option<DesktopInteractionPolicy>,
+	/// Remembered Drawing workspace tool (and shape variant) restored when returning from Rigging/Animation/Export.
+	remembered_drawing_tool: Option<(ToolType, Option<ToolType>)>,
 }
 
 impl ToolMessageHandler {
@@ -55,11 +61,17 @@ impl ToolMessageHandler {
 			node_graph,
 			preferences,
 			viewport,
+			desktop_policy,
 		} = context;
+		self.desktop_policy = desktop_policy;
+		let restricted_workspace = desktop_policy.is_some_and(|policy| !policy.allows_drawing_tools());
 
 		match message {
 			// Messages
 			ToolMessage::TransformLayer(message) => {
+				if restricted_workspace && !matches!(message, TransformLayerMessage::CancelTransformOperation | TransformLayerMessage::SelectionChanged) {
+					return;
+				}
 				let context = TransformLayerMessageContext {
 					document,
 					document_id,
@@ -74,6 +86,9 @@ impl ToolMessageHandler {
 				self.keep_snapping_ticks_as_wanted(responses);
 			}
 			ToolMessage::GuideDrag(message) => {
+				if restricted_workspace && !matches!(message, GuideDragMessage::Abort) {
+					return;
+				}
 				let active_tool = self.tool_state.tool_data.active_tool();
 				let context = GuideDragMessageContext {
 					document,
@@ -103,6 +118,9 @@ impl ToolMessageHandler {
 			ToolMessage::ActivateToolFreehand => responses.add_front(ToolMessage::ActivateTool { tool_type: ToolType::Freehand }),
 			ToolMessage::ActivateToolSpline => responses.add_front(ToolMessage::ActivateTool { tool_type: ToolType::Spline }),
 			ToolMessage::ActivateToolShape => {
+				if restricted_workspace {
+					return;
+				}
 				if self.tool_state.tool_data.active_shape_type.is_some() {
 					self.tool_state.tool_data.active_shape_type = None;
 					self.tool_state.tool_data.active_tool_type = ToolType::Shape;
@@ -114,6 +132,9 @@ impl ToolMessageHandler {
 			}
 			ToolMessage::ActivateToolBrush => responses.add_front(ToolMessage::ActivateTool { tool_type: ToolType::Brush }),
 			ToolMessage::ActivateToolShapeLine | ToolMessage::ActivateToolShapeRectangle | ToolMessage::ActivateToolShapeEllipse => {
+				if restricted_workspace {
+					return;
+				}
 				let shape = match message {
 					ToolMessage::ActivateToolShapeLine => Line,
 					ToolMessage::ActivateToolShapeRectangle => Rectangle,
@@ -126,10 +147,62 @@ impl ToolMessageHandler {
 				responses.add(ShapeToolMessage::HideShapeTypeWidget { hide: true });
 				responses.add(ShapeToolMessage::SetShape { shape });
 			}
+			ToolMessage::ApplyDesktopPolicy { policy } => {
+				self.desktop_policy = policy;
+				let restricted = policy.is_some_and(|p| !p.allows_drawing_tools());
+				let active_tool = self.tool_state.tool_data.active_tool_type.get_tool();
+				let active_shape = self.tool_state.tool_data.active_shape_type;
+
+				// Always clear in-flight snapping, guide drag, and transform state on workspace transitions.
+				self.release_snapping(responses);
+				responses.add(TransformLayerMessage::CancelTransformOperation);
+				responses.add(GuideDragMessage::Abort);
+				responses.add(AnimationMessage::SetRigGizmoHover { document_id, target: None });
+				responses.add(DocumentMessage::SetLayersPanelHoveredLayer { id: None });
+
+				if restricted {
+					// Remember the user's Drawing tool the first time we leave Drawing (or update if still a drawing tool).
+					if self.remembered_drawing_tool.is_none() || active_tool != ToolType::Navigate {
+						self.remembered_drawing_tool = Some((active_tool, active_shape));
+					}
+					// Abort the active drawing tool gesture and fall back to safe Navigate tool.
+					if active_tool != ToolType::Navigate {
+						responses.add_front(ToolMessage::ActivateTool { tool_type: ToolType::Navigate });
+					} else if let Some(tool) = self.tool_state.tool_data.tools.get_mut(&active_tool)
+						&& let Some(tool_abort_message) = tool.event_to_message_map().tool_abort
+					{
+						let mut data = ToolActionMessageContext {
+							document,
+							document_id,
+							animation,
+							global_tool_data: &self.tool_state.document_tool_data,
+							input,
+							shape_editor: &mut self.shape_editor,
+							snap_session: &mut self.snap_session,
+							node_graph,
+							preferences,
+							viewport,
+							fonts,
+							desktop_policy: self.desktop_policy,
+						};
+						tool.process_message(tool_abort_message, responses, &mut data);
+					}
+				} else if let Some((restored_tool, restored_shape)) = self.remembered_drawing_tool.take() {
+					if restored_tool == ToolType::Shape {
+						self.tool_state.tool_data.active_shape_type = restored_shape;
+					}
+					if restored_tool != active_tool {
+						responses.add_front(ToolMessage::ActivateTool { tool_type: restored_tool });
+					}
+				}
+			}
 			ToolMessage::ActivateTool { tool_type } => {
+				let tool_type = tool_type.get_tool();
+				if restricted_workspace && !matches!(tool_type, ToolType::Navigate) {
+					return;
+				}
 				let tool_data = &mut self.tool_state.tool_data;
 				let old_tool = tool_data.active_tool_type.get_tool();
-				let tool_type = tool_type.get_tool();
 
 				responses.add(ToolMessage::RefreshToolOptions);
 				responses.add(ToolMessage::RefreshToolShelf);
@@ -160,6 +233,7 @@ impl ToolMessageHandler {
 							preferences,
 							viewport,
 							fonts,
+							desktop_policy,
 						};
 
 						if let Some(tool_abort_message) = tool.event_to_message_map().tool_abort {
@@ -205,6 +279,7 @@ impl ToolMessageHandler {
 						preferences,
 						viewport,
 						fonts,
+						desktop_policy,
 					};
 					tool.process_message(switched_message, responses, &mut data);
 				}
@@ -309,6 +384,7 @@ impl ToolMessageHandler {
 					preferences,
 					viewport,
 					fonts,
+					desktop_policy,
 				};
 
 				// Set initial hints and cursor
@@ -336,7 +412,7 @@ impl ToolMessageHandler {
 				tool_data.send_layout(responses, LayoutTarget::ToolShelf, preferences.brush_tool);
 			}
 			ToolMessage::OpenContextMenu => {
-				if !self.tool_at_rest() {
+				if restricted_workspace || !self.tool_at_rest() {
 					return;
 				}
 
@@ -354,6 +430,7 @@ impl ToolMessageHandler {
 					preferences,
 					viewport,
 					fonts,
+					desktop_policy,
 				};
 
 				let sections = tool.context_menu_sections(&mut data, responses);
@@ -416,6 +493,9 @@ impl ToolMessageHandler {
 				document_data.update_working_colors(responses); // TODO: Make this an event
 			}
 			ToolMessage::ToggleSelectVsPath => {
+				if restricted_workspace {
+					return;
+				}
 				// If we have the select tool active, toggle to the path tool and vice versa
 				let tool_data = &mut self.tool_state.tool_data;
 				let active_tool_type = tool_data.active_tool_type;
@@ -439,6 +519,9 @@ impl ToolMessageHandler {
 					ToolMessage::UpdateCursor | ToolMessage::UpdateHints => self.tool_state.tool_data.active_tool_type,
 					tool_message => tool_message_to_tool_type(tool_message),
 				};
+				if restricted_workspace && !matches!(tool_message, ToolMessage::UpdateCursor | ToolMessage::UpdateHints) && !matches!(tool_type, ToolType::Navigate) {
+					return;
+				}
 				// A released sample sets its color even if another tool became active before it was read back
 				let released_sample = matches!(&tool_message, ToolMessage::Eyedropper(EyedropperToolMessage::PreviewImage { set_color_choice: Some(_), .. }));
 				let tool_data = &mut self.tool_state.tool_data;
@@ -459,6 +542,7 @@ impl ToolMessageHandler {
 							preferences,
 							viewport,
 							fonts,
+							desktop_policy,
 						};
 						if matches!(tool_message, ToolMessage::UpdateHints) {
 							if graph_view_overlay_open {
@@ -517,6 +601,9 @@ impl MessageHandler<ToolMessage, ToolMessageContext<'_>> for ToolMessageHandler 
 	}
 
 	fn actions(&self) -> ActionList {
+		if self.desktop_policy.is_some_and(|policy| !policy.allows_drawing_tools()) {
+			return actions!(ToolMessageDiscriminant; ActivateToolNavigate);
+		}
 		// A guide drag takes every press and key it uses, so none of them reach the tool or its shortcuts partway through
 		if self.guide_drag_handler.is_dragging() {
 			return self.guide_drag_handler.actions();
@@ -612,6 +699,9 @@ impl ToolMessageHandler {
 	}
 
 	pub fn actions_with_preferences(&self, preferences: &PreferencesMessageHandler) -> ActionList {
+		if self.desktop_policy.is_some_and(|policy| !policy.allows_drawing_tools()) {
+			return actions!(ToolMessageDiscriminant; ActivateToolNavigate);
+		}
 		let mut list = self.actions();
 
 		if preferences.brush_tool && !self.guide_drag_handler.is_dragging() {

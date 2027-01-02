@@ -1031,10 +1031,24 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
         state = switch_workspace(preset)
         for key in ("documentId", "revision", "ptz", "frame", "tick", "selectedLayerIds", "editing"):
             assert state[key] == ws_before[key], (preset, key, ws_before[key], state[key])
+        assert state["allowsNativeRigOverlay"] is False, (preset, state)
+        if preset == "Drawing":
+            assert state["allowsContentEditing"] is True, (preset, state)
+        else:
+            assert state["allowsContentEditing"] is False, (preset, state)
+            assert state["activeTool"] == "Navigate", (preset, state)
         assert desktop.call_ok("desktop_history_status")["historyLen"] == history_len, preset
+    # Remember Drawing tool across non-Drawing workspace round-trip (Freehand -> Animation(Navigate) -> Drawing(Freehand)).
+    desktop.call_ok("desktop_activate_tool", {"tool": "freehand"})
+    assert desktop.call_ok("desktop_workspace_state")["activeTool"] == "Freehand"
+    anim_tool_state = switch_workspace("Animation")
+    assert anim_tool_state["activeTool"] == "Navigate", anim_tool_state
+    draw_restored_state = switch_workspace("Drawing")
+    assert draw_restored_state["activeTool"] == "Freehand", draw_restored_state
+    desktop.call_ok("desktop_activate_tool", {"tool": "select"})
     exited = desktop.call_ok("desktop_symbol_scope", {"exit": True})
     assert exited["editing"] is None, exited["editing"]
-    print("[Step 8a-b] zh-CN, shared instances, overrides and preserved state across Animation, Rigging, Export and Drawing verified")
+    print("[Step 8a-b] zh-CN, shared instances, overrides, tool memory and preserved state across Animation, Rigging, Export and Drawing verified")
 
     # --- 8c. Chinese naming for layer, symbol definition, and timeline marker + save/reopen + MCP parity ---
     doc_now = wait_geometry_settled(mcp)
@@ -1104,7 +1118,7 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
     assert any(m["name"] == zh_marker_name and m["time"] == 12000 for m in markers_reopened), markers_reopened
     print(f"[Step 8c] Chinese UTF-8 layer ('{zh_layer_name}'), symbol ('{zh_sym_name}'), and marker ('{zh_marker_name}') preserved across GDD save/reopen and MCP reads")
 
-    # --- 8d. Viewport 2-bone IK gizmo drag + Curve Editor CubicBezier easing + single-step undo/redo + GDD round-trip ---
+    # --- 8d. Rigging trial-pose zero-write + Animation real-handle 2-bone IK posing (Auto-Key OFF/ON, Busy, 1-undo, zero IK cross-talk) + Curve Editor ---
     switch_workspace("Rigging")
     # Add a 2-bone IK chain (`arm` -> `elbow` -> `wrist`, target params `aimX`/`aimY`) to definition 1.
     tl_ik = mcp.call_tool("read_timeline")
@@ -1141,23 +1155,123 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
 
     hist_before_ik = desktop.call_ok("desktop_history_status")
     doc_before_ik = wait_geometry_settled(mcp)
+    layers_before_ik = len(doc_before_ik["layers"])
+
+    def wait_pose_ui(pred, desc: str, timeout: float = 12.0) -> dict:
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            last = desktop.call_ok("desktop_pose_ui_state")
+            if pred(last):
+                return last
+            time.sleep(0.04)
+        raise AssertionError(f"Timed out waiting for pose UI ({desc}): last={last}")
+
+    def wait_workspace_state(pred, desc: str, timeout: float = 8.0) -> dict:
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            desktop.call_ok("desktop_pose_ui_state")
+            last = desktop.call_ok("desktop_workspace_state")
+            if pred(last):
+                return last
+            time.sleep(0.04)
+        raise AssertionError(f"Timed out waiting for workspace state ({desc}): last={last}")
+
+    def ui_click(pos: list[float]) -> None:
+        desktop.call_ok("desktop_ui_pointer", {"action": "move", "screenPosition": pos})
+        time.sleep(0.03)
+        desktop.call_ok("desktop_ui_pointer", {"action": "down", "screenPosition": pos})
+        time.sleep(0.03)
+        desktop.call_ok("desktop_ui_pointer", {"action": "up", "screenPosition": pos})
+        time.sleep(0.04)
+
+    # 8d-1: Rigging workspace forbids native rig hit/drawing and trial pose writes ZERO keyframes/layers.
     desktop.call_ok("desktop_activate_tool", {"tool": "select"})
+    rig_ws = desktop.call_ok("desktop_workspace_state")
+    assert rig_ws["activeTool"] == "Navigate" and rig_ws["allowsNativeRigOverlay"] is False, rig_ws
     desktop.call_ok("desktop_pointer_step", {"action": "move", "position": ik_pos_before, "leftPressed": False})
     desktop.call_ok("desktop_pointer_step", {"action": "down", "position": ik_pos_before, "leftPressed": True})
     desktop.call_ok("desktop_pointer_step", {"action": "move", "position": ik_drag_to, "leftPressed": True})
-    # While dragging the IK gizmo, concurrent MCP animation writes must be rejected with Busy.
+    desktop.call_ok("desktop_pointer_step", {"action": "up", "position": ik_drag_to, "leftPressed": False})
+    doc_after_rig_attempt = wait_geometry_settled(mcp)
+    assert doc_after_rig_attempt["revision"] == doc_before_ik["revision"], "Rigging workspace pointer drag must write 0 changes"
+    assert desktop.call_ok("desktop_history_status")["historyLen"] == hist_before_ik["historyLen"], "Rigging must add 0 undo entries"
+    assert len(doc_after_rig_attempt["layers"]) == layers_before_ik, "Rigging must add 0 layers"
+    tl_view_after_rig = desktop.call_ok("desktop_set_timeline", {"frame": 12})
+    ik_pos_after_rig = next(t for t in tl_view_after_rig["ikTargets"] if t["instancePath"] == [10] and t["tipJointId"] == "wrist")["position"]
+    assert math.hypot(ik_pos_after_rig[0] - ik_pos_before[0], ik_pos_after_rig[1] - ik_pos_before[1]) < 1e-6, (ik_pos_before, ik_pos_after_rig)
+
+    # 8d-2: Animation workspace real egui IK handle drag, Busy lock, Auto-Key OFF trial bar, 1-undo, and zero definition cross-talk.
+    switch_workspace("Animation")
+    pose_ready = wait_pose_ui(
+        lambda s: s.get("workspace") == "Animation"
+        and s.get("sceneReady") is True
+        and s.get("revision") == doc_before_ik["revision"]
+        and any(h.get("kind") == "ikTarget" and h.get("id") == "wrist" for h in s.get("handles", [])),
+        "Animation workspace sceneReady + wrist IK handle",
+    )
+    assert pose_ready["autoKey"] is False, f"Auto-Key must default OFF in Animation workspace: {pose_ready}"
+
+    # Clicking empty canvas inside Animation viewport must add 0 root layers and mutate nothing.
+    vp_rect = pose_ready["viewportRect"]
+    assert vp_rect is not None, pose_ready
+    empty_pt = [vp_rect[0] + 28.0, vp_rect[1] + 28.0]
+    ui_click(empty_pt)
+    doc_after_empty_click = wait_geometry_settled(mcp)
+    assert len(doc_after_empty_click["layers"]) == layers_before_ik, "Empty-canvas click in Animation must create 0 layers"
+    assert doc_after_empty_click["revision"] == doc_before_ik["revision"], "Empty-canvas click in Animation must not change revision"
+    assert desktop.call_ok("desktop_history_status")["historyLen"] == hist_before_ik["historyLen"]
+
+    # Drag real egui wrist IK handle with Auto-Key OFF: verify Busy during drag and 0 writes on release (trial pose bar active).
+    wrist_handle = next(h for h in pose_ready["handles"] if h["kind"] == "ikTarget" and h["id"] == "wrist")
+    hx, hy = wrist_handle["screenPos"]
+    drag_screen_to = [hx - 24.0, hy + 28.0]
+    desktop.call_ok("desktop_ui_pointer", {"action": "move", "screenPosition": [hx, hy]})
+    time.sleep(0.03)
+    desktop.call_ok("desktop_ui_pointer", {"action": "down", "screenPosition": [hx, hy]})
+    time.sleep(0.03)
+    desktop.call_ok("desktop_ui_pointer", {"action": "move", "screenPosition": drag_screen_to})
+    wait_workspace_state(lambda s: s.get("rigDragActive") is True, "rigDragActive during real egui IK drag")
+
+    # While dragging the real egui IK handle, concurrent MCP animation writes must be rejected with Busy.
     mcp.call_tool(
         "edit_timeline",
         {**version(doc_before_ik), "operations": [REDRAW], "requestId": "ik-drag-busy"},
         expect_error="Busy",
     )
-    # Release commits the IK target keyframes in a single undo step.
-    desktop.call_ok("desktop_pointer_step", {"action": "up", "position": ik_drag_to, "leftPressed": False})
-    doc_after_ik = wait_geometry_settled(mcp)
-    assert doc_after_ik["revision"] != doc_before_ik["revision"], "IK gizmo drag did not advance revision"
+
+    # Release with Auto-Key OFF -> lossless trial pose (0 document writes, trial pose bar visible).
+    desktop.call_ok("desktop_ui_pointer", {"action": "up", "screenPosition": drag_screen_to})
+    wait_workspace_state(lambda s: s.get("rigDragActive") is False, "rigDragActive cleared on release")
+    trial_ui = wait_pose_ui(
+        lambda s: s.get("trialPoseActive") is True and s.get("trialRecordButtonRect") is not None,
+        "lossless trial pose bar visible after Auto-Key OFF release",
+    )
+    doc_after_trial = wait_geometry_settled(mcp)
+    assert doc_after_trial["revision"] == doc_before_ik["revision"], "Auto-Key OFF release must write 0 changes"
+    assert desktop.call_ok("desktop_history_status")["historyLen"] == hist_before_ik["historyLen"]
+
+    # Click floating "Record Pose" button to commit the trial pose in 1 undo step.
+    rec_rect = trial_ui["trialRecordButtonRect"]
+    ui_click([(rec_rect[0] + rec_rect[2]) * 0.5, (rec_rect[1] + rec_rect[3]) * 0.5])
+    deadline = time.monotonic() + 8.0
+    doc_after_ik = doc_before_ik
+    while time.monotonic() < deadline:
+        desktop.call_ok("desktop_pose_ui_state")
+        doc_after_ik = wait_geometry_settled(mcp)
+        if doc_after_ik["revision"] != doc_before_ik["revision"]:
+            break
+        time.sleep(0.04)
+    assert doc_after_ik["revision"] != doc_before_ik["revision"], "Recording trial pose did not advance revision"
     tl_view_ik_after = desktop.call_ok("desktop_set_timeline", {"frame": 12})
     ik_pos_after = next(t for t in tl_view_ik_after["ikTargets"] if t["instancePath"] == [10] and t["tipJointId"] == "wrist")["position"]
-    assert math.hypot(ik_pos_after[0] - ik_pos_before[0], ik_pos_after[1] - ik_pos_before[1]) > 10.0, (ik_pos_before, ik_pos_after)
+    assert math.hypot(ik_pos_after[0] - ik_pos_before[0], ik_pos_after[1] - ik_pos_before[1]) > 5.0, (ik_pos_before, ik_pos_after)
+
+    # Verify zero definition-level IK weight mutation & zero cross-talk to Actor 11.
+    tl_after_ik = mcp.call_tool("read_timeline")["animation"]
+    assert tl_after_ik["definitions"]["1"]["rig"]["twoBoneIk"][0]["weight"] == 1.0, tl_after_ik["definitions"]["1"]["rig"]["twoBoneIk"]
+    assert tl_after_ik["instances"]["11"].get("overrides", {}).get("parameters", {}) == {"wind": 2.0}, tl_after_ik["instances"]["11"]
 
     # Single undo restores original IK target AND exact pre-drag revision (proving 1 undo step); redo restores dragged IK pose.
     desktop.call_ok("undo")
@@ -1170,8 +1284,47 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
     doc_redone_ik = wait_geometry_settled(mcp)
     assert doc_redone_ik["revision"] == doc_after_ik["revision"]
 
+    # Also verify Auto-Key ON commits directly on drag release in 1 undo step, then undo & restore Auto-Key OFF.
+    pose_redone = wait_pose_ui(
+        lambda s: s.get("workspace") == "Animation"
+        and s.get("sceneReady") is True
+        and s.get("revision") == doc_after_ik["revision"]
+        and s.get("autoKeyButtonRect") is not None
+        and any(h.get("kind") == "ikTarget" and h.get("id") == "wrist" for h in s.get("handles", [])),
+        "Animation workspace ready for Auto-Key ON check",
+    )
+    ak_rect = pose_redone["autoKeyButtonRect"]
+    ui_click([(ak_rect[0] + ak_rect[2]) * 0.5, (ak_rect[1] + ak_rect[3]) * 0.5])
+    pose_autokey_on = wait_pose_ui(lambda s: s.get("autoKey") is True, "Auto-Key toggled ON")
+    wrist_ak = next(h for h in pose_autokey_on["handles"] if h["kind"] == "ikTarget" and h["id"] == "wrist")
+    ax, ay = wrist_ak["screenPos"]
+    hist_before_ak = desktop.call_ok("desktop_history_status")["historyLen"]
+    desktop.call_ok("desktop_ui_pointer", {"action": "move", "screenPosition": [ax, ay]})
+    time.sleep(0.03)
+    desktop.call_ok("desktop_ui_pointer", {"action": "down", "screenPosition": [ax, ay]})
+    time.sleep(0.03)
+    desktop.call_ok("desktop_ui_pointer", {"action": "move", "screenPosition": [ax + 14.0, ay - 16.0]})
+    time.sleep(0.03)
+    desktop.call_ok("desktop_ui_pointer", {"action": "up", "screenPosition": [ax + 14.0, ay - 16.0]})
+    deadline = time.monotonic() + 8.0
+    doc_after_ak = doc_after_ik
+    while time.monotonic() < deadline:
+        desktop.call_ok("desktop_pose_ui_state")
+        doc_after_ak = wait_geometry_settled(mcp)
+        if doc_after_ak["revision"] != doc_after_ik["revision"]:
+            break
+        time.sleep(0.04)
+    assert doc_after_ak["revision"] != doc_after_ik["revision"], "Auto-Key ON drag release must commit directly"
+    desktop.call_ok("undo")
+    assert wait_geometry_settled(mcp)["revision"] == doc_after_ik["revision"], "Single undo must restore pre-Auto-Key revision"
+    desktop.call_ok("redo")
+    assert wait_geometry_settled(mcp)["revision"] == doc_after_ak["revision"]
+    desktop.call_ok("undo")
+    assert wait_geometry_settled(mcp)["revision"] == doc_after_ik["revision"]
+    ui_click([(ak_rect[0] + ak_rect[2]) * 0.5, (ak_rect[1] + ak_rect[3]) * 0.5])
+    wait_pose_ui(lambda s: s.get("autoKey") is False, "Auto-Key toggled back OFF")
+
     # Curve editor: preview + single-undo commit of CubicBezier easing on `arm.rotation` segment 0 (0..12000).
-    switch_workspace("Animation")
     # Sample with IK disabled (`ikWeights: {"wrist": 0}`) so we observe the raw `arm.rotation` curve directly!
     ik_off = {"10": {"ikWeights": {"wrist": 0.0}}}
     rot_linear_mid = mcp.call_tool("sample_timeline", {"instanceId": 10, "tick": 6000, "rigs": ik_off})[0]["joints"]["arm"]["local"]["rotation"]

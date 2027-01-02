@@ -18,6 +18,7 @@ mod stores;
 mod theme;
 mod utility_functions;
 
+pub use components::panels::workbench::authoring::pose::{PoseHandleHitbox, PoseUiSnapshot, snapshot as pose_ui_snapshot};
 pub use graphite_editor::messages::frontend::FrontendMessage;
 pub use graphite_editor::messages::prelude::Message;
 pub use managers::file_drop::DropTarget;

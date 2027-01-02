@@ -25,7 +25,7 @@ use pickers::{show_eyedropper_preview, show_gradient_stop_picker};
 use render_status::show_render_status;
 use style::DocumentStyle;
 use text_input::show_text_input;
-use tool_shelf::{show_tool_shelf, tool_shelf_columns};
+use tool_shelf::{show_tool_shelf, show_workspace_tool_shelf, tool_shelf_columns, workspace_shelf_columns, workspace_shelf_entries};
 use viewport::{ruler_cursor_position, send_viewport_bounds, show_ruler_corner, show_scrollbar};
 
 pub(crate) use loading_overlay::loading_overlay_style;
@@ -67,16 +67,26 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	show_control_bar(ui, cx, id, &style, slot(&parts, CONTROL_BAR), graph_open);
 
 	let area = slot(&parts, AREA);
-	let shelf_layout = if graph_open {
-		&cx.stores.document.node_shelf_layout
+	let workspace = cx.stores.portfolio.panel_layout.desktop_workspace();
+	let dedicated_shelf = workspace_shelf_entries(workspace, graph_open);
+	let (shelf_columns, tools_overflow) = if let Some(entries) = dedicated_shelf {
+		workspace_shelf_columns(entries, area.height(), style.tool.y)
 	} else {
-		&cx.stores.document.tool_shelf_layout
+		let shelf_layout = if graph_open {
+			&cx.stores.document.node_shelf_layout
+		} else {
+			&cx.stores.document.tool_shelf_layout
+		};
+		tool_shelf_columns(shelf_layout, area.height() - style.height_of_elements_below_tools(), style.tool.y)
 	};
-	let (shelf_columns, tools_overflow) = tool_shelf_columns(shelf_layout, area.height() - style.height_of_elements_below_tools(), style.tool.y);
 	let bar = if tools_overflow { Look::SCROLLABLE.thickness(ui) } else { 0. };
 	let shelf_width = shelf_columns as f32 * style.tool.x + bar;
 	let area = tool_shelf_and_viewport_area(shelf_width).measure(ui, area.size()).paint_at(ui, area);
-	show_tool_shelf(ui, cx, id, &style, slot(&area, SHELF), shelf_columns, graph_open);
+	if let Some(entries) = dedicated_shelf {
+		show_workspace_tool_shelf(ui, cx, id, &style, slot(&area, SHELF), shelf_columns, entries);
+	} else {
+		show_tool_shelf(ui, cx, id, &style, slot(&area, SHELF), shelf_columns, graph_open);
+	}
 
 	let container = slot(&area, VIEWPORT_CONTAINER);
 	let container = viewport_container(&style, rulers_visible).measure(ui, container.size()).paint_at(ui, container);

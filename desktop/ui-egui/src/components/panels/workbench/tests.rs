@@ -4,11 +4,9 @@ use crate::{SequenceExportFormat, i18n, theme};
 use egui::Role;
 use egui_kittest::{Harness, kittest::Queryable};
 use graphite_editor::messages::animation::AnimationMessage;
-use graphite_editor::messages::animation::contract::{RigGizmoDelta, RigGizmoMessage};
 use graphite_editor::messages::animation::panel::ClipId;
 use graphite_editor::messages::frontend::utility_types::DocumentInfo;
-use graphite_editor::messages::portfolio::document::overlays::utility_types::OverlaysType;
-use graphite_editor::messages::prelude::{DocumentId, DocumentMessage};
+use graphite_editor::messages::prelude::{DocumentId, DocumentMessage, PortfolioMessage};
 
 const DOC: DocumentId = DocumentId(52);
 
@@ -82,7 +80,7 @@ fn harness(workspace: DesktopWorkspace, locale: Locale) -> Harness<'static, Edit
 }
 
 #[test]
-fn rig_uses_selected_placement_and_revision_for_pose_commits() {
+fn rig_trial_pose_is_preview_only_and_never_commits_keyframes_or_mutates_overlays() {
 	for &locale in Locale::ALL {
 		let mut h = harness(DesktopWorkspace::Rigging, locale);
 		let tr = |key| translate(locale, key);
@@ -90,38 +88,15 @@ fn rig_uses_selected_placement_and_revision_for_pose_commits() {
 		h.check_accessibility();
 		h.get_by_label("character 2").click();
 		h.run();
-		h.get_by_label(tr("rig.hide")).click();
-		h.run();
-		assert!(
-			h.state().commands.contains(
-				&DocumentMessage::SetOverlaysVisibility {
-					visible: false,
-					overlays_type: Some(OverlaysType::AnimationRig)
-				}
-				.into()
-			)
-		);
+		h.get_by_label(tr("rig.trial_only"));
+		assert!(h.query_by_label(tr("rig.show")).is_none());
+		assert!(h.query_by_label(tr("rig.hide")).is_none());
+		assert!(h.query_by_label(tr("rig.key")).is_none());
+		assert!(h.query_by_label(tr("rig.apply")).is_none());
 		h.get_by_role_and_label(Role::Button, "elbow").click();
 		h.run();
 		h.get_by_role_and_label(Role::SpinButton, tr("rig.rotation")).set_value_accesskit(30.);
 		h.run();
-		h.get_by_label(tr("rig.key")).click();
-		h.run();
-		let commit = h
-			.state()
-			.commands
-			.iter()
-			.find_map(|m| match m {
-				Message::Animation(AnimationMessage::RigGizmo {
-					message: RigGizmoMessage::Commit(commit),
-				}) => Some(commit),
-				_ => None,
-			})
-			.unwrap();
-		assert_eq!(commit.instance_path, [InstanceId(11)]);
-		assert_eq!(commit.transaction.revision, "rev-1");
-		assert_eq!((commit.clip_id, commit.tick, commit.record_keyframe), (ClipId(101), 12000, true));
-		assert!(matches!(&commit.delta,RigGizmoDelta::JointRotation {joint_id,rotation_radians} if joint_id=="elbow" && (*rotation_radians-30_f64.to_radians()).abs()<1e-8));
 		h.get_by_label(tr("rig.ccw")).click();
 		h.run();
 		h.get_by_label(tr("rig.pole_preview"));
@@ -131,17 +106,15 @@ fn rig_uses_selected_placement_and_revision_for_pose_commits() {
 		h.run();
 		h.get_by_role_and_label(Role::SpinButton, tr("rig.weight")).set_value_accesskit(0.5);
 		h.run();
-		h.get_by_label(tr("rig.apply")).click();
-		h.run();
-		assert!(h.state().commands.iter().any(|message| {
-			let Message::Animation(AnimationMessage::RigGizmo {
-				message: RigGizmoMessage::Commit(commit),
-			}) = message
-			else {
-				return false;
-			};
-			matches!(&commit.delta, RigGizmoDelta::TwoBoneIkTarget {tip_joint_id, target_local:[14., 7.], weight:Some(0.5)} if tip_joint_id == "wrist")
-		}));
+		assert!(
+			!h.state().commands.iter().any(|message| matches!(
+				message,
+				Message::Animation(AnimationMessage::RigGizmo { .. } | AnimationMessage::AutoKey { .. })
+					| Message::Portfolio(PortfolioMessage::Document(DocumentMessage::SetOverlaysVisibility { .. }))
+			)),
+			"Rigging trial pose must never write keyframes or mutate persisted overlays: {:?}",
+			h.state().commands
+		);
 		for key in ["rig.mesh", "rig.weights"] {
 			h.get_by_label(tr(key)).click();
 			h.run();
@@ -217,32 +190,28 @@ fn hidden_exposures_override_skins_and_only_active_meshes_are_drawn() {
 }
 
 #[test]
-fn changing_tick_discards_uncommitted_ik_and_playback_disables_keys() {
+fn changing_tick_discards_trial_pose_draft_without_writing_document() {
 	let mut h = harness(DesktopWorkspace::Rigging, Locale::EnUs);
 	h.run();
 	h.get_by_role_and_label(Role::SpinButton, "x").set_value_accesskit(14.);
 	h.run();
+	assert!(
+		h.get_by_role_and_label(Role::SpinButton, "x").value().as_deref().is_some_and(|v| v.contains("14")),
+		"expected spinbutton value containing 14, got {:?}",
+		h.get_by_role_and_label(Role::SpinButton, "x").value()
+	);
 	h.state_mut().stores.portfolio.animation_views.get_mut(&DOC).unwrap().tick = 11_000;
 	h.step();
 	h.run();
-	h.get_by_label("Apply IK target and blend").click();
-	h.run();
-	assert!(h.state().commands.iter().any(|message| {
-		let Message::Animation(AnimationMessage::RigGizmo {
-			message: RigGizmoMessage::Commit(commit),
-		}) = message
-		else {
-			return false;
-		};
-		commit.tick == 11_000 && matches!(commit.delta, RigGizmoDelta::TwoBoneIkTarget { target_local: [11., 7.], .. })
-	}));
-	h.state_mut().stores.portfolio.animation_panels.get_mut(&DOC).unwrap().playing = true;
-	h.state_mut().commands.clear();
-	h.step();
-	h.run();
-	h.get_by_label("Key rotation").click();
-	h.run();
-	assert!(!h.state().commands.iter().any(|m| matches!(m, Message::Animation(AnimationMessage::RigGizmo { .. }))));
+	assert!(
+		h.get_by_role_and_label(Role::SpinButton, "x").value().as_deref().is_some_and(|v| v.contains("11")),
+		"expected spinbutton value containing 11, got {:?}",
+		h.get_by_role_and_label(Role::SpinButton, "x").value()
+	);
+	assert!(!h.state().commands.iter().any(|m| matches!(
+		m,
+		Message::Animation(AnimationMessage::RigGizmo { .. } | AnimationMessage::AutoKey { .. })
+	)));
 }
 
 #[test]

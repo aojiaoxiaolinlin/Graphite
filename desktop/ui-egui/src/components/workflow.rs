@@ -81,6 +81,7 @@ pub(crate) fn shortcuts(ui: &Ui, cx: &mut Cx) {
 		return;
 	}
 	let portfolio = &cx.stores.portfolio;
+	let mut play_requests: Vec<u64> = Vec::new();
 	ui.input(|input| {
 		for event in &input.events {
 			let Event::Key {
@@ -105,10 +106,22 @@ pub(crate) fn shortcuts(ui: &Ui, cx: &mut Cx) {
 				&& let (Some(panel), Some(view)) = (portfolio.animation_panels.get(&doc.id), portfolio.animation_views.get(&doc.id))
 				&& if key == PARENT { panel.editing.is_some() } else { panel.active_clip.is_some() }
 			{
-				cx.commands.push(transport(key, panel, view).into());
+				if key == PLAY {
+					play_requests.push(view.tick);
+				} else {
+					cx.commands.push(transport(key, panel, view).into());
+				}
 			}
 		}
 	});
+	if !play_requests.is_empty()
+		&& let Some(doc) = portfolio.documents.get(portfolio.active_document_index)
+		&& let Some(panel) = portfolio.animation_panels.get(&doc.id)
+	{
+		for tick in play_requests {
+			super::panels::workbench::authoring::pose::request_play(ui.ctx(), panel, tick, cx.commands);
+		}
+	}
 }
 
 /// Register the popup with the native canvas hit-test as well as egui.

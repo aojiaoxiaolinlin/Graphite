@@ -7,4 +7,4 @@ pub use workspace_message::{WorkspaceMessage, WorkspaceMessageDiscriminant};
 #[doc(inline)]
 pub use workspace_message_handler::{WorkspaceMessageContext, WorkspaceMessageHandler};
 
-pub use presets::DesktopWorkspace;
+pub use presets::{CanvasSubMode, DesktopInteractionPolicy, DesktopWorkspace};

@@ -58,6 +58,13 @@ impl ScenePreview {
 		}
 		self.result.as_ref().map(|result| result.as_ref().map_err(String::as_str))
 	}
+
+	#[cfg(test)]
+	pub(crate) fn set_settled_for_test(&mut self, document_id: DocumentId, revision: String) {
+		self.key = Some((document_id, revision));
+		self.pending = None;
+		self.result = Some(Err("test-settled".into()));
+	}
 }
 
 #[derive(Default)]

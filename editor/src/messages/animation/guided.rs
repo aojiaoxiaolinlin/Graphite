@@ -272,18 +272,20 @@ pub(super) fn key(doc: &DocumentMessageHandler, animation: &mut Animation, commi
 	}
 	let tick = commit.tick;
 	let RigGizmoDelta::TwoBoneIkTarget { tip_joint_id, target_local, .. } = &commit.delta else {
-		if let RigGizmoDelta::JointRotation { joint_id, .. } = &commit.delta {
-			for ik in &mut animation.definitions.get_mut(&owner).unwrap().rig.two_bone_ik {
-				if ik.root == *joint_id || ik.mid == *joint_id {
-					ik.weight = 0.;
-				}
-			}
-		}
+		// Never mutate definition-level `two_bone_ik[..].weight` during clip keying:
+		// doing so would silently pollute every other clip and actor sharing the definition.
 		return apply_rig_gizmo_delta(animation, &doc.network_interface, path, clip_id, tick, &commit.delta, true);
 	};
-	// A root clip can only drive parameters on its children. Store the handle
-	// as editable X/Y tracks of a free controller and bake the two solved
-	// rotations for the native player. A static override would move every frame.
+	// Preserve definition-level `two_bone_ik[..].weight` and other clips/instances verbatim.
+	// Evaluate the 2-bone IK solution at `tick` using temporary `weight = 1.0`, bake the solved
+	// `root`/`mid` rotations into `clip_id`, and restore the definition's original IK weight so
+	// shared definitions never cross-talk across clips or actors.
+	let original_ik_weight = animation
+		.definitions
+		.get(&owner)
+		.and_then(|def| def.rig.two_bone_ik.iter().find(|c| c.tip == *tip_joint_id))
+		.map(|c| c.weight)
+		.ok_or(Error::Storage)?;
 	let original = animation.instances[&instance].clone();
 	if path.len() == 1 {
 		animation.instances.get_mut(&instance).unwrap().clip_id = Some(clip_id);
@@ -297,7 +299,27 @@ pub(super) fn key(doc: &DocumentMessageHandler, animation: &mut Animation, commi
 	animation.instances.insert(instance, original);
 	let rig = &mut animation.definitions.get_mut(&owner).unwrap().rig;
 	let chain = rig.two_bone_ik.iter_mut().find(|c| c.tip == *tip_joint_id).ok_or(Error::Storage)?;
-	chain.weight = 0.;
+	chain.weight = original_ik_weight;
+	// If the definition has active runtime IK (`original_ik_weight > 0`), also persist the
+	// instance-scoped IK target parameters so this actor reaches the dragged target without
+	// mutating the shared definition or any other actor/clip.
+	if original_ik_weight > 0. {
+		let target_x = chain.target.x.clone();
+		let target_y = chain.target.y.clone();
+		let clamped_x = match rig.parameters.get(&target_x) {
+			Some(document_format::animation::Parameter::Scalar { range: Some([lo, hi]), .. }) => target_local[0].clamp(*lo, *hi),
+			_ => target_local[0],
+		};
+		let clamped_y = match rig.parameters.get(&target_y) {
+			Some(document_format::animation::Parameter::Scalar { range: Some([lo, hi]), .. }) => target_local[1].clamp(*lo, *hi),
+			_ => target_local[1],
+		};
+		if let Some(placement) = animation.instances.get_mut(&instance) {
+			placement.overrides.parameters.insert(target_x, document_format::animation::ParameterValue::Scalar(clamped_x));
+			placement.overrides.parameters.insert(target_y, document_format::animation::ParameterValue::Scalar(clamped_y));
+		}
+	}
+	let rig = &mut animation.definitions.get_mut(&owner).unwrap().rig;
 	let handle = format!("IK · {tip_joint_id}");
 	if let Some(joint) = rig.joints.iter().find(|j| j.id == handle) {
 		if joint.parent.is_some()
@@ -338,4 +360,156 @@ pub(super) fn key(doc: &DocumentMessageHandler, animation: &mut Animation, commi
 		}
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::messages::animation::contract::authoring::EditTransactionHeader;
+	use crate::selection::timeline::SampleTimeline;
+	use crate::test_utils::EditorTestUtils;
+	use document_format::animation::{ClipId, IkTarget, InstanceId, Parameter, ParameterValue, TwoBoneIk};
+	use std::collections::BTreeMap;
+
+	#[tokio::test]
+	async fn shared_definition_dual_actor_dual_clip_ik_and_fk_keying_has_zero_cross_talk() {
+		for initial_ik_weight in [0.0_f64, 1.0_f64] {
+			let mut editor = EditorTestUtils::create();
+			editor.dispatch(PortfolioMessage::OpenLegacyDocumentFile {
+				document_name: None,
+				document_path: None,
+				document_serialized_content: include_str!("../portfolio/document/storage_tests/fixtures/swing.graphite").into(),
+			});
+			let doc_id = editor.portfolio_message_handler().active_document_id().unwrap();
+			// Extend definition 1 with a 2-bone IK chain and give Actor 11 its own Clip 102 sharing Definition 1.
+			{
+				let doc = editor.active_document_mut();
+				let def1 = doc.animation.definitions.get_mut(&DefinitionId(1)).unwrap();
+				def1.rig.joints.push(Joint {
+					id: "elbow".into(),
+					parent: Some("arm".into()),
+					rest: LocalTransform {
+						translation: [30., 0.],
+						..Default::default()
+					},
+				});
+				def1.rig.joints.push(Joint {
+					id: "wrist".into(),
+					parent: Some("elbow".into()),
+					rest: LocalTransform {
+						translation: [30., 0.],
+						..Default::default()
+					},
+				});
+				def1.rig.parameters.insert(
+					"aimX".into(),
+					Parameter::Scalar {
+						default: 42.,
+						range: Some([-80., 80.]),
+					},
+				);
+				def1.rig.parameters.insert(
+					"aimY".into(),
+					Parameter::Scalar {
+						default: 18.,
+						range: Some([-80., 80.]),
+					},
+				);
+				def1.rig.two_bone_ik = vec![TwoBoneIk {
+					root: "arm".into(),
+					mid: "elbow".into(),
+					tip: "wrist".into(),
+					clockwise: true,
+					target: IkTarget { x: "aimX".into(), y: "aimY".into() },
+					weight: initial_ik_weight,
+				}];
+				let clip201 = doc.animation.clips[&ClipId(101)].clone();
+				doc.animation.clips.insert(ClipId(201), clip201);
+				doc.animation.instances.get_mut(&InstanceId(11)).unwrap().clip_id = Some(ClipId(201));
+			}
+
+			let sample_actor = |ed: &EditorTestUtils, instance_id: InstanceId| {
+				ed.editor
+					.sample_timeline(&SampleTimeline {
+						instance_id,
+						tick: Some(12_000),
+						looping: false,
+						parameters: BTreeMap::new(),
+						clocks: BTreeMap::new(),
+						rigs: BTreeMap::new(),
+					})
+					.unwrap()
+			};
+
+			let baseline_clip201 = editor.active_document().animation.clips[&ClipId(201)].clone();
+			let baseline_actor11 = editor.active_document().animation.instances[&InstanceId(11)].clone();
+			let baseline_pose11 = sample_actor(&editor, InstanceId(11));
+
+			// Alternate IK -> FK -> IK keying on Actor 10 / Clip 101.
+			let steps = [
+				RigGizmoDelta::TwoBoneIkTarget {
+					tip_joint_id: "wrist".into(),
+					target_local: [28., 36.],
+					weight: None,
+				},
+				RigGizmoDelta::JointRotation {
+					joint_id: "arm".into(),
+					rotation_radians: 0.72,
+				},
+				RigGizmoDelta::TwoBoneIkTarget {
+					tip_joint_id: "wrist".into(),
+					target_local: [16., 44.],
+					weight: None,
+				},
+			];
+			for (step_idx, delta) in steps.into_iter().enumerate() {
+				let rev = editor.active_document().current_hash().to_string();
+				let commit = RigGizmoCommit {
+					transaction: EditTransactionHeader {
+						document_id: doc_id.0.to_string(),
+						revision: rev,
+						request_id: Some(format!("ik-fk-step-{step_idx}")),
+					},
+					instance_path: vec![InstanceId(10)],
+					clip_id: ClipId(101),
+					tick: 12_000,
+					delta,
+					record_keyframe: true,
+				};
+				let doc = editor.active_document();
+				let mut next = doc.animation.clone();
+				key(doc, &mut next, &commit, false, "swing".into()).expect("guided::key should succeed");
+				editor.active_document_mut().animation = next;
+
+				let anim = &editor.active_document().animation;
+				let weight_now = anim.definitions[&DefinitionId(1)].rig.two_bone_ik[0].weight;
+				assert_eq!(
+					weight_now, initial_ik_weight,
+					"step {step_idx} (init_weight={initial_ik_weight}): shared definition IK weight must never mutate"
+				);
+				assert_eq!(
+					anim.clips[&ClipId(201)], baseline_clip201,
+					"step {step_idx} (init_weight={initial_ik_weight}): Clip 201 must remain completely untouched"
+				);
+				assert_eq!(
+					anim.instances[&InstanceId(11)], baseline_actor11,
+					"step {step_idx} (init_weight={initial_ik_weight}): Actor 11 overrides must remain untouched"
+				);
+				let mut pose11_now = sample_actor(&editor, InstanceId(11));
+				// Ignore the non-deforming curve-display helper joint `IK · wrist` (identity rest, 0 weight).
+				pose11_now[0].joints.remove("IK · wrist");
+				assert_eq!(
+					pose11_now,
+					baseline_pose11,
+					"step {step_idx} (init_weight={initial_ik_weight}): Actor 11 sampled pose must have zero cross-talk"
+				);
+			}
+			// Actor 10 should have received its own parameter overrides when runtime IK was active.
+			if initial_ik_weight > 0. {
+				let actor10_params = &editor.active_document().animation.instances[&InstanceId(10)].overrides.parameters;
+				assert_eq!(actor10_params.get("aimX"), Some(&ParameterValue::Scalar(16.)));
+				assert_eq!(actor10_params.get("aimY"), Some(&ParameterValue::Scalar(44.)));
+			}
+		}
+	}
 }
