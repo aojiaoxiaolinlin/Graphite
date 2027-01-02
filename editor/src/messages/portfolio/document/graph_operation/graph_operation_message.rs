@@ -134,6 +134,21 @@ pub enum GraphOperationMessage {
 	SplitVectorIntersections {
 		layer: LayerNodeIdentifier,
 	},
+	/// Closes small gaps (`<= gap_tolerance` in local layer units) between open endpoints and
+	/// fills the enclosed planar face region containing `local_point` with `color` in one step.
+	CloseVectorGapsAndFillRegion {
+		layer: LayerNodeIdentifier,
+		gap_tolerance: f64,
+		local_point: DVec2,
+		color: Color,
+	},
+	/// Erases portions of the layer's vector paths intersecting the local-space `stroke` capsule
+	/// of `radius`, splitting affected curves into remaining editable Bézier subsegments.
+	EraseVectorPaths {
+		layer: LayerNodeIdentifier,
+		stroke: Vec<DVec2>,
+		radius: f64,
+	},
 	NewBrushGroupLayer {
 		id: NodeId,
 		strokes_node_id: NodeId,

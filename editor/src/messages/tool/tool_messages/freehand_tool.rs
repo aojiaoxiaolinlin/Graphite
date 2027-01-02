@@ -36,6 +36,17 @@ const SAME_POSITION_TOLERANCE: f64 = 1e-9;
 /// The sine of the most that two segments can turn where they meet and still be joined smoothly, which is about half a degree.
 const SMOOTH_JOIN_SINE: f64 = 0.01;
 
+/// Default radius (in viewport pixels) for the Vector Eraser mode.
+pub const DEFAULT_VECTOR_ERASER_RADIUS: f64 = 12.0;
+
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FreehandMode {
+	#[default]
+	Draw,
+	VectorEraser,
+}
+
 #[derive(Default, ExtractField)]
 pub struct FreehandTool {
 	fsm_state: FreehandToolFsmState,
@@ -45,6 +56,10 @@ pub struct FreehandTool {
 
 pub struct FreehandOptions {
 	drawing: DrawingToolState,
+	/// Active mode: drawing freehand strokes or erasing vector path segments.
+	mode: FreehandMode,
+	/// Radius (in viewport pixels) of the Vector Eraser brush.
+	eraser_radius: f64,
 	/// Whether a drawn path is evened out into curves and straight lines once released, rather than kept as the polyline the pointer drew.
 	smooth: bool,
 	/// Whether pen pressure generates a variable-width closed contour instead of a uniform-width stroked centerline.
@@ -57,6 +72,8 @@ impl Default for FreehandOptions {
 	fn default() -> Self {
 		Self {
 			drawing: DrawingToolState::new(false),
+			mode: FreehandMode::Draw,
+			eraser_radius: DEFAULT_VECTOR_ERASER_RADIUS,
 			smooth: true,
 			pressure_width: true,
 			split_intersections: true,
@@ -96,6 +113,8 @@ pub enum FreehandToolMessage {
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
 #[derive(PartialEq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum FreehandOptionsUpdate {
+	Mode(FreehandMode),
+	EraserRadius(f64),
 	FillColor(FillChoice),
 	FillEnabled(bool),
 	StrokeOption(StrokeOptionsUpdate),
@@ -113,6 +132,7 @@ enum FreehandToolFsmState {
 	#[default]
 	Ready,
 	Drawing,
+	Erasing,
 }
 
 impl ToolMetadata for FreehandTool {
@@ -146,7 +166,58 @@ impl ToolContextMenu for FreehandTool {
 
 impl LayoutHolder for FreehandTool {
 	fn layout(&self) -> Layout {
-		let mut widgets = self.options.drawing.fill.create_widgets(
+		let mut widgets = vec![
+			RadioInput::new(vec![
+				RadioEntryData::new("draw")
+					.label("Draw")
+					.tooltip_label("Draw")
+					.tooltip_description("Draws a freehand vector stroke along the pointer path.")
+					.on_update(|_| {
+						FreehandToolMessage::UpdateOptions {
+							options: FreehandOptionsUpdate::Mode(FreehandMode::Draw),
+						}
+						.into()
+					}),
+				RadioEntryData::new("vector-eraser")
+					.label("Vector Eraser")
+					.tooltip_label("Vector Eraser")
+					.tooltip_description("Drags across vector paths to erase segments inside the radius, splitting curves cleanly into editable Bézier subsegments.")
+					.on_update(|_| {
+						FreehandToolMessage::UpdateOptions {
+							options: FreehandOptionsUpdate::Mode(FreehandMode::VectorEraser),
+						}
+						.into()
+					}),
+			])
+			.selected_index(Some(match self.options.mode {
+				FreehandMode::Draw => 0,
+				FreehandMode::VectorEraser => 1,
+			}))
+			.widget_instance(),
+			Separator::new(SeparatorStyle::Section).widget_instance(),
+		];
+
+		if self.options.mode == FreehandMode::VectorEraser {
+			widgets.push(
+				NumberInput::new(Some(self.options.eraser_radius))
+					.label("Eraser Radius")
+					.tooltip_label("Eraser Radius")
+					.tooltip_description("Radius of the vector eraser brush in viewport pixels.")
+					.min(1.)
+					.max(200.)
+					.unit(" px")
+					.on_update(|number_input: &NumberInput| {
+						FreehandToolMessage::UpdateOptions {
+							options: FreehandOptionsUpdate::EraserRadius(number_input.value.unwrap_or(DEFAULT_VECTOR_ERASER_RADIUS).clamp(1., 200.)),
+						}
+						.into()
+					})
+					.widget_instance(),
+			);
+			return Layout(vec![LayoutGroup::row(widgets)]);
+		}
+
+		widgets.append(&mut self.options.drawing.fill.create_widgets(
 			"Fill:",
 			|checkbox: &CheckboxInput| {
 				FreehandToolMessage::UpdateOptions {
@@ -160,7 +231,7 @@ impl LayoutHolder for FreehandTool {
 				}
 				.into()
 			},
-		);
+		));
 
 		widgets.push(Separator::new(SeparatorStyle::Unrelated).widget_instance());
 		widgets.push(
@@ -310,6 +381,14 @@ impl<'a> MessageHandler<ToolMessage, &mut ToolActionMessageContext<'a>> for Free
 			return;
 		};
 		match options {
+			FreehandOptionsUpdate::Mode(mode) => {
+				self.options.mode = mode;
+				responses.add(OverlaysMessage::Draw);
+			}
+			FreehandOptionsUpdate::EraserRadius(radius) => {
+				self.options.eraser_radius = if radius.is_finite() { radius.clamp(1., 200.) } else { DEFAULT_VECTOR_ERASER_RADIUS };
+				responses.add(OverlaysMessage::Draw);
+			}
 			FreehandOptionsUpdate::FillColor(fill_choice) => {
 				apply_fill_color_pick(&mut self.options.drawing, fill_choice, context.document, responses);
 			}
@@ -346,7 +425,7 @@ impl<'a> MessageHandler<ToolMessage, &mut ToolActionMessageContext<'a>> for Free
 				DragStop,
 				PointerMove,
 			),
-			FreehandToolFsmState::Drawing => actions!(FreehandToolMessageDiscriminant;
+			FreehandToolFsmState::Drawing | FreehandToolFsmState::Erasing => actions!(FreehandToolMessageDiscriminant;
 				DragStop,
 				PointerMove,
 				Abort,
@@ -428,6 +507,8 @@ struct FreehandToolData {
 	continued_heading: Option<DVec2>,
 	/// What the layer's Path node changed about its geometry before the path was drawn.
 	modification_before: VectorModification,
+	/// Eraser brush trail recorded in document space during a `VectorEraser` drag.
+	eraser_stroke_document: Vec<DVec2>,
 }
 
 #[derive(Clone)]
@@ -725,6 +806,25 @@ impl Fsm for FreehandToolFsmState {
 		let ToolMessage::Freehand(event) = event else { return self };
 		match (self, event) {
 			(_, FreehandToolMessage::Overlays { context: mut overlay_context }) => {
+				if tool_options.mode == FreehandMode::VectorEraser {
+					let radius = tool_options.eraser_radius.max(1.0);
+					let document_to_viewport = document.metadata().document_to_viewport;
+					if self == FreehandToolFsmState::Erasing && !tool_data.eraser_stroke_document.is_empty() {
+						let viewport_pts: Vec<DVec2> = tool_data
+							.eraser_stroke_document
+							.iter()
+							.map(|&p| document_to_viewport.transform_point2(p))
+							.collect();
+						for pair in viewport_pts.windows(2) {
+							overlay_context.line(pair[0], pair[1], Some("#ef4444aa"), Some((radius * 2.0).max(2.0)));
+						}
+						if let Some(&first) = viewport_pts.first() {
+							overlay_context.circle(first, radius, Some("#ef444433"), Some("#ef4444cc"));
+						}
+					}
+					overlay_context.circle(input.mouse.position, radius, Some("#ef444422"), Some("#ef4444ee"));
+					return self;
+				}
 				if self == FreehandToolFsmState::Drawing && !tool_data.deferred.is_empty() {
 					tool_data.preview = Some(StrokePreview::new(overlay_context));
 					tool_data.update_preview(tool_options, document, global_tool_data);
@@ -750,6 +850,16 @@ impl Fsm for FreehandToolFsmState {
 				self
 			}
 			(FreehandToolFsmState::Ready, FreehandToolMessage::DragStart { append_to_selected }) => {
+				if tool_options.mode == FreehandMode::VectorEraser {
+					*tool_data = FreehandToolData::default();
+					let doc_pos = document.metadata().document_to_viewport.inverse().transform_point2(input.mouse.position);
+					if doc_pos.is_finite() {
+						tool_data.eraser_stroke_document.push(doc_pos);
+					}
+					responses.add(OverlaysMessage::Draw);
+					return FreehandToolFsmState::Erasing;
+				}
+
 				let selected_nodes = document.network_interface.selected_nodes();
 				let mut appendable_layers = selected_nodes
 					.selected_visible_layers(&document.network_interface)
@@ -888,6 +998,47 @@ impl Fsm for FreehandToolFsmState {
 
 				FreehandToolFsmState::Ready
 			}
+			(FreehandToolFsmState::Erasing, FreehandToolMessage::PointerMove) => {
+				let viewport_to_document = document.metadata().document_to_viewport.inverse();
+				let passed = input.take_pointer_path();
+				if passed.is_empty() {
+					let doc_pos = viewport_to_document.transform_point2(input.mouse.position);
+					if doc_pos.is_finite()
+						&& tool_data
+							.eraser_stroke_document
+							.last()
+							.is_none_or(|last| last.distance(doc_pos) > SAME_POSITION_TOLERANCE)
+					{
+						tool_data.eraser_stroke_document.push(doc_pos);
+					}
+				} else {
+					for state in passed {
+						let doc_pos = viewport_to_document.transform_point2(state.position);
+						if doc_pos.is_finite()
+							&& tool_data
+								.eraser_stroke_document
+								.last()
+								.is_none_or(|last| last.distance(doc_pos) > SAME_POSITION_TOLERANCE)
+						{
+							tool_data.eraser_stroke_document.push(doc_pos);
+						}
+					}
+				}
+				responses.add(OverlaysMessage::Draw);
+				FreehandToolFsmState::Erasing
+			}
+			(FreehandToolFsmState::Erasing, FreehandToolMessage::DragStop) => {
+				let stroke_doc = std::mem::take(&mut tool_data.eraser_stroke_document);
+				commit_vector_eraser_stroke(&stroke_doc, tool_options.eraser_radius, document, responses);
+				*tool_data = FreehandToolData::default();
+				responses.add(OverlaysMessage::Draw);
+				FreehandToolFsmState::Ready
+			}
+			(FreehandToolFsmState::Erasing, FreehandToolMessage::Abort) => {
+				*tool_data = FreehandToolData::default();
+				responses.add(OverlaysMessage::Draw);
+				FreehandToolFsmState::Ready
+			}
 			(FreehandToolFsmState::Drawing, FreehandToolMessage::Abort) => {
 				responses.add(DocumentMessage::AbortTransaction);
 				*tool_data = FreehandToolData::default();
@@ -926,6 +1077,7 @@ impl Fsm for FreehandToolFsmState {
 				HintInfo::keys([Key::Shift], "Append to Selected Layer").prepend_plus(),
 			])]),
 			FreehandToolFsmState::Drawing => HintData(vec![HintGroup(vec![HintInfo::mouse(MouseMotion::Rmb, ""), HintInfo::keys([Key::Escape], "Cancel").prepend_slash()])]),
+			FreehandToolFsmState::Erasing => HintData(vec![HintGroup(vec![HintInfo::mouse(MouseMotion::Rmb, ""), HintInfo::keys([Key::Escape], "Cancel").prepend_slash()])]),
 		};
 
 		hint_data.send_layout(responses);
@@ -934,6 +1086,93 @@ impl Fsm for FreehandToolFsmState {
 	fn update_cursor(&self, responses: &mut VecDeque<Message>) {
 		responses.add(FrontendMessage::UpdateMouseCursor { cursor: MouseCursorIcon::Default });
 	}
+}
+
+/// Evaluates which visible, unlocked vector layers with editable `Path` nodes are intersected by the
+/// document-space `stroke_doc` of `radius_px` viewport pixels, and dispatches `EraseVectorPaths`
+/// inside a single undoable transaction.
+fn commit_vector_eraser_stroke(stroke_doc: &[DVec2], radius_px: f64, document: &DocumentMessageHandler, responses: &mut VecDeque<Message>) {
+	if stroke_doc.is_empty() || !radius_px.is_finite() || radius_px <= 0.0 {
+		return;
+	}
+	let document_to_viewport = document.metadata().document_to_viewport;
+
+	// If any visible unlocked vector layers with Path nodes are selected, scope erasing to them;
+	// otherwise erase across all visible unlocked Path-backed vector layers in the document.
+	let selected_targets: Vec<LayerNodeIdentifier> = document
+		.network_interface
+		.selected_nodes()
+		.selected_visible_and_unlocked_layers(&document.network_interface)
+		.filter(|&layer| {
+			layer != LayerNodeIdentifier::ROOT_PARENT
+				&& !document.network_interface.is_artboard(&layer.to_node(), &[])
+				&& document.network_interface.layer_path_node(layer).is_some()
+		})
+		.collect();
+
+	let candidate_layers: Vec<LayerNodeIdentifier> = if !selected_targets.is_empty() {
+		selected_targets
+	} else {
+		document
+			.metadata()
+			.all_layers()
+			.filter(|&layer| {
+				layer != LayerNodeIdentifier::ROOT_PARENT
+					&& !document.network_interface.is_artboard(&layer.to_node(), &[])
+					&& document.network_interface.is_visible(&layer.to_node(), &[])
+					&& !document.network_interface.is_locked(&layer.to_node(), &[])
+					&& document.network_interface.layer_path_node(layer).is_some()
+			})
+			.collect()
+	};
+
+	let mut erase_ops: Vec<(LayerNodeIdentifier, Vec<DVec2>, f64)> = Vec::new();
+	for layer in candidate_layers {
+		let Some(vector) = document.network_interface.compute_modified_vector(layer) else { continue };
+		if vector.segment_ids().is_empty() {
+			continue;
+		}
+		let to_viewport = document.metadata().transform_to_viewport_if_feeds(layer, &document.network_interface);
+		let det = to_viewport.matrix2.determinant().abs();
+		if !det.is_finite() || det < f64::EPSILON {
+			continue;
+		}
+		let local_radius = radius_px / det.sqrt();
+		if !local_radius.is_finite() || local_radius <= 0.0 {
+			continue;
+		}
+		let doc_to_local = to_viewport.inverse() * document_to_viewport;
+		let local_stroke: Vec<DVec2> = stroke_doc
+			.iter()
+			.map(|&p| doc_to_local.transform_point2(p))
+			.filter(|p| p.is_finite())
+			.collect();
+		if local_stroke.is_empty() {
+			continue;
+		}
+
+		// Pre-check whether this layer is actually modified so we never emit empty transactions or touch unhit layers.
+		let mut probe_vec = vector.vector.clone();
+		let mut probe_paths = vector.paths.clone();
+		let probe = graphene_std::vector::vector::erase_vector_paths(&mut probe_vec, &mut probe_paths, &local_stroke, local_radius);
+		if probe.modified {
+			erase_ops.push((layer, local_stroke, local_radius));
+		}
+	}
+
+	if erase_ops.is_empty() {
+		return;
+	}
+
+	responses.add(DocumentMessage::StartTransaction);
+	for (layer, local_stroke, local_radius) in erase_ops {
+		responses.add(GraphOperationMessage::EraseVectorPaths {
+			layer,
+			stroke: local_stroke,
+			radius: local_radius,
+		});
+	}
+	responses.add(DocumentMessage::CommitTransaction);
 }
 
 /// Adds a styled layer for a path to be drawn in, with its origin at the position in the viewport.
@@ -2162,6 +2401,137 @@ mod test_freehand {
 			let vector = editor.active_document().network_interface.compute_modified_vector(layer).unwrap();
 			assert_eq!(vector.construct_face_regions().len(), 2, "redo must restore split regions");
 			assert!(max_shared_boundary_gap(&vector.vector, &vector.paths) < 1e-12);
+		}
+	}
+
+	#[tokio::test]
+	async fn vector_eraser_splits_stroke_preserves_style_and_undoes_redoes_and_reopens_editable() {
+		use super::{FreehandMode, FreehandOptionsUpdate, FreehandToolMessage};
+		use graphene_std::vector::VectorModificationType;
+
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.select_tool(ToolType::Freehand).await;
+
+		// Configure a distinct stroke width & disable smoothing so original path geometry is exact.
+		editor
+			.handle_message(ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+				options: FreehandOptionsUpdate::Smooth(false),
+			}))
+			.await;
+		editor
+			.handle_message(ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+				options: FreehandOptionsUpdate::StrokeOption(StrokeOptionsUpdate::LineWeight(6.5)),
+			}))
+			.await;
+
+		// Draw two horizontal strokes on separate layers: top at y=100 (will be erased), bottom at y=220 (untouched).
+		editor.drag_path(&[DVec2::new(50., 100.), DVec2::new(250., 100.)], ModifierKeys::empty()).await;
+		editor.drag_path(&[DVec2::new(50., 220.), DVec2::new(250., 220.)], ModifierKeys::empty()).await;
+
+		// Deselect all so eraser operates across all visible unlocked path layers, verifying selective hit behavior.
+		editor.handle_message(DocumentMessage::DeselectAllLayers).await;
+
+		let layers: Vec<LayerNodeIdentifier> = editor.active_document().metadata().all_layers().collect();
+		assert_eq!(layers.len(), 2);
+
+		let snapshot_layer_points = |doc: &DocumentMessageHandler, layer: LayerNodeIdentifier| -> Vec<DVec2> {
+			let vec = doc.network_interface.compute_modified_vector(layer).unwrap();
+			let tf = doc.metadata().transform_to_viewport(layer);
+			let mut pts: Vec<DVec2> = vec.anchor_positions().iter().map(|&p| tf.transform_point2(p)).collect();
+			pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+			pts
+		};
+
+		let (top_layer, bottom_layer) = {
+			let doc = editor.active_document();
+			let y0 = snapshot_layer_points(doc, layers[0])[0].y;
+			if (y0 - 100.0).abs() < 1.0 { (layers[0], layers[1]) } else { (layers[1], layers[0]) }
+		};
+
+		let orig_top_points = snapshot_layer_points(editor.active_document(), top_layer);
+		let orig_bottom_points = snapshot_layer_points(editor.active_document(), bottom_layer);
+		let orig_top_stroke_width = get_stroke_width(top_layer, &editor.active_document().network_interface).expect("top stroke width");
+		assert!((orig_top_stroke_width - 6.5).abs() < 1e-6);
+
+		// Switch Freehand into Vector Eraser mode with 15 px radius and swipe vertically across x=150 on the top line only.
+		editor
+			.handle_message(ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+				options: FreehandOptionsUpdate::Mode(FreehandMode::VectorEraser),
+			}))
+			.await;
+		editor
+			.handle_message(ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+				options: FreehandOptionsUpdate::EraserRadius(15.0),
+			}))
+			.await;
+
+		editor.drag_path(&[DVec2::new(150., 70.), DVec2::new(150., 130.)], ModifierKeys::empty()).await;
+
+		// Top layer is split into 2 segments with a ~30 px gap centered at x=150, keeping its 6.5 px stroke style.
+		{
+			let doc = editor.active_document();
+			let top_vec = doc.network_interface.compute_modified_vector(top_layer).unwrap();
+			assert_eq!(top_vec.segment_ids().len(), 2, "erased line must split into 2 remaining segments");
+			let erased_pts = snapshot_layer_points(doc, top_layer);
+			assert_eq!(erased_pts.len(), 4);
+			assert!((erased_pts[0].x - 50.0).abs() < 1e-3);
+			assert!((erased_pts[1].x - 135.0).abs() < 1e-3, "left cut boundary expected at x=135, got {}", erased_pts[1].x);
+			assert!((erased_pts[2].x - 165.0).abs() < 1e-3, "right cut boundary expected at x=165, got {}", erased_pts[2].x);
+			assert!((erased_pts[3].x - 250.0).abs() < 1e-3);
+
+			let post_stroke_width = get_stroke_width(top_layer, &doc.network_interface).expect("preserved stroke width");
+			assert!((post_stroke_width - 6.5).abs() < 1e-6, "vector eraser must preserve layer stroke style");
+
+			// Bottom layer was untouched.
+			let bottom_vec = doc.network_interface.compute_modified_vector(bottom_layer).unwrap();
+			assert_eq!(bottom_vec.segment_ids().len(), 1);
+			assert_eq!(snapshot_layer_points(doc, bottom_layer), orig_bottom_points);
+		}
+
+		// Save & reopen preserves the erased split geometry and keeps remaining anchors point-by-point editable.
+		let serialized = editor.active_document().serialize_document();
+		let reopened = DocumentMessageHandler::deserialize_document(&serialized).expect("deserialize erased document");
+		{
+			let (_, reopened_mod) = reopened.network_interface.layer_path_node(top_layer).expect("reopened top path node");
+			let mut reopened_mod = reopened_mod.expect("reopened top modification").clone();
+			let mut vec = graphene_std::vector::Vector::default();
+			let mut paths = graphene_std::list::List::new();
+			reopened_mod.apply(&mut vec, &mut paths);
+			assert_eq!(vec.segment_ids(&paths).len(), 2, "reopened erased layer must retain 2 subsegments");
+
+			let anchor = vec.anchor_points(&paths).next().expect("editable anchor after reopen");
+			let before_pos = vec.position(vec.index_of_point_id(anchor).unwrap() as usize).unwrap();
+			reopened_mod.modify(&VectorModificationType::ApplyPointDelta {
+				point: anchor,
+				delta: DVec2::new(4.0, -3.0),
+			});
+			let mut edited_vec = graphene_std::vector::Vector::default();
+			let mut edited_paths = graphene_std::list::List::new();
+			reopened_mod.apply(&mut edited_vec, &mut edited_paths);
+			let after_pos = edited_vec.position(edited_vec.index_of_point_id(anchor).unwrap() as usize).unwrap();
+			assert!((after_pos - (before_pos + DVec2::new(4.0, -3.0))).length() < 1e-9);
+		}
+
+		// Single-step Undo restores the exact original path point-for-point!
+		editor.handle_message(DocumentMessage::Undo).await;
+		{
+			let doc = editor.active_document();
+			let top_vec = doc.network_interface.compute_modified_vector(top_layer).unwrap();
+			assert_eq!(top_vec.segment_ids().len(), 1, "single undo must restore original single segment");
+			let restored_pts = snapshot_layer_points(doc, top_layer);
+			assert_eq!(restored_pts.len(), orig_top_points.len());
+			for (orig, restored) in orig_top_points.iter().zip(&restored_pts) {
+				assert!(orig.distance(*restored) < 1e-9, "undo must restore exact original anchor positions");
+			}
+		}
+
+		// Single-step Redo re-applies the erasure cleanly.
+		editor.handle_message(DocumentMessage::Redo).await;
+		{
+			let doc = editor.active_document();
+			let top_vec = doc.network_interface.compute_modified_vector(top_layer).unwrap();
+			assert_eq!(top_vec.segment_ids().len(), 2, "single redo must re-split erased segment");
 		}
 	}
 }
