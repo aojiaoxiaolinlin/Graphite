@@ -1,4 +1,6 @@
 //! Shared definition editing. Pose controls remain instance-scoped in rig.rs.
+pub(crate) mod guide;
+mod pose;
 mod viewport;
 mod weights;
 pub(crate) use viewport::canvas;

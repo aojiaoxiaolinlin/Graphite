@@ -38,8 +38,21 @@ pub enum AnimationMessage {
 	CommitRig { commit: Box<super::contract::authoring::AuthoringCommit> },
 	/// Revision-locked symbol and timeline tools share the same history boundary as rig edits.
 	CommitAuthoring { commit: Box<super::contract::authoring::AuthoringCommit> },
+	/// Convert selected artwork if needed, then skin the entire selection in one interaction.
+	QuickBind {
+		transaction: super::contract::EditTransactionHeader,
+		definition_id: super::panel::DefinitionId,
+		layer_ids: Vec<u64>,
+		name: String,
+	},
 	/// Incremental viewport rig/IK gizmo drag, live preview, single-undo commit, or cancellation (Phase 5 contract).
 	RigGizmo { message: super::contract::RigGizmoMessage },
+	/// Animation workspace release. Only create a clip for an unclipped definition.
+	AutoKey {
+		commit: Box<super::contract::RigGizmoCommit>,
+		create_clip: bool,
+		clip_name: String,
+	},
 	/// View-only hover target for viewport rig/IK gizmo highlighting (never enters undo history).
 	SetRigGizmoHover {
 		document_id: DocumentId,

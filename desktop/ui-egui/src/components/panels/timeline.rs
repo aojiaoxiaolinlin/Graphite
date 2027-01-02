@@ -455,6 +455,9 @@ fn show_toolbar(
 		if controls::compact_button(ui, tr("timeline.loop"), panel.looping).on_hover_text(tr(mode_hint)).clicked() {
 			cx.commands.push(AnimationMessage::SetLooping { looping: !panel.looping }.into());
 		}
+		if rect.width() >= 415. {
+			super::workbench::authoring::guide::auto_button(ui, panel, rect.width() < 840.);
+		}
 		ui.separator();
 		authoring::menu(ui, panel, current_tick, state);
 		let duration = panel.active_clip.as_ref().map_or(current_tick, |clip| u64::from(clip.duration));
@@ -462,7 +465,7 @@ fn show_toolbar(
 		let fps_text = if fps.q == 1 { format!("{} fps", fps.p) } else { format!("{}/{} fps", fps.p, fps.q) };
 		let precision = format!("{current_tick} / {duration} tick · {fps_text}");
 		controls::readout(ui, &format!("F{current_frame}"), &format!("F{}", duration / step), tokens::FONT_EMPHASIS, tokens::PLAYHEAD).on_hover_text(&precision);
-		let required = 245. + if panel.clips.len() > 1 { 120. } else { 0. } + if panel.editing.is_some() { 100. } else { 0. };
+		let required = 218. + if panel.clips.len() > 1 { 120. } else { 0. } + if panel.editing.is_some() { 100. } else { 0. };
 		// FPS is also available on the frame tooltip. Keep exports one click away when possible.
 		if ui.available_width() > 175. {
 			ui.label("/");
@@ -476,6 +479,9 @@ fn show_toolbar(
 			cx.commands.push(workflow::transport(workflow::ONION, panel, view).into());
 		}
 		secondary_controls(ui, required, |ui| {
+			if rect.width() < 415. {
+				super::workbench::authoring::guide::auto_button(ui, panel, false);
+			}
 			if let Some(active) = &panel.active_clip
 				&& panel.clips.len() > 1
 			{
@@ -1535,6 +1541,42 @@ mod tests {
 		click_at(&mut h, first_child_toggle);
 		let second_child_toggle = pos2(30., TOOLBAR_HEIGHT + RULER_HEIGHT + ROW_HEIGHT * 3. + CHILD_RULER_HEIGHT + 12.);
 		click_at(&mut h, second_child_toggle);
+	}
+
+	#[test]
+	fn knight_demo_plays_in_loop_and_scrubs_across_tracks() {
+		let mut h = harness();
+		let project: serde_json::Value = serde_json::from_str(include_str!(concat!(
+			env!("CARGO_MANIFEST_DIR"),
+			"/../../tools/graphite-animation-export/examples/knight-swing.graphite"
+		)))
+		.unwrap();
+		let animation = serde_json::from_value(project["animation"].clone()).unwrap();
+		let doc = DocumentId(1);
+		let panel = AnimationPanelState::new(doc, "knight".into(), &animation, false, Some(ClipId(101)), None);
+		assert!(panel.looping);
+		let layout = TrackLayout::new(PANEL, panel.active_clip.as_ref().unwrap().duration, 1000);
+		h.state_mut().stores.portfolio.animation_panels.insert(doc, Box::new(panel));
+		h.step();
+		h.run();
+		h.get_by_label("Play").click();
+		h.step();
+		assert!(h.state().commands.contains(&AnimationMessage::ToggleLivePreview.into()));
+		h.state_mut().commands.clear();
+		let rows = TOOLBAR_HEIGHT + RULER_HEIGHT;
+		let from = pos2(layout.x_for_tick(5000), rows + 8.);
+		let to = pos2(layout.x_for_tick(17000), rows + 4.5 * ROW_HEIGHT);
+		h.hover_at(from);
+		h.drag_at(from);
+		h.step();
+		h.hover_at(to);
+		h.step();
+		h.drop_at(to);
+		h.step();
+		for tick in [5000, 17000] {
+			assert!(h.state().commands.contains(&AnimationMessage::SetTick { tick }.into()), "{:?}", h.state().commands);
+		}
+		assert!(h.state().commands.contains(&AnimationMessage::SetScrubbing { scrubbing: false }.into()));
 	}
 
 	#[test]

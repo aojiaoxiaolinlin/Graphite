@@ -569,7 +569,11 @@ impl AnimationPanelState {
 		if let Some(clip) = &self.active_clip {
 			return Some((clip.definition_id, &clip.rig));
 		}
-		Some((self.editing.as_ref()?.definition_id, self.unclipped_rig.as_deref()?))
+		let owner = self.editing.as_ref().map(|e| e.definition_id).or_else(|| match self.definitions.as_slice() {
+			[only] => Some(only.definition_id),
+			_ => None,
+		})?;
+		Some((owner, self.unclipped_rig.as_deref()?))
 	}
 
 	pub fn new(document_id: DocumentId, document_revision: String, animation: &Animation, playing: bool, active_clip_id: Option<ClipId>, editing: Option<SymbolEditPath>) -> Self {
@@ -664,8 +668,10 @@ impl AnimationPanelState {
 			timebase: animation.timebase,
 			unclipped_rig: editing
 				.as_ref()
+				.map(|path| path.definition_id)
+				.or_else(|| (animation.definitions.len() == 1).then(|| *animation.definitions.keys().next().unwrap()))
 				.filter(|_| active_clip.is_none())
-				.map(|path| std::sync::Arc::new(rig_detail(animation, path.definition_id, None))),
+				.map(|owner| std::sync::Arc::new(rig_detail(animation, owner, None))),
 			active_clip,
 			clips,
 			definitions,

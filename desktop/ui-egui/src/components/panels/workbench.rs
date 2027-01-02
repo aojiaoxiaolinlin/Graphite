@@ -93,6 +93,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 	};
 	let workspace = portfolio.panel_layout.desktop_workspace();
 	let selected = &cx.stores.node_graph.selected;
+	let quick = authoring::guide::Selection::new(panel, selected, !portfolio.layer_structure.is_empty());
 	let layer = selected.iter().next().filter(|_| selected.len() == 1).map(|node| {
 		let name = portfolio.layer_cache.get(node).map(|entry| entry.alias.as_str()).unwrap_or_default();
 		(node.0, name)
@@ -102,6 +103,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 			controls::style_controls(ui);
 			ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
 			ScrollArea::vertical().id_salt(("rig-empty", doc)).show(ui, |ui| {
+				quick.inspector(ui, panel, cx.commands);
 				authoring::show(ui, panel, layer, cx.commands);
 				if !panel.clips.is_empty() {
 					clip_picker(ui, panel, view, cx.commands);
@@ -163,6 +165,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 			path,
 		};
 		if workspace == DesktopWorkspace::Rigging {
+			quick.inspector(ui, panel, cx.commands);
 			if !authoring::show(ui, panel, layer, cx.commands) {
 				rig::show(ui, &inspector, cx.commands);
 			}
