@@ -33,6 +33,7 @@ pub struct ToolActionMessageContext<'a> {
 	pub node_graph: &'a NodeGraphExecutor,
 	pub preferences: &'a PreferencesMessageHandler,
 	pub viewport: &'a ViewportMessageHandler,
+	pub desktop_policy: Option<crate::messages::portfolio::workspace::DesktopInteractionPolicy>,
 }
 
 pub trait ToolCommon:

@@ -1,6 +1,6 @@
 //! Shared definition editing. Pose controls remain instance-scoped in rig.rs.
 pub(crate) mod guide;
-mod pose;
+pub(crate) mod pose;
 mod viewport;
 mod weights;
 pub(crate) use viewport::canvas;
@@ -15,12 +15,10 @@ use graphite_editor::messages::animation::contract::authoring::{
 };
 use graphite_editor::messages::animation::panel::{Parameter, RigPanelDetail};
 use graphite_editor::messages::animation::view::SymbolEditPath;
-use graphite_editor::messages::portfolio::document::overlays::utility_types::OverlaysType;
-use graphite_editor::messages::prelude::{DocumentMessage, ToolMessage};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Default, PartialEq)]
-enum Mode {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum Mode {
 	#[default]
 	Pose,
 	Build,
@@ -33,6 +31,21 @@ enum Mode {
 struct Tool {
 	mode: Mode,
 	selected: Option<String>,
+}
+
+pub(crate) fn current_rig_mode(ui: &Ui, panel: &AnimationPanelState) -> Option<Mode> {
+	let (id, _, _) = target(panel)?;
+	Some(editor::peek_state::<Tool>(ui, id).unwrap_or_default().mode)
+}
+
+pub(crate) fn set_rig_mode(ui: &Ui, panel: &AnimationPanelState, mode: Mode) {
+	let Some((id, _, rig)) = target(panel) else { return };
+	let mut tool = editor::peek_state::<Tool>(ui, id).unwrap_or_default();
+	tool.mode = mode;
+	if tool.selected.is_none() {
+		tool.selected = rig.joints.iter().rev().find(|j| !rig.sockets.contains(&j.id)).map(|j| j.id.clone());
+	}
+	editor::keep_state(ui, id, tool);
 }
 
 fn target(panel: &AnimationPanelState) -> Option<(Id, DefinitionId, &RigPanelDetail)> {
@@ -360,16 +373,6 @@ pub(super) fn show(ui: &mut Ui, panel: &AnimationPanelState, layer: Option<(u64,
 		ui.horizontal_wrapped(|ui| {
 			for (mode, key) in [(Mode::Build, "rig.build"), (Mode::Rest, "rig.rest"), (Mode::Skin, "skin.mode"), (Mode::Pose, "rig.pose")] {
 				if controls::compact_button(ui, tr_key(ui.ctx(), key), tool.mode == mode).clicked() {
-					if mode == Mode::Pose {
-						commands.push(
-							DocumentMessage::SetOverlaysVisibility {
-								visible: true,
-								overlays_type: Some(OverlaysType::AnimationRig),
-							}
-							.into(),
-						);
-					}
-					commands.push(ToolMessage::ActivateToolSelect.into());
 					tool.mode = mode;
 					if tool.selected.is_none() {
 						tool.selected = rig.joints.iter().rev().find(|j| !rig.sockets.contains(&j.id)).map(|j| j.id.clone());

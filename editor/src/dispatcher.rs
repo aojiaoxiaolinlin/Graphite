@@ -355,6 +355,7 @@ impl Dispatcher {
 					self.message_handlers.preferences_message_handler.process_message(message, &mut queue, context);
 				}
 				Message::Tool(message) => {
+					let desktop_policy = self.message_handlers.portfolio_message_handler.workspace.effective_interaction_policy();
 					let Some(document_id) = self.message_handlers.portfolio_message_handler.active_document_id() else {
 						warn!("Called ToolMessage without an active document.\nGot {message:?}");
 						self.cleanup_queues(false);
@@ -375,6 +376,7 @@ impl Dispatcher {
 						node_graph: &self.message_handlers.portfolio_message_handler.executor,
 						preferences: &self.message_handlers.preferences_message_handler,
 						viewport: &self.message_handlers.viewport_message_handler,
+						desktop_policy,
 					};
 
 					self.message_handlers.tool_message_handler.process_message(message, &mut queue, context);
@@ -431,6 +433,38 @@ impl Dispatcher {
 			};
 			for actions in &mut list {
 				actions.retain(|action| !of_graph(action));
+			}
+		}
+
+		// Restricted desktop workspaces (Rigging, Animation default posing, Export) suppress
+		// canvas content-editing shortcuts while preserving navigation, undo/redo, file open/save,
+		// and text-field paste (`ClipboardMessageDiscriminant::PasteText`).
+		if self
+			.message_handlers
+			.portfolio_message_handler
+			.workspace
+			.effective_interaction_policy()
+			.is_some_and(|policy| !policy.allows_content_editing())
+		{
+			let blocked = |action: &MessageDiscriminant| {
+				matches!(
+					action,
+					MessageDiscriminant::Clipboard(ClipboardMessageDiscriminant::Cut | ClipboardMessageDiscriminant::Paste)
+						| MessageDiscriminant::Portfolio(PortfolioMessageDiscriminant::Ingest(IngestMessageDiscriminant::Import))
+						| MessageDiscriminant::Portfolio(PortfolioMessageDiscriminant::Document(
+							DocumentMessageDiscriminant::CreateEmptyFolder
+								| DocumentMessageDiscriminant::DeleteSelectedLayers
+								| DocumentMessageDiscriminant::DuplicateSelectedLayers
+								| DocumentMessageDiscriminant::GroupSelectedLayers
+								| DocumentMessageDiscriminant::UngroupSelectedLayers
+								| DocumentMessageDiscriminant::BlendSelectedLayers
+								| DocumentMessageDiscriminant::MorphSelectedLayers
+								| DocumentMessageDiscriminant::NudgeSelectedLayers
+						))
+				)
+			};
+			for actions in &mut list {
+				actions.retain(|action| !blocked(action));
 			}
 		}
 

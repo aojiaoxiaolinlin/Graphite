@@ -780,11 +780,16 @@ impl DesktopWrapper {
 					.filter(|&panel| !layout.focus_document && layout.is_panel_visible(panel))
 					.collect();
 				let present_panels: Vec<PanelType> = all_panels.iter().copied().filter(|&panel| layout.is_panel_present(panel)).collect();
+				let policy = self.editor.desktop_interaction_policy();
+				let active_tool = format!("{:?}", self.editor.active_tool_type());
 				let mut state = serde_json::json!({
 					"preset": layout.desktop_workspace(),
 					"focusDocument": layout.focus_document,
 					"visiblePanels": visible_panels,
 					"presentPanels": present_panels,
+					"activeTool": active_tool,
+					"allowsNativeRigOverlay": policy.map_or(true, |p| p.allows_native_rig_overlay()),
+					"allowsContentEditing": policy.map_or(true, |p| p.allows_content_editing()),
 				});
 				if let Some((doc_id, doc)) = self.editor.active_document() {
 					let anim_handler = self.editor.animation_handler();
@@ -814,6 +819,7 @@ impl DesktopWrapper {
 						obj.insert("frame".into(), serde_json::json!(pos.frame(doc.animation.timebase)));
 						obj.insert("editing".into(), serde_json::json!(options.editing));
 						obj.insert("panelState".into(), serde_json::json!(panel_state));
+						obj.insert("rigDragActive".into(), serde_json::json!(anim_handler.is_rig_dragging(Some(doc_id))));
 					}
 				}
 				Ok((IpcDispatchOutcome::Immediate(state), Vec::new()))

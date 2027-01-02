@@ -92,6 +92,21 @@ pub fn hit_test_rig_gizmo(
 	viewport: &ViewportMessageHandler,
 	pointer_viewport: DVec2,
 ) -> Option<RigGizmoHit> {
+	hit_test_rig_gizmo_with_policy(document, document_id, animation, viewport, pointer_viewport, None)
+}
+
+/// Hit-test interactive rig gizmos while respecting an optional transient desktop interaction policy.
+pub fn hit_test_rig_gizmo_with_policy(
+	document: &DocumentMessageHandler,
+	document_id: DocumentId,
+	animation: &AnimationMessageHandler,
+	viewport: &ViewportMessageHandler,
+	pointer_viewport: DVec2,
+	desktop_policy: Option<crate::messages::portfolio::workspace::DesktopInteractionPolicy>,
+) -> Option<RigGizmoHit> {
+	if desktop_policy.is_some_and(|policy| !policy.allows_native_rig_overlay()) {
+		return None;
+	}
 	if !document.overlays_visibility_settings.animation_rig() {
 		return None;
 	}
@@ -809,13 +824,25 @@ pub fn draw_animation_overlays_with_state(
 }
 
 /// Entry point invoked by `DocumentMessage::AnimationOverlays`.
-pub fn animation_overlay(document: &DocumentMessageHandler, document_id: DocumentId, animation: &AnimationMessageHandler, overlay_context: &mut OverlayContext) {
+pub fn animation_overlay(
+	document: &DocumentMessageHandler,
+	document_id: DocumentId,
+	animation: &AnimationMessageHandler,
+	desktop_policy: Option<crate::messages::portfolio::workspace::DesktopInteractionPolicy>,
+	overlay_context: &mut OverlayContext,
+) {
 	if !overlay_context.visibility_settings.all() {
 		return;
 	}
+	if desktop_policy.is_some_and(|policy| !policy.allows_editor_overlays()) {
+		return;
+	}
 	let tick = animation.playback_position(Some(document_id), document.animation.timebase).tick;
-	let options = animation.view_options(document_id);
-	let include_rig = overlay_context.visibility_settings.animation_rig();
+	let mut options = animation.view_options(document_id);
+	if desktop_policy.is_some_and(|policy| !policy.allows_onion_skin()) {
+		options.onion_skin.enabled = false;
+	}
+	let include_rig = overlay_context.visibility_settings.animation_rig() && desktop_policy.is_none_or(crate::messages::portfolio::workspace::DesktopInteractionPolicy::allows_native_rig_overlay);
 	let view = ViewportTransformKey::from_ptz(&document.document_ptz, overlay_context.viewport.size().into());
 	let mut cache = document.overlays_message_handler.onion_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 	let overlays = build_overlays(document, tick, &options, include_rig, Some((&mut cache, document_id, view)));

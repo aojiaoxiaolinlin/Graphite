@@ -30,9 +30,16 @@ pub(crate) fn auto_button(ui: &mut Ui, panel: &AnimationPanelState, compact: boo
 	} else {
 		ui.add(button)
 	};
-	if response.on_hover_text(tr_key(ui.ctx(), "guide.pose_hint")).clicked() {
-		ui.data_mut(|d| d.insert_temp(Id::unique(("auto-key", panel.document_id)), !active));
+	let button_rect = response.rect;
+	let clicked = response.on_hover_text(tr_key(ui.ctx(), "guide.pose_hint")).clicked();
+	let next_active = if clicked { !active } else { active };
+	if clicked {
+		ui.data_mut(|d| d.insert_temp(Id::unique(("auto-key", panel.document_id)), next_active));
 	}
+	pose::update_snapshot(|snap| {
+		snap.auto_key = next_active;
+		snap.auto_key_button_rect = Some(pose::rect_array(button_rect));
+	});
 }
 
 fn switch(commands: &mut Vec<Message>, preset: DesktopWorkspace) {
@@ -52,7 +59,6 @@ fn demo(ui: &mut Ui, commands: &mut Vec<Message>) -> bool {
 		.into(),
 	);
 	switch(commands, DesktopWorkspace::Animation);
-	commands.push(ToolMessage::ActivateToolSelect.into());
 	true
 }
 
@@ -163,7 +169,6 @@ fn build(ui: &Ui, panel: &AnimationPanelState, commands: &mut Vec<Message>) {
 	if panel.playing {
 		commands.push(AnimationMessage::DisableLivePreview.into());
 	}
-	commands.push(ToolMessage::ActivateToolSelect.into());
 	let id = if let Some((id, _, _)) = target(panel) {
 		id
 	} else if let Some(d) = panel.definitions.first() {
@@ -231,7 +236,6 @@ pub(crate) fn steps(ui: &mut Ui, panel: Option<&AnimationPanelState>, layers: &H
 	}
 	if step(ui, if current == Step::Keyed { "guide.done" } else { "guide.pose" }, matches!(current, Step::Pose | Step::Keyed)).clicked() {
 		switch(commands, DesktopWorkspace::Animation);
-		commands.push(ToolMessage::ActivateToolSelect.into());
 	}
 	reserve(ui, "guide.auto");
 	auto_button(ui, panel, false);

@@ -47,6 +47,16 @@ pub enum WorkspaceMessage {
 	SwitchDesktopWorkspace {
 		preset: super::DesktopWorkspace,
 	},
+	/// Transiently sync the desktop shell's canvas interaction policy into the editor without
+	/// persisting to document or user overlay settings. `None` restores legacy Web/CEF/headless behavior.
+	SyncDesktopInteractionPolicy {
+		policy: Option<super::DesktopInteractionPolicy>,
+	},
+	/// Transiently switch canvas sub-mode (e.g. `Normal` vs reserved `FrameEdit`) within the current
+	/// desktop workspace without mutating persisted settings.
+	SetCanvasSubMode {
+		sub_mode: super::CanvasSubMode,
+	},
 	ResetWorkspaceLayout,
 	SetPanelGroupSizes {
 		/// Path of child indices from the root to the split node whose children's sizes are being set.

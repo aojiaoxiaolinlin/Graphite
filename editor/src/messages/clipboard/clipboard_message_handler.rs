@@ -152,6 +152,9 @@ impl MessageHandler<ClipboardMessage, ClipboardMessageContext<'_>> for Clipboard
 				responses.add(ClipboardMessage::WriteItems { items });
 			}
 			ClipboardMessage::CutLayers => {
+				if portfolio.workspace.effective_interaction_policy().is_some_and(|policy| !policy.allows_content_editing()) {
+					return;
+				}
 				let Some(active_document) = portfolio.active_document() else { return };
 				// Like the other commands on the selection, this waits while a new node follows the pointer
 				if active_document.node_graph_handler.placing_node.is_some() {
@@ -253,6 +256,9 @@ impl MessageHandler<ClipboardMessage, ClipboardMessageContext<'_>> for Clipboard
 				}
 			}
 			ClipboardMessage::PasteItems { items } => {
+				if portfolio.workspace.effective_interaction_policy().is_some_and(|policy| !policy.allows_content_editing()) {
+					return;
+				}
 				let mut layers = Vec::new();
 				let mut node_groups = Vec::new();
 				let mut chain_node_groups = Vec::new();
@@ -431,6 +437,9 @@ impl MessageHandler<ClipboardMessage, ClipboardMessageContext<'_>> for Clipboard
 				}
 			}
 			ClipboardMessage::PasteVectors { paths } => {
+				if portfolio.workspace.effective_interaction_policy().is_some_and(|policy| !policy.allows_content_editing()) {
+					return;
+				}
 				// The Path tool pastes points into the path it's editing in the viewport
 				// TODO: Consider if this is actually the correct place to put this logic
 				// TODO: Consider making paste in general go through the current tool, so that the tool can decide what to do

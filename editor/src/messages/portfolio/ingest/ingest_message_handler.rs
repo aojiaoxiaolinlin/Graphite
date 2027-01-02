@@ -12,6 +12,7 @@ use graphene_std::text::Font;
 #[derive(ExtractField)]
 pub struct IngestMessageContext {
 	pub document_open: bool,
+	pub desktop_policy: Option<crate::messages::portfolio::workspace::DesktopInteractionPolicy>,
 }
 
 #[derive(Debug, Default, ExtractField)]
@@ -62,12 +63,15 @@ impl MessageHandler<IngestMessage, IngestMessageContext> for IngestMessageHandle
 				}
 			}
 			IngestMessage::Ingest { content, action } => {
+				let content_editing_allowed = context.desktop_policy.is_none_or(|policy| policy.allows_content_editing());
 				let (files, mut items): (Vec<_>, Vec<_>) = content.0.into_iter().partition(|item| item.path.is_some());
 
 				if let Some(index) = items.iter().position(|item| matches!(item.data, TransferData::ApplicationData(_)))
 					&& let TransferData::ApplicationData(pasted) = items.swap_remove(index).data
 				{
-					responses.add(ClipboardMessage::PasteItems { items: pasted });
+					if content_editing_allowed {
+						responses.add(ClipboardMessage::PasteItems { items: pasted });
+					}
 					return;
 				}
 
@@ -201,6 +205,9 @@ impl MessageHandler<IngestMessage, IngestMessageContext> for IngestMessageHandle
 				};
 
 				if !place_at_origin {
+					if context.desktop_policy.is_some_and(|policy| !policy.allows_content_editing()) {
+						return;
+					}
 					responses.add(insert);
 					return;
 				}
@@ -295,7 +302,14 @@ mod tests {
 			item: DataTransferItem { data, path },
 			action,
 		};
-		IngestMessageHandler::default().process_message(message, &mut responses, IngestMessageContext { document_open });
+		IngestMessageHandler::default().process_message(
+			message,
+			&mut responses,
+			IngestMessageContext {
+				document_open,
+				desktop_policy: None,
+			},
+		);
 		responses
 	}
 
@@ -304,7 +318,14 @@ mod tests {
 		let paste = |data: Vec<TransferData>, action| {
 			let content = DataTransfer(data.into_iter().map(|data| DataTransferItem { data, path: None }).collect());
 			let mut responses = VecDeque::new();
-			IngestMessageHandler::default().process_message(IngestMessage::Ingest { content, action }, &mut responses, IngestMessageContext { document_open: true });
+			IngestMessageHandler::default().process_message(
+				IngestMessage::Ingest { content, action },
+				&mut responses,
+				IngestMessageContext {
+					document_open: true,
+					desktop_policy: None,
+				},
+			);
 			responses
 		};
 		let written = |text: &str| VecDeque::from([FrontendMessage::TriggerSelectionWrite { content: text.to_string() }.into()]);
@@ -342,7 +363,14 @@ mod tests {
 			content,
 			action: IngestAction::Import,
 		};
-		IngestMessageHandler::default().process_message(message, &mut responses, IngestMessageContext { document_open: true });
+		IngestMessageHandler::default().process_message(
+			message,
+			&mut responses,
+			IngestMessageContext {
+				document_open: true,
+				desktop_policy: None,
+			},
+		);
 		responses
 			.into_iter()
 			.filter_map(|message| match message {
@@ -369,7 +397,14 @@ mod tests {
 				action: IngestAction::Import,
 			};
 			let mut responses = VecDeque::new();
-			IngestMessageHandler::default().process_message(message, &mut responses, IngestMessageContext { document_open });
+			IngestMessageHandler::default().process_message(
+				message,
+				&mut responses,
+				IngestMessageContext {
+					document_open,
+					desktop_policy: None,
+				},
+			);
 
 			let actions = responses.into_iter().filter_map(|message| match message {
 				Message::Portfolio(PortfolioMessage::Ingest(IngestMessage::Item { action, .. })) => Some(action),
@@ -440,7 +475,14 @@ mod tests {
 			input_index: 1,
 			filters,
 		};
-		IngestMessageHandler::default().process_message(message, &mut responses, IngestMessageContext { document_open: true });
+		IngestMessageHandler::default().process_message(
+			message,
+			&mut responses,
+			IngestMessageContext {
+				document_open: true,
+				desktop_policy: None,
+			},
+		);
 		assert!(matches!(&responses[0], Message::Portfolio(PortfolioMessage::Ingest(IngestMessage::Browse { action, .. })) if *action == dropped));
 	}
 

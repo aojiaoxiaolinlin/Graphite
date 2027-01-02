@@ -154,6 +154,7 @@ pub struct AnimationMessageContext<'a> {
 #[derive(Debug, Clone, PartialEq)]
 struct ActiveRigDrag {
 	document_id: DocumentId,
+	gesture_id: Option<u64>,
 	baseline_revision: String,
 	baseline_animation: document_format::animation::Animation,
 	instance_path: Vec<InstanceId>,
@@ -427,6 +428,7 @@ impl AnimationMessageHandler {
 				}
 				self.rig_drag = Some(ActiveRigDrag {
 					document_id,
+					gesture_id: None,
 					baseline_revision: document.current_hash().to_string(),
 					baseline_animation: document.animation.clone(),
 					instance_path,
@@ -447,6 +449,7 @@ impl AnimationMessageHandler {
 				if self.rig_drag.as_ref().is_none_or(|drag| drag.document_id != active_id) {
 					self.rig_drag = Some(ActiveRigDrag {
 						document_id: active_id,
+						gesture_id: None,
 						baseline_revision: document.current_hash().to_string(),
 						baseline_animation: document.animation.clone(),
 						instance_path: preview.instance_path.clone(),
@@ -920,6 +923,71 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				if transform.is_finite() && transform.inverse().is_finite() {
 					panel.rig_canvas = Some((key, transform.to_cols_array()));
 					responses.add(FrontendMessage::UpdateAnimationPanel { state: Box::new(panel) });
+				}
+			}
+			AnimationMessage::BeginPoseGesture {
+				document_id,
+				gesture_id,
+				instance_path,
+				clip_id,
+				tick,
+				handle,
+			} => {
+				if portfolio.active_document_id != Some(document_id)
+					|| self.is_playing(Some(document_id))
+					|| self.is_scrubbing(Some(document_id))
+					|| self.is_previewing_curve(document_id)
+				{
+					return;
+				}
+				let Some(doc) = portfolio.document(document_id) else { return };
+				self.rig_drag = Some(ActiveRigDrag {
+					document_id,
+					gesture_id: Some(gesture_id),
+					baseline_revision: doc.current_hash().to_string(),
+					baseline_animation: doc.animation.clone(),
+					instance_path,
+					clip_id,
+					tick,
+					handle,
+				});
+			}
+			AnimationMessage::EndPoseGesture {
+				document_id,
+				gesture_id,
+				commit,
+				create_clip,
+				clip_name,
+			} => {
+				let matches_active = self
+					.rig_drag
+					.as_ref()
+					.is_some_and(|drag| drag.document_id == document_id && drag.gesture_id == Some(gesture_id));
+				if !matches_active {
+					return;
+				}
+				let _drag = self.rig_drag.take();
+				let Some(commit) = commit else { return };
+				if portfolio.active_document_id != Some(document_id) {
+					return;
+				}
+				let Some(doc) = portfolio.document(document_id) else { return };
+				if !commit.record_keyframe || commit.transaction.document_id != document_id.0.to_string() {
+					return;
+				}
+				let active = AnimationView::resolve_clip(&doc.animation, &self.view_options(document_id));
+				if active != (!create_clip).then_some(commit.clip_id) || self.is_playing(Some(document_id)) || self.is_scrubbing(Some(document_id)) || self.is_previewing_curve(document_id) {
+					return;
+				}
+				self.commit_animation_edit(portfolio, responses, "Auto-Key", |animation| super::guided::key(doc, animation, &commit, create_clip, clip_name));
+			}
+			AnimationMessage::CancelPoseGesture { document_id, gesture_id } => {
+				if self
+					.rig_drag
+					.as_ref()
+					.is_some_and(|drag| drag.document_id == document_id && drag.gesture_id == Some(gesture_id))
+				{
+					self.rig_drag = None;
 				}
 			}
 			AnimationMessage::AutoKey { commit, create_clip, clip_name } => {

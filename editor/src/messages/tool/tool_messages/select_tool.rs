@@ -6,7 +6,7 @@ use crate::messages::animation::contract::{EditTransactionHeader, RigGizmoCommit
 use crate::messages::input_mapper::utility_types::pointer::ViewportPosition;
 use crate::messages::portfolio::document::graph_operation::utility_types::TransformIn;
 use crate::messages::portfolio::document::guides::utility_types::GuideFocus;
-use crate::messages::portfolio::document::overlays::animation_overlays::{RigGizmoHit, hit_test_rig_gizmo};
+use crate::messages::portfolio::document::overlays::animation_overlays::{RigGizmoHit, hit_test_rig_gizmo_with_policy};
 use crate::messages::portfolio::document::overlays::document_view::DocumentView;
 use crate::messages::portfolio::document::overlays::utility_types::OverlayContext;
 use crate::messages::portfolio::document::utility_types::document_metadata::{DocumentMetadata, LayerNodeIdentifier};
@@ -1076,6 +1076,7 @@ impl Fsm for SelectToolFsmState {
 			viewport,
 			fonts,
 			snap_session,
+			desktop_policy,
 			..
 		} = tool_action_data;
 
@@ -1535,7 +1536,7 @@ impl Fsm for SelectToolFsmState {
 				tool_data.selection_mode = None;
 
 				// Interactive rig joint / 2-bone IK target gizmo drag takes priority when the rig overlay is visible.
-				if let Some(hit) = hit_test_rig_gizmo(document, *document_id, animation, viewport, input.mouse.position) {
+				if let Some(hit) = hit_test_rig_gizmo_with_policy(document, *document_id, animation, viewport, input.mouse.position, *desktop_policy) {
 					let pointer_doc = DocumentView::of(document, viewport).document_to_viewport.inverse().transform_point2(input.mouse.position);
 					let baseline_revision = document.current_hash().to_string();
 					responses.add(AnimationMessage::RigGizmo {
@@ -1949,7 +1950,7 @@ impl Fsm for SelectToolFsmState {
 				}
 
 				// Interactive rig joint / 2-bone IK target hover highlight
-				let hovered_rig = hit_test_rig_gizmo(document, *document_id, animation, viewport, input.mouse.position);
+				let hovered_rig = hit_test_rig_gizmo_with_policy(document, *document_id, animation, viewport, input.mouse.position, *desktop_policy);
 				if hovered_rig.is_some() {
 					cursor = MouseCursorIcon::Move;
 				}
