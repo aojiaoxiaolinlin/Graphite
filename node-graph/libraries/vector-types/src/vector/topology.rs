@@ -23,6 +23,9 @@ use std::collections::{BTreeMap, HashMap};
 /// Default spatial merge tolerance (in local vector units) for intersection splitting.
 pub const DEFAULT_TOPOLOGY_TOLERANCE: f64 = 1e-4;
 
+/// Default small-gap auto-closing tolerance (in viewport/local units) for hand-drawn linework.
+pub const DEFAULT_GAP_CLOSING_TOLERANCE: f64 = 12.0;
+
 /// Minimum parametric separation between two interior split parameters on the same segment.
 const PARAM_SPLIT_EPSILON: f64 = 1e-6;
 
@@ -31,6 +34,19 @@ const PARAM_SPLIT_EPSILON: f64 = 1e-6;
 pub struct TopologySplitResult {
 	/// Whether any segment was split, endpoint welded, or degenerate edge cleaned.
 	pub modified: bool,
+	/// Number of distinct intersection vertices created or welded.
+	pub intersection_count: usize,
+	/// Bounded planar regions found in the resulting topology.
+	pub regions: Vec<FaceRegion>,
+}
+
+/// Result of bridging small gaps between open endpoints and constructing fillable planar regions.
+#[derive(Clone, Debug, Default)]
+pub struct GapClosingResult {
+	/// Whether any gap bridge was added or topology was modified.
+	pub modified: bool,
+	/// Number of small gaps bridged (endpoint-to-endpoint or endpoint-to-segment).
+	pub bridged_gap_count: usize,
 	/// Number of distinct intersection vertices created or welded.
 	pub intersection_count: usize,
 	/// Bounded planar regions found in the resulting topology.
@@ -842,6 +858,344 @@ pub fn split_modification_from_vector(
 	(modification, result)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum GapBridgeKind {
+	EndpointToEndpoint { u: usize, v: usize },
+	EndpointToVertex { u: usize, target_v: usize },
+	EndpointToSegment { u: usize, target_pos: DVec2 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GapBridgeCandidate {
+	kind: GapBridgeKind,
+	dist: f64,
+	score: f64,
+}
+
+/// Automatically detects and bridges small gaps (`<= gap_tolerance`) between open endpoints
+/// (endpoint-to-endpoint or endpoint-to-nearby-segment projection) and rebuilds planar face
+/// regions while keeping existing closed shared boundaries strictly seamless (`< 1e-12`).
+///
+/// When `gap_tolerance <= 0.0` (or non-finite), leaves `(vector, paths)` 100% unchanged and
+/// returns the exact existing [`FaceRegion`] list.
+pub fn close_small_gaps(vector: &mut Vector, paths: &mut List<Path>, gap_tolerance: f64, topology_tolerance: f64) -> GapClosingResult {
+	if !gap_tolerance.is_finite() || gap_tolerance <= 0.0 {
+		return GapClosingResult {
+			modified: false,
+			bridged_gap_count: 0,
+			intersection_count: 0,
+			regions: vector.construct_face_regions(paths),
+		};
+	}
+
+	let initial_working = WorkingVector::flatten(vector, paths);
+	let initial_split = split_working_graph(&initial_working, topology_tolerance);
+	let mut working = initial_split.working.unwrap_or(initial_working);
+	let tol = effective_tolerance(&working, topology_tolerance);
+
+	let seg_count = working.segment_ids.len();
+	let point_count = working.point_positions.len();
+	if seg_count == 0 || point_count == 0 {
+		return GapClosingResult {
+			modified: false,
+			bridged_gap_count: 0,
+			intersection_count: 0,
+			regions: vector.construct_face_regions(paths),
+		};
+	}
+
+	let segments: Vec<Option<PathSeg>> = (0..seg_count)
+		.map(|i| working_segment(&working, i).filter(|&seg| !is_degenerate_segment(seg, tol)))
+		.collect();
+
+	// Count incident non-degenerate segments per vertex to identify open endpoints (degree == 1).
+	let mut degree = vec![0_usize; point_count];
+	let mut incident_seg = vec![usize::MAX; point_count];
+	for (i, seg) in segments.iter().enumerate() {
+		if seg.is_none() {
+			continue;
+		}
+		let s = working.segment_start[i];
+		let e = working.segment_end[i];
+		if s < point_count {
+			degree[s] += 1;
+			incident_seg[s] = i;
+		}
+		if e < point_count && e != s {
+			degree[e] += 1;
+			incident_seg[e] = i;
+		}
+	}
+
+	let open_endpoints: Vec<usize> = (0..point_count)
+		.filter(|&v| degree[v] == 1 && working.point_positions[v].is_finite())
+		.collect();
+	if open_endpoints.is_empty() {
+		return GapClosingResult {
+			modified: false,
+			bridged_gap_count: 0,
+			intersection_count: 0,
+			regions: vector.construct_face_regions(paths),
+		};
+	}
+
+	let mut candidates: Vec<GapBridgeCandidate> = Vec::new();
+
+	// 1. Endpoint-to-endpoint candidates (e.g. C-shaped gaps or multi-gap contours).
+	for (idx_a, &u) in open_endpoints.iter().enumerate() {
+		let pos_u = working.point_positions[u];
+		let u_seg = incident_seg[u];
+		for &v in &open_endpoints[(idx_a + 1)..] {
+			let pos_v = working.point_positions[v];
+			// Do not bridge the two ends of a single straight line segment (zero-area duplicate edge).
+			if u_seg == incident_seg[v] && matches!(working.segment_handles.get(u_seg), Some(BezierHandles::Linear)) {
+				continue;
+			}
+			let dist = pos_u.distance(pos_v);
+			if dist > tol && dist <= gap_tolerance {
+				candidates.push(GapBridgeCandidate {
+					kind: GapBridgeKind::EndpointToEndpoint { u, v },
+					dist,
+					score: dist,
+				});
+			}
+		}
+	}
+
+	// 2. Endpoint-to-segment projection candidates (e.g. T-junction micro-gaps).
+	// Give endpoint-to-endpoint a mild 15% score preference so a C-gap closes cleanly between
+	// its two open ends rather than creating a tiny spur onto an adjacent edge.
+	const PROJECTION_SCORE_FACTOR: f64 = 1.15;
+	let bboxes: Vec<Option<Rect>> = segments.iter().map(|seg| seg.map(|s| expanded_control_box(s, gap_tolerance))).collect();
+
+	for &u in &open_endpoints {
+		let pos_u = working.point_positions[u];
+		let pt_u = kurbo::Point::new(pos_u.x, pos_u.y);
+		let u_seg = incident_seg[u];
+		let u_neighbor = if working.segment_start[u_seg] == u {
+			working.segment_end[u_seg]
+		} else {
+			working.segment_start[u_seg]
+		};
+
+		for (seg_idx, seg_opt) in segments.iter().enumerate() {
+			if seg_idx == u_seg {
+				continue;
+			}
+			let (Some(seg), Some(bbox)) = (*seg_opt, bboxes[seg_idx]) else { continue };
+			if !bbox.contains(pt_u) {
+				continue;
+			}
+			let sv = working.segment_start[seg_idx];
+			let ev = working.segment_end[seg_idx];
+			if sv == u || ev == u {
+				continue;
+			}
+
+			let (t, dist) = nearest_param_on_segment(seg, pos_u);
+			if !dist.is_finite() || dist <= tol || dist > gap_tolerance {
+				continue;
+			}
+
+			let proj = point_to_dvec2(seg.eval(t));
+			if !proj.is_finite() {
+				continue;
+			}
+
+			let dist_to_start = proj.distance(working.point_positions[sv]);
+			let dist_to_end = proj.distance(working.point_positions[ev]);
+			if t <= PARAM_SPLIT_EPSILON || dist_to_start <= tol {
+				if degree[sv] != 1 && sv != u_neighbor {
+					candidates.push(GapBridgeCandidate {
+						kind: GapBridgeKind::EndpointToVertex { u, target_v: sv },
+						dist,
+						score: dist * PROJECTION_SCORE_FACTOR,
+					});
+				}
+			} else if t >= 1.0 - PARAM_SPLIT_EPSILON || dist_to_end <= tol {
+				if degree[ev] != 1 && ev != u_neighbor {
+					candidates.push(GapBridgeCandidate {
+						kind: GapBridgeKind::EndpointToVertex { u, target_v: ev },
+						dist,
+						score: dist * PROJECTION_SCORE_FACTOR,
+					});
+				}
+			} else {
+				candidates.push(GapBridgeCandidate {
+					kind: GapBridgeKind::EndpointToSegment { u, target_pos: proj },
+					dist,
+					score: dist * PROJECTION_SCORE_FACTOR,
+				});
+			}
+		}
+	}
+
+	candidates.sort_by(|a, b| a.score.total_cmp(&b.score).then(a.dist.total_cmp(&b.dist)));
+
+	let mut bridged: FxHashSet<usize> = FxHashSet::default();
+	let mut bridged_gap_count: usize = 0;
+
+	for candidate in candidates {
+		match candidate.kind {
+			GapBridgeKind::EndpointToEndpoint { u, v } => {
+				if bridged.contains(&u) || bridged.contains(&v) {
+					continue;
+				}
+				working.segment_ids.push(SegmentId::generate());
+				working.segment_start.push(u);
+				working.segment_end.push(v);
+				working.segment_handles.push(BezierHandles::Linear);
+				working.segment_begins_path.push(true);
+				bridged.insert(u);
+				bridged.insert(v);
+				bridged_gap_count += 1;
+			}
+			GapBridgeKind::EndpointToVertex { u, target_v } => {
+				if bridged.contains(&u) {
+					continue;
+				}
+				working.segment_ids.push(SegmentId::generate());
+				working.segment_start.push(u);
+				working.segment_end.push(target_v);
+				working.segment_handles.push(BezierHandles::Linear);
+				working.segment_begins_path.push(true);
+				bridged.insert(u);
+				bridged_gap_count += 1;
+			}
+			GapBridgeKind::EndpointToSegment { u, target_pos } => {
+				if bridged.contains(&u) {
+					continue;
+				}
+				let new_v = working.point_positions.len();
+				working.point_ids.push(PointId::generate());
+				working.point_positions.push(target_pos);
+				working.segment_ids.push(SegmentId::generate());
+				working.segment_start.push(u);
+				working.segment_end.push(new_v);
+				working.segment_handles.push(BezierHandles::Linear);
+				working.segment_begins_path.push(true);
+				bridged.insert(u);
+				bridged_gap_count += 1;
+			}
+		}
+	}
+
+	if bridged_gap_count == 0 {
+		return GapClosingResult {
+			modified: false,
+			bridged_gap_count: 0,
+			intersection_count: 0,
+			regions: vector.construct_face_regions(paths),
+		};
+	}
+
+	// Split any target segments touched by T-junction bridges and weld shared vertices cleanly.
+	let final_split = split_working_graph(&working, topology_tolerance);
+	let final_working = final_split.working.unwrap_or(working);
+	final_working.reweave(vector, paths);
+
+	// Normalize simple loop winding so a newly closed C-gap contour is always fillable regardless
+	// of whether the original open stroke was drawn clockwise or counter-clockwise.
+	vector.normalize_winding_directions(paths);
+
+	let regions = vector.construct_face_regions(paths);
+	GapClosingResult {
+		modified: true,
+		bridged_gap_count,
+		intersection_count: initial_split.intersection_count + final_split.intersection_count,
+		regions,
+	}
+}
+
+/// Non-destructively computes fillable planar [`FaceRegion`]s after closing small gaps within
+/// `gap_tolerance`. When `gap_tolerance <= 0.0`, delegates directly to `vector.construct_face_regions`.
+pub fn construct_face_regions_with_gap_closing(vector: &Vector, paths: &List<Path>, gap_tolerance: f64, topology_tolerance: f64) -> Vec<FaceRegion> {
+	if !gap_tolerance.is_finite() || gap_tolerance <= 0.0 {
+		return vector.construct_face_regions(paths);
+	}
+	let mut cloned_vector = vector.clone();
+	let mut cloned_paths = paths.clone();
+	close_small_gaps(&mut cloned_vector, &mut cloned_paths, gap_tolerance, topology_tolerance).regions
+}
+
+/// Non-destructively finds the smallest-area bounded [`FaceRegion`] containing `point` after
+/// closing small gaps within `gap_tolerance`, returning `(region, bridged_gap_count)`.
+pub fn face_region_at_point_with_gap_closing(
+	vector: &Vector,
+	paths: &List<Path>,
+	point: DVec2,
+	gap_tolerance: f64,
+	topology_tolerance: f64,
+) -> Option<(FaceRegion, usize)> {
+	if !point.is_finite() {
+		return None;
+	}
+	let pt = kurbo::Point::new(point.x, point.y);
+	if !gap_tolerance.is_finite() || gap_tolerance <= 0.0 {
+		return vector
+			.construct_face_regions(paths)
+			.into_iter()
+			.filter(|region| kurbo::Shape::winding(&region.path, pt) != 0)
+			.min_by(|a, b| a.area.total_cmp(&b.area))
+			.map(|region| (region, 0));
+	}
+	let mut cloned_vector = vector.clone();
+	let mut cloned_paths = paths.clone();
+	let result = close_small_gaps(&mut cloned_vector, &mut cloned_paths, gap_tolerance, topology_tolerance);
+	let bridged = result.bridged_gap_count;
+	result
+		.regions
+		.into_iter()
+		.filter(|region| kurbo::Shape::winding(&region.path, pt) != 0)
+		.min_by(|a, b| a.area.total_cmp(&b.area))
+		.map(|region| (region, bridged))
+}
+
+/// Builds a [`VectorModification`] that closes small gaps within `gap_tolerance` and preserves
+/// any existing `region_fills` (by exact [`FaceId`] or interior sample point containment).
+pub fn close_gaps_modification_from_vector(
+	vector: &Vector,
+	paths: &List<Path>,
+	existing_region_fills: &HashMap<FaceId, Color>,
+	gap_tolerance: f64,
+	topology_tolerance: f64,
+) -> (VectorModification, GapClosingResult) {
+	let old_regions_with_colors: Vec<(FaceRegion, Color)> = if existing_region_fills.is_empty() {
+		Vec::new()
+	} else {
+		vector
+			.construct_face_regions(paths)
+			.into_iter()
+			.filter_map(|region| existing_region_fills.get(&region.id).copied().map(|color| (region, color)))
+			.collect()
+	};
+
+	let mut closed_vector = vector.clone();
+	let mut closed_paths = paths.clone();
+	let result = close_small_gaps(&mut closed_vector, &mut closed_paths, gap_tolerance, topology_tolerance);
+
+	let mut modification = VectorModification::create_from_vector(&closed_vector, &closed_paths);
+
+	for new_region in &result.regions {
+		if let Some(&color) = existing_region_fills.get(&new_region.id) {
+			modification.modify(&VectorModificationType::SetRegionFill {
+				region: new_region.id,
+				color: Some(color),
+			});
+			continue;
+		}
+		let sample = kurbo::Point::new(new_region.interior_point.x, new_region.interior_point.y);
+		if let Some((_, color)) = old_regions_with_colors.iter().find(|(old_region, _)| old_region.path.winding(sample) != 0) {
+			modification.modify(&VectorModificationType::SetRegionFill {
+				region: new_region.id,
+				color: Some(*color),
+			});
+		}
+	}
+
+	(modification, result)
+}
+
 /// Computes an interior point strictly inside a bounded closed `BezPath` (with optional holes),
 /// suitable for stable region-fill carry-over and hit testing.
 pub(crate) fn compute_face_interior_point(path: &kurbo::BezPath) -> DVec2 {
@@ -1175,5 +1529,119 @@ mod tests {
 			assert!((region.area - 50.0).abs() < 1e-6, "expected area 50.0, got {}", region.area);
 		}
 		assert!(max_shared_boundary_gap(&vector, &paths) < 1e-12);
+	}
+
+	#[test]
+	fn close_small_gaps_endpoint_to_endpoint_c_shape() {
+		// Open C-shaped rectangle missing a 5-unit gap along the left edge: (0,5) -> (0,0) -> (100,0) -> (100,100) -> (0,100) -> (0,10)
+		let mut c_shape = BezPath::new();
+		c_shape.move_to(Point::new(0., 5.));
+		c_shape.line_to(Point::new(0., 0.));
+		c_shape.line_to(Point::new(100., 0.));
+		c_shape.line_to(Point::new(100., 100.));
+		c_shape.line_to(Point::new(0., 100.));
+		c_shape.line_to(Point::new(0., 10.));
+
+		let (mut vector, mut paths) = build_vector_from_paths(&[c_shape]);
+		assert!(vector.construct_face_regions(&paths).is_empty(), "open C-shape should have no fillable face initially");
+
+		// gap_tolerance = 0 must keep exact topology unchanged
+		let zero_res = close_small_gaps(&mut vector, &mut paths, 0.0, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert!(!zero_res.modified);
+		assert_eq!(zero_res.bridged_gap_count, 0);
+		assert!(zero_res.regions.is_empty());
+
+		// gap_tolerance = 8.0 bridges the 5-unit gap and yields 1 fillable region
+		let res = close_small_gaps(&mut vector, &mut paths, 8.0, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert!(res.modified);
+		assert_eq!(res.bridged_gap_count, 1);
+		assert_eq!(res.regions.len(), 1, "bridged C-shape should produce 1 fillable face region");
+		assert!((res.regions[0].area - 10_000.0).abs() < 1e-4, "expected area 10000, got {}", res.regions[0].area);
+		assert_ne!(res.regions[0].path.winding(Point::new(50., 50.)), 0, "interior point (50,50) must be inside closed region");
+	}
+
+	#[test]
+	fn close_small_gaps_endpoint_to_edge_t_junction() {
+		// Closed square [0,100]^2 with an interior vertical divider x=50 that stops 4 units short of the bottom edge (y=96)
+		let (mut vector, mut paths) = build_vector_from_paths(&[rect_path(0., 0., 100., 100.), line_path(50., 0., 50., 96.)]);
+		let res = close_small_gaps(&mut vector, &mut paths, 8.0, DEFAULT_TOPOLOGY_TOLERANCE);
+
+		assert!(res.modified);
+		assert_eq!(res.bridged_gap_count, 1);
+		assert_eq!(res.regions.len(), 2, "T-gap closure should split rectangle into 2 fillable halves");
+		let shared = shared_boundary_segments(&res.regions[0], &res.regions[1]);
+		assert!(!shared.is_empty(), "adjacent halves must share boundary segments");
+		assert!(max_shared_boundary_gap(&vector, &paths) < 1e-12, "shared boundary must remain seamless");
+	}
+
+	#[test]
+	fn close_small_gaps_double_gap_closure() {
+		// Two separate U-halves of a [0,100]^2 square with 4-unit gaps at both top (x=48..52) and bottom (x=48..52)
+		let mut left_half = BezPath::new();
+		left_half.move_to(Point::new(48., 0.));
+		left_half.line_to(Point::new(0., 0.));
+		left_half.line_to(Point::new(0., 100.));
+		left_half.line_to(Point::new(48., 100.));
+
+		let mut right_half = BezPath::new();
+		right_half.move_to(Point::new(52., 0.));
+		right_half.line_to(Point::new(100., 0.));
+		right_half.line_to(Point::new(100., 100.));
+		right_half.line_to(Point::new(52., 100.));
+
+		let (mut vector, mut paths) = build_vector_from_paths(&[left_half, right_half]);
+		assert!(vector.construct_face_regions(&paths).is_empty());
+
+		let res = close_small_gaps(&mut vector, &mut paths, 6.0, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert!(res.modified);
+		assert_eq!(res.bridged_gap_count, 2, "both 4-unit gaps should be bridged");
+		assert_eq!(res.regions.len(), 1);
+		assert!((res.regions[0].area - 10_000.0).abs() < 1e-4);
+	}
+
+	#[test]
+	fn close_small_gaps_exceeding_tolerance_does_not_connect() {
+		// Open C-shape with a 20-unit gap
+		let mut c_shape = BezPath::new();
+		c_shape.move_to(Point::new(0., 10.));
+		c_shape.line_to(Point::new(0., 0.));
+		c_shape.line_to(Point::new(100., 0.));
+		c_shape.line_to(Point::new(100., 100.));
+		c_shape.line_to(Point::new(0., 100.));
+		c_shape.line_to(Point::new(0., 30.));
+
+		let (mut vector, mut paths) = build_vector_from_paths(&[c_shape]);
+		let res = close_small_gaps(&mut vector, &mut paths, 10.0, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert!(!res.modified, "gap of 20 > tolerance 10 must not be bridged");
+		assert_eq!(res.bridged_gap_count, 0);
+		assert!(res.regions.is_empty());
+	}
+
+	#[test]
+	fn close_small_gaps_preserves_existing_closed_shared_boundary_and_zero_tolerance() {
+		// Already-split two-half rectangle + a nearby open C-shape with a 4-unit gap
+		let mut open_c = BezPath::new();
+		open_c.move_to(Point::new(120., 2.));
+		open_c.line_to(Point::new(120., 0.));
+		open_c.line_to(Point::new(180., 0.));
+		open_c.line_to(Point::new(180., 60.));
+		open_c.line_to(Point::new(120., 60.));
+		open_c.line_to(Point::new(120., 6.));
+
+		let (mut vector, mut paths) = build_vector_from_paths(&[rect_path(0., 0., 100., 100.), line_path(50., 0., 50., 100.), open_c]);
+		let split_res = split_at_intersections(&mut vector, &mut paths, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert_eq!(split_res.regions.len(), 2);
+		assert!(max_shared_boundary_gap(&vector, &paths) < 1e-12);
+
+		// gap_tolerance = 0 keeps exact 2 regions
+		let zero_regions = construct_face_regions_with_gap_closing(&vector, &paths, 0.0, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert_eq!(zero_regions.len(), 2);
+
+		// Closing the 4-unit gap adds the 3rd region without disturbing the existing shared boundary
+		let res = close_small_gaps(&mut vector, &mut paths, 8.0, DEFAULT_TOPOLOGY_TOLERANCE);
+		assert!(res.modified);
+		assert_eq!(res.bridged_gap_count, 1);
+		assert_eq!(res.regions.len(), 3);
+		assert!(max_shared_boundary_gap(&vector, &paths) < 1e-12, "existing shared boundary gap must remain < 1e-12");
 	}
 }

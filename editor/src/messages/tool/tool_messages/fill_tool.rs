@@ -10,13 +10,40 @@ use graphene_std::color::SRGBA8;
 use graphene_std::raster::color::Color;
 use graphene_std::vector::misc::dvec2_to_point;
 use graphene_std::vector::style::FillChoice;
-use graphene_std::vector::{FaceRegion, VectorModificationType};
+use graphene_std::vector::vector::{DEFAULT_GAP_CLOSING_TOLERANCE, face_region_at_point_with_gap_closing};
+use graphene_std::vector::{DEFAULT_TOPOLOGY_TOLERANCE, FaceRegion, VectorModificationType};
 use kurbo::{BezPath, DEFAULT_ACCURACY, Rect, Shape};
 
-#[derive(Default, ExtractField)]
+#[derive(ExtractField)]
 pub struct FillTool {
 	fsm_state: FillToolFsmState,
 	primary_color: Color,
+	options: FillOptions,
+}
+
+impl Default for FillTool {
+	fn default() -> Self {
+		Self {
+			fsm_state: FillToolFsmState::default(),
+			primary_color: Color::default(),
+			options: FillOptions::default(),
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FillOptions {
+	/// Maximum gap width (in viewport pixels) automatically bridged between open linework endpoints
+	/// when clicking inside a nearly closed contour. Set to `0.0` to disable gap closing.
+	gap_closing: f64,
+}
+
+impl Default for FillOptions {
+	fn default() -> Self {
+		Self {
+			gap_closing: DEFAULT_GAP_CLOSING_TOLERANCE,
+		}
+	}
 }
 
 #[impl_message(Message, ToolMessage, Fill)]
@@ -34,6 +61,13 @@ pub enum FillToolMessage {
 	FillPrimaryColor,
 	FillSecondaryColor,
 	SetColor { color: Option<Color> },
+	UpdateOptions { options: FillOptionsUpdate },
+}
+
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(PartialEq, Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum FillOptionsUpdate {
+	GapClosing(f64),
 }
 
 impl ToolMetadata for FillTool {
@@ -81,6 +115,21 @@ impl LayoutHolder for FillTool {
 					.into()
 				})
 				.widget_instance(),
+			Separator::new(SeparatorStyle::Unrelated).widget_instance(),
+			NumberInput::new(Some(self.options.gap_closing))
+				.label("Gap Closing")
+				.tooltip_label("Gap Closing")
+				.tooltip_description("Automatically closes small gaps between hand-drawn line endpoints up to this distance before filling. Set to 0 px to require strictly closed paths.")
+				.min(0.)
+				.max(100.)
+				.unit(" px")
+				.on_update(|number_input: &NumberInput| {
+					FillToolMessage::UpdateOptions {
+						options: FillOptionsUpdate::GapClosing(number_input.value.unwrap_or(0.).clamp(0., 100.)),
+					}
+					.into()
+				})
+				.widget_instance(),
 		];
 		Layout(vec![LayoutGroup::row(widgets)])
 	}
@@ -95,6 +144,17 @@ impl<'a> MessageHandler<ToolMessage, &mut ToolActionMessageContext<'a>> for Fill
 			return;
 		}
 
+		if let ToolMessage::Fill(FillToolMessage::UpdateOptions { options }) = message {
+			match options {
+				FillOptionsUpdate::GapClosing(tolerance) => {
+					self.options.gap_closing = if tolerance.is_finite() { tolerance.clamp(0., 100.) } else { 0. };
+				}
+			}
+			self.send_layout(responses, LayoutTarget::ToolOptions);
+			responses.add(OverlaysMessage::Draw);
+			return;
+		}
+
 		// Mirror the global primary working color into the control bar's color swatch
 		if matches!(message, ToolMessage::Fill(FillToolMessage::WorkingColorChanged)) {
 			let new_color = context.global_tool_data.primary_color;
@@ -104,7 +164,7 @@ impl<'a> MessageHandler<ToolMessage, &mut ToolActionMessageContext<'a>> for Fill
 			}
 		}
 
-		self.fsm_state.process_event(message, &mut (), context, &(), responses, true);
+		self.fsm_state.process_event(message, &mut (), context, &self.options, responses, true);
 	}
 	fn actions(&self) -> ActionList {
 		match self.fsm_state {
@@ -143,14 +203,14 @@ enum FillToolFsmState {
 
 impl Fsm for FillToolFsmState {
 	type ToolData = ();
-	type ToolOptions = ();
+	type ToolOptions = FillOptions;
 
 	fn transition(
 		self,
 		event: ToolMessage,
 		_tool_data: &mut Self::ToolData,
 		handler_data: &mut ToolActionMessageContext,
-		_tool_options: &Self::ToolOptions,
+		tool_options: &Self::ToolOptions,
 		responses: &mut VecDeque<Message>,
 	) -> Self {
 		let ToolActionMessageContext {
@@ -168,14 +228,14 @@ impl Fsm for FillToolFsmState {
 				let use_secondary = input.keyboard.get(Key::Shift as usize);
 				let preview_color = if use_secondary { global_tool_data.secondary_color } else { global_tool_data.primary_color };
 
-				// Pattern the layer (or the specific planar face under the pointer on a branching mesh) that the fill would land on, except a raster layer a click skips
-				if let Some((layer, hovered_face)) = fill_target_layer_or_face(document, input, viewport)
+				// Pattern the layer (or the specific planar face under the pointer on a branching/gap-closed mesh) that the fill would land on, except a raster layer a click skips
+				if let Some((layer, hovered_face)) = fill_target_layer_or_face(document, input, viewport, tool_options.gap_closing)
 					&& !NodeGraphLayer::is_raster_layer(layer, &mut document.network_interface)
 				{
 					let color_hex = SRGBA8::from(preview_color).to_css_hex();
 
-					if let Some(face) = hovered_face {
-						overlay_context.fill_path_pattern(&face.path, document.metadata().transform_to_viewport_if_feeds(layer, &document.network_interface), &color_hex);
+					if let Some(target) = hovered_face {
+						overlay_context.fill_path_pattern(&target.face.path, document.metadata().transform_to_viewport_if_feeds(layer, &document.network_interface), &color_hex);
 					} else if paints_whole_expanse(layer, &document.network_interface) {
 						let expanse = whole_expanse_rect(layer, document, overlay_context.viewport.size().into_dvec2());
 						overlay_context.fill_path_pattern(&expanse, DAffine2::IDENTITY, &color_hex);
@@ -196,7 +256,7 @@ impl Fsm for FillToolFsmState {
 				self
 			}
 			(FillToolFsmState::Ready, color_event) => {
-				let Some((layer_identifier, target_face)) = fill_target_layer_or_face(document, input, viewport) else { return self };
+				let Some((layer_identifier, target_face)) = fill_target_layer_or_face(document, input, viewport, tool_options.gap_closing) else { return self };
 
 				// A whole-expanse color chain (existing, or newly started on a blank layer) routes to its 'Color' node; geometry gets its Fill set
 				let route_to_color_chain = routes_to_color_chain(layer_identifier, &document.network_interface);
@@ -213,14 +273,23 @@ impl Fsm for FillToolFsmState {
 
 				// Left open until the release, so Esc or right-click while the button is held can still roll the fill back
 				responses.add(DocumentMessage::StartTransaction);
-				if let Some(face) = target_face {
-					responses.add(GraphOperationMessage::Vector {
-						layer: layer_identifier,
-						modification_type: VectorModificationType::SetRegionFill {
-							region: face.id,
-							color: Some(color),
-						},
-					});
+				if let Some(target) = target_face {
+					if let Some(local_gap_tol) = target.gap_closing_local_tolerance {
+						responses.add(GraphOperationMessage::CloseVectorGapsAndFillRegion {
+							layer: layer_identifier,
+							gap_tolerance: local_gap_tol,
+							local_point: target.local_point,
+							color,
+						});
+					} else {
+						responses.add(GraphOperationMessage::Vector {
+							layer: layer_identifier,
+							modification_type: VectorModificationType::SetRegionFill {
+								region: target.face.id,
+								color: Some(color),
+							},
+						});
+					}
 				} else if route_to_color_chain {
 					responses.add(GraphOperationMessage::ColorValueSet { layer: layer_identifier, color });
 				} else {
@@ -269,16 +338,37 @@ fn routes_to_color_chain(layer: LayerNodeIdentifier, network_interface: &NodeNet
 	get_upstream_color_value_node_id(layer, network_interface).is_some() || replaceable_paint_chain(layer, network_interface).is_some()
 }
 
+/// Target face discovered for fill preview/execution, optionally requiring small-gap bridging first.
+struct TargetFace {
+	face: FaceRegion,
+	local_point: DVec2,
+	gap_closing_local_tolerance: Option<f64>,
+}
+
+/// Converts a viewport-pixel gap closing tolerance to local layer units via the layer transform.
+fn viewport_tolerance_to_local(to_viewport: DAffine2, viewport_tolerance: f64) -> Option<f64> {
+	if !viewport_tolerance.is_finite() || viewport_tolerance <= 0.0 {
+		return None;
+	}
+	let det = to_viewport.matrix2.determinant().abs();
+	if !det.is_finite() || det < f64::EPSILON {
+		return None;
+	}
+	let scale = det.sqrt();
+	Some(viewport_tolerance / scale)
+}
+
 /// The layer the fill acts on, plus the specific planar face region under the pointer when the layer
 /// is a branching vector mesh with multiple adjacent regions (or a single unfilled region enclosed by
-/// intersecting strokes).
+/// intersecting or small-gap-bridged hand-drawn strokes).
 fn fill_target_layer_or_face(
 	document: &DocumentMessageHandler,
 	input: &InputPreprocessorMessageHandler,
 	viewport: &ViewportMessageHandler,
-) -> Option<(LayerNodeIdentifier, Option<FaceRegion>)> {
+	gap_closing_px: f64,
+) -> Option<(LayerNodeIdentifier, Option<TargetFace>)> {
 	let pointer = input.mouse.position;
-	let face_in_layer = |layer: LayerNodeIdentifier| -> Option<FaceRegion> {
+	let exact_face_in_layer = |layer: LayerNodeIdentifier| -> Option<TargetFace> {
 		let vector = document.network_interface.compute_modified_vector(layer)?;
 		if !vector.use_face_fill() {
 			return None;
@@ -288,16 +378,46 @@ fn fill_target_layer_or_face(
 			return None;
 		}
 		let local_point = to_viewport.inverse().transform_point2(pointer);
-		vector.face_region_at_point(local_point)
+		let face = vector.face_region_at_point(local_point)?;
+		Some(TargetFace {
+			face,
+			local_point,
+			gap_closing_local_tolerance: None,
+		})
+	};
+
+	let gap_closed_face_in_layer = |layer: LayerNodeIdentifier| -> Option<TargetFace> {
+		if !gap_closing_px.is_finite() || gap_closing_px <= 0.0 {
+			return None;
+		}
+		// Only layers with an editable Path node can materialize bridged topology cleanly.
+		document.network_interface.layer_path_node(layer)?;
+		let vector = document.network_interface.compute_modified_vector(layer)?;
+		let to_viewport = document.metadata().transform_to_viewport_if_feeds(layer, &document.network_interface);
+		let local_tol = viewport_tolerance_to_local(to_viewport, gap_closing_px)?;
+		let local_point = to_viewport.inverse().transform_point2(pointer);
+		let (face, bridged_count) = face_region_at_point_with_gap_closing(&vector.vector, &vector.paths, local_point, local_tol, DEFAULT_TOPOLOGY_TOLERANCE)?;
+		if bridged_count == 0 {
+			return None;
+		}
+		Some(TargetFace {
+			face,
+			local_point,
+			gap_closing_local_tolerance: Some(local_tol),
+		})
 	};
 
 	if let Some(layer) = fill_target_layer(document, input, viewport) {
-		let face = face_in_layer(layer);
+		if let Some(gap_face) = gap_closed_face_in_layer(layer) {
+			return Some((layer, Some(gap_face)));
+		}
+		let face = exact_face_in_layer(layer);
 		return Some((layer, face));
 	}
 
-	// An unfilled branching mesh (e.g. intersecting strokes with no layer fill yet) won't be hit by `document.click`
-	// when clicking inside an enclosed region, so fall back to checking visible unlocked branching layers by face winding.
+	// An unfilled branching mesh or open hand-drawn linework with small gaps won't be hit by `document.click`
+	// when clicking inside an enclosed region, so fall back to checking visible unlocked layers by face winding.
+	let mut gap_candidate: Option<(LayerNodeIdentifier, TargetFace)> = None;
 	for layer in document.metadata().all_layers() {
 		if layer == LayerNodeIdentifier::ROOT_PARENT
 			|| document.network_interface.is_artboard(&layer.to_node(), &[])
@@ -306,12 +426,17 @@ fn fill_target_layer_or_face(
 		{
 			continue;
 		}
-		if let Some(face) = face_in_layer(layer) {
+		if let Some(face) = exact_face_in_layer(layer) {
 			return Some((layer, Some(face)));
+		}
+		if gap_candidate.is_none()
+			&& let Some(face) = gap_closed_face_in_layer(layer)
+		{
+			gap_candidate = Some((layer, face));
 		}
 	}
 
-	None
+	gap_candidate.map(|(layer, face)| (layer, Some(face)))
 }
 
 /// The layer the fill acts on: the one under the cursor, or else a selected, unlocked layer with no geometry of its own
@@ -976,5 +1101,138 @@ mod test_fill {
 		let fills = modification.unwrap().region_fills();
 		assert_eq!(fills.get(&regions[0].id).copied().map(SRGBA8::from), Some(SRGBA8::from(Color::GREEN)));
 		assert_eq!(fills.get(&regions[1].id).copied().map(SRGBA8::from), Some(SRGBA8::from(Color::YELLOW)));
+	}
+
+	#[tokio::test]
+	async fn small_gap_hand_drawn_linework_fills_undoes_redoes_and_reopens_editable() {
+		use super::FillOptionsUpdate;
+		use crate::messages::tool::tool_messages::freehand_tool::{FreehandOptionsUpdate, FreehandToolMessage};
+		use graphene_std::vector::VectorModificationType;
+
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.select_tool(ToolType::Freehand).await;
+		editor
+			.handle_message(ToolMessage::Freehand(FreehandToolMessage::UpdateOptions {
+				options: FreehandOptionsUpdate::Smooth(false),
+			}))
+			.await;
+
+		// Draw an open C-shaped box with a 6 px gap on the left side: (100,106) -> (100,100) -> (260,100) -> (260,260) -> (100,260) -> (100,112)
+		editor
+			.drag_path(
+				&[
+					DVec2::new(100., 106.),
+					DVec2::new(100., 100.),
+					DVec2::new(260., 100.),
+					DVec2::new(260., 260.),
+					DVec2::new(100., 260.),
+					DVec2::new(100., 112.),
+				],
+				ModifierKeys::empty(),
+			)
+			.await;
+		let layer = editor.active_document().metadata().all_layers().next().unwrap();
+
+		let orig_seg_count = editor
+			.active_document()
+			.network_interface
+			.compute_modified_vector(layer)
+			.unwrap()
+			.segment_ids()
+			.len();
+		assert!(
+			editor
+				.active_document()
+				.network_interface
+				.compute_modified_vector(layer)
+				.unwrap()
+				.construct_face_regions()
+				.is_empty(),
+			"open C-shape should initially have 0 closed face regions"
+		);
+
+		// With Gap Closing disabled (0 px), clicking inside the open stroke must NOT bridge or fill
+		editor.select_tool(ToolType::Fill).await;
+		editor
+			.handle_message(ToolMessage::Fill(FillToolMessage::UpdateOptions {
+				options: FillOptionsUpdate::GapClosing(0.0),
+			}))
+			.await;
+		editor.select_primary_color(Color::GREEN).await;
+		editor.click_tool(ToolType::Fill, MouseKeys::LEFT, DVec2::new(180., 180.), ModifierKeys::empty()).await;
+		{
+			let (_, modification) = editor.active_document().network_interface.layer_path_node(layer).unwrap();
+			assert!(modification.unwrap().region_fills().is_empty(), "0 px gap closing must leave open linework unfilled");
+		}
+
+		// Enable Gap Closing (12 px) and click inside the C-shape: should close gap & fill in one transaction
+		editor
+			.handle_message(ToolMessage::Fill(FillToolMessage::UpdateOptions {
+				options: FillOptionsUpdate::GapClosing(12.0),
+			}))
+			.await;
+		editor.click_tool(ToolType::Fill, MouseKeys::LEFT, DVec2::new(180., 180.), ModifierKeys::empty()).await;
+
+		let filled_region_id = {
+			let doc = editor.active_document();
+			let vec = doc.network_interface.compute_modified_vector(layer).unwrap();
+			let regions = vec.construct_face_regions();
+			assert_eq!(regions.len(), 1, "gap-closed stroke should yield 1 closed fillable face");
+			let (_, modification) = doc.network_interface.layer_path_node(layer).unwrap();
+			let fills = modification.unwrap().region_fills();
+			assert_eq!(fills.get(&regions[0].id).copied().map(SRGBA8::from), Some(SRGBA8::from(Color::GREEN)));
+			regions[0].id
+		};
+
+		// Save & reopen (legacy JSON) preserves the closed geometry, fill, and point-by-point editability
+		let serialized = editor.active_document().serialize_document();
+		let reopened = DocumentMessageHandler::deserialize_document(&serialized).expect("deserialize gap-closed document");
+		{
+			let (_, reopened_mod) = reopened.network_interface.layer_path_node(layer).expect("reopened path node");
+			let mut reopened_mod = reopened_mod.expect("reopened modification").clone();
+			assert_eq!(
+				reopened_mod.region_fills().get(&filled_region_id).copied().map(SRGBA8::from),
+				Some(SRGBA8::from(Color::GREEN)),
+				"reopened document must retain gap-closed region fill"
+			);
+			let mut vec = graphene_std::vector::Vector::default();
+			let mut paths = graphene_std::list::List::new();
+			reopened_mod.apply(&mut vec, &mut paths);
+			let first_anchor = vec.anchor_points(&paths).next().expect("editable anchor after reopen");
+			reopened_mod.modify(&VectorModificationType::ApplyPointDelta {
+				point: first_anchor,
+				delta: DVec2::new(3.0, -2.0),
+			});
+			let mut edited_vec = graphene_std::vector::Vector::default();
+			let mut edited_paths = graphene_std::list::List::new();
+			reopened_mod.apply(&mut edited_vec, &mut edited_paths);
+			assert_eq!(edited_vec.construct_face_regions(&edited_paths).len(), 1, "point edit after reopen keeps closed region");
+		}
+
+		// Single-step Undo restores the exact original open path and clears the region fill
+		editor.handle_message(DocumentMessage::Undo).await;
+		{
+			let doc = editor.active_document();
+			let vec = doc.network_interface.compute_modified_vector(layer).unwrap();
+			assert_eq!(vec.segment_ids().len(), orig_seg_count, "single undo must restore original open segment count");
+			assert!(vec.construct_face_regions().is_empty(), "single undo must reopen the bridged gap");
+			let (_, modification) = doc.network_interface.layer_path_node(layer).unwrap();
+			assert!(modification.unwrap().region_fills().is_empty(), "single undo must clear region fill");
+		}
+
+		// Single-step Redo restores the bridged fill
+		editor.handle_message(DocumentMessage::Redo).await;
+		{
+			let doc = editor.active_document();
+			let vec = doc.network_interface.compute_modified_vector(layer).unwrap();
+			let regions = vec.construct_face_regions();
+			assert_eq!(regions.len(), 1);
+			let (_, modification) = doc.network_interface.layer_path_node(layer).unwrap();
+			assert_eq!(
+				modification.unwrap().region_fills().get(&regions[0].id).copied().map(SRGBA8::from),
+				Some(SRGBA8::from(Color::GREEN))
+			);
+		}
 	}
 }
