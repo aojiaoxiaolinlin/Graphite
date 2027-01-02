@@ -143,6 +143,7 @@ pub(super) fn deformed_contours(slot: &timeline::SlotPose) -> Vec<Vec<PathSeg>> 
 	for indices in &contour.segments {
 		let edge = match indices[..] {
 			[end] => PathSeg::Line(Line::new(start, point(end))),
+			[control, end] => PathSeg::Quad(kurbo::QuadBez::new(start, point(control), point(end))),
 			[a, b, end] => PathSeg::Cubic(CubicBez::new(start, point(a), point(b), point(end))),
 			_ => panic!("unexpected sleeve segment"),
 		};

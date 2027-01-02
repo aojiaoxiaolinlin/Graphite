@@ -1,4 +1,5 @@
 use crate::components::editor::Cx;
+use crate::components::panels::workbench::authoring::guide;
 use crate::components::{panels::symbols, workflow};
 use crate::i18n::{Locale, context_locale, translate};
 use crate::icons::WorkbenchIcon;
@@ -7,7 +8,6 @@ use egui::{Color32, FontId, Frame, Margin, Rect, Response, RichText, Role, Scrol
 use graphite_editor::messages::animation::AnimationMessage;
 use graphite_editor::messages::animation::panel::{AnimationPanelState, DefinitionId, InstanceId, SymbolInstanceEntry};
 use graphite_editor::messages::animation::view::SymbolEditPath;
-#[cfg(test)]
 use graphite_editor::messages::portfolio::workspace::DesktopWorkspace;
 use graphite_editor::messages::prelude::{Message, WorkspaceMessage};
 
@@ -54,9 +54,10 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx) -> Rect {
 		.show(ui, |ui| {
 			ui.set_min_width(ui.available_width());
 			// Keep the canvas reachable even with very deep paths or multi-line names.
-			ScrollArea::vertical().max_height(4. * tokens::TOOLBAR_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+			let current = portfolio.panel_layout.desktop_workspace();
+			let bar_width = ui.available_width();
+			ScrollArea::vertical().max_height(6. * tokens::TOOLBAR_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
 				ui.horizontal_wrapped(|ui| {
-					let current = portfolio.panel_layout.desktop_workspace();
 					for (preset, key, shortcut) in workflow::PRESETS {
 						let active = current == preset;
 						let button = controls::compact_button(ui, translate(locale, key), active).on_hover_text(format!("{} · Shift+{}", translate(locale, key), shortcut.name()));
@@ -72,6 +73,7 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx) -> Rect {
 						width
 					};
 					super::panel_subdivision::narrow_toggle(ui, &portfolio.panel_layout, available);
+					guide::examples(ui, cx.commands);
 					let Some(panel) = panel else { return };
 					ui.separator();
 					if let Some(view) = portfolio.animation_views.get(&panel.document_id)
@@ -83,6 +85,12 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx) -> Rect {
 					breadcrumb(ui, cx.commands, panel, locale);
 				});
 			});
+			if matches!(current, DesktopWorkspace::Rigging | DesktopWorkspace::Animation) {
+				ui.horizontal_wrapped(|ui| {
+					ui.set_max_width(bar_width);
+					guide::steps(ui, panel.map(Box::as_ref), &cx.stores.node_graph.selected, !portfolio.layer_structure.is_empty(), cx.commands);
+				});
+			}
 		})
 		.response
 		.rect

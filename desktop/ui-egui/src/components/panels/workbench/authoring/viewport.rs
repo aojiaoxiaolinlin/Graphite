@@ -15,11 +15,11 @@ struct Gesture {
 	moving: bool,
 }
 
-fn point(pos: Pos2) -> DVec2 {
+pub(super) fn point(pos: Pos2) -> DVec2 {
 	DVec2::new(f64::from(pos.x), f64::from(pos.y))
 }
 
-fn screen(matrix: DAffine2) -> Pos2 {
+pub(super) fn screen(matrix: DAffine2) -> Pos2 {
 	pos2(matrix.translation.x as f32, matrix.translation.y as f32)
 }
 
@@ -120,41 +120,63 @@ fn paint(ui: &Ui, viewport: Rect, to_screen: DAffine2, rig: &RigPanelDetail, too
 		}
 	}
 	let world = rest_matrices(&joints);
+	paint_joints(ui, &painter, to_screen, &joints, &world, rig, tool.selected.as_deref());
+}
+
+pub(super) fn paint_joints(ui: &Ui, painter: &egui::Painter, to_screen: DAffine2, joints: &[Joint], world: &BTreeMap<String, DAffine2>, rig: &RigPanelDetail, selected: Option<&str>) {
 	let position = |id: &str| screen(to_screen * world[id]);
-	for joint in &joints {
+	let ink = egui::Color32::from_rgb(14, 21, 36);
+	let mouse = ui.input(|input| input.pointer.hover_pos());
+	let hot = |j: &Joint| selected == Some(j.id.as_str()) || mouse.is_some_and(|p| p.distance(position(&j.id)) <= 10.);
+	for joint in joints {
 		let Some(parent) = &joint.parent else { continue };
 		let a = position(parent);
 		let b = position(&joint.id);
-		let color = if tool.selected.as_ref() == Some(&joint.id) { tokens::KEYFRAME } else { tokens::ACCENT_PRIMARY };
-		let offset = (b - a).normalized().rot90() * 4.;
+		let color = if hot(joint) { egui::Color32::WHITE } else { tokens::KEYFRAME };
+		let offset = (b - a).normalized().rot90() * 5.;
 		let base = a.lerp(b, 0.2);
-		painter.add(egui::Shape::convex_polygon(
-			vec![a, base + offset, b, base - offset],
-			color.gamma_multiply(0.55),
-			Stroke::new(1., color),
-		));
+		painter.add(egui::Shape::convex_polygon(vec![a, base + offset, b, base - offset], color, Stroke::new(2., ink)));
+		painter.line_segment([a, b], Stroke::new(2., color));
 	}
-	for joint in &joints {
+	for joint in joints {
+		if rig.ik.iter().any(|ik| joint.id == format!("IK · {}", ik.tip)) {
+			continue;
+		}
 		let p = position(&joint.id);
-		let selected = tool.selected.as_ref() == Some(&joint.id);
+		let selected = hot(joint);
 		let socket = rig.sockets.contains(&joint.id);
-		let color = if selected || socket { tokens::KEYFRAME } else { tokens::ACCENT_PRIMARY };
+		let color = if selected { egui::Color32::WHITE } else { tokens::KEYFRAME };
 		if socket {
 			painter.rect_filled(Rect::from_center_size(p, Vec2::splat(9.)), 1., color);
 		} else {
-			painter.circle(p, if selected { 6. } else { 4. }, tokens::SURFACE_CANVAS, Stroke::new(2., color));
+			let r = if selected { 8. } else { 6. };
+			painter.circle_filled(p, r + 3., ink);
+			painter.circle(p, r, if selected { tokens::ACCENT_PRIMARY } else { ink }, Stroke::new(2.5, color));
 		}
 		if selected || socket {
-			painter.text(p + vec2(8., -8.), Align2::LEFT_BOTTOM, &joint.id, FontId::proportional(13.), color);
+			let text = painter.layout_no_wrap(joint.id.clone(), FontId::proportional(14.), color);
+			let rect = Align2::LEFT_BOTTOM.anchor_size(p + vec2(11., -10.), text.size());
+			painter.rect_filled(rect.expand(3.), 3., ink);
+			painter.galley(rect.min, text, color);
 		}
 	}
 }
 
-fn placement(ui: &Ui, panel: &AnimationPanelState) -> Vec<InstanceId> {
-	let Some(clip) = &panel.active_clip else { return vec![] };
-	if let Some(edit) = &panel.editing {
+pub(super) fn placement(ui: &Ui, panel: &AnimationPanelState) -> Vec<InstanceId> {
+	if let Some(edit) = &panel.editing
+		&& !edit.instance_path.is_empty()
+	{
 		return edit.instance_path.clone();
 	}
+	let Some((owner, _)) = panel.authoring_rig() else { return vec![] };
+	let Some(clip) = &panel.active_clip else {
+		return panel
+			.instances
+			.iter()
+			.find(|i| i.definition_id == owner && i.parent_definition_id.is_none())
+			.map(|i| vec![i.instance_id])
+			.unwrap_or_default();
+	};
 	let key = Id::unique(("animation-placement", panel.document_id, clip.clip_id));
 	let saved = ui.data(|data| data.get_temp::<InstanceId>(key));
 	let roots = panel.instances.iter().filter(|i| i.parent_definition_id.is_none() && i.clip_id == Some(clip.clip_id));
@@ -162,6 +184,7 @@ fn placement(ui: &Ui, panel: &AnimationPanelState) -> Vec<InstanceId> {
 		.clone()
 		.find(|i| Some(i.instance_id) == saved)
 		.or_else(|| roots.into_iter().next())
+		.or_else(|| panel.instances.iter().find(|i| i.definition_id == owner && i.parent_definition_id.is_none()))
 		.map(|i| vec![i.instance_id])
 		.unwrap_or_default()
 }
@@ -175,14 +198,21 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 	let Some(doc) = portfolio.documents.get(portfolio.active_document_index).map(|d| d.id) else {
 		return;
 	};
-	let Some(panel) = portfolio.animation_panels.get(&doc).filter(|p| !p.playing) else { return };
+	let Some(panel) = portfolio.animation_panels.get(&doc) else { return };
 	let Some((id, owner, rig)) = target(panel) else { return };
-	let mut tool = if workspace == DesktopWorkspace::Rigging {
-		editor::peek_state::<Tool>(ui, id).unwrap_or_default()
-	} else {
-		Tool::default()
-	};
+	let animated = workspace == DesktopWorkspace::Animation;
+	if panel.playing && !animated {
+		return;
+	}
+	let mut tool = editor::peek_state::<Tool>(ui, id).unwrap_or_default();
+	if animated {
+		if rig.joints.is_empty() || panel.authoring_header().is_none() {
+			return;
+		}
+		tool.mode = Mode::Pose;
+	}
 	let skin = match tool.mode {
+		Mode::Pose if animated => None,
 		Mode::Pose if rig.meshes.iter().any(|m| m.vertices > 0) => Some(SkinRequest::Pose),
 		Mode::Pose => return,
 		Mode::Skin => weights::request(ui, id, rig),
@@ -192,7 +222,7 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 	if tool.mode != Mode::Pose {
 		editor::frame(ui.ctx(), |frame| frame.kept_presses.push(viewport));
 	}
-	let path = placement(ui, panel);
+	let path = if animated { vec![] } else { placement(ui, panel) };
 	let center = (viewport.size() - inset) * 0.5;
 	let center = [f64::from(center.x), f64::from(center.y)];
 	let rulers = &cx.stores.document.rulers;
@@ -214,16 +244,19 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 	};
 	let key = id
 		.with((
+			animated,
 			binding,
 			tool.mode == Mode::Pose,
 			center.map(f64::to_bits),
 			camera.map(f64::to_bits),
 			&path,
-			tick,
+			tick.filter(|_| !animated),
 			&panel.document_revision,
 		))
 		.value();
-	let Some((_, matrix)) = panel.rig_canvas.filter(|(received, _)| *received == key) else {
+	let cached = id.with(("camera", key));
+	let received = panel.rig_canvas.filter(|(received, _)| *received == key).map(|(_, matrix)| matrix);
+	let Some(matrix) = received.or_else(|| editor::peek_state::<[f64; 6]>(ui, cached).filter(|_| animated)) else {
 		let request_id = id.with("request");
 		if editor::take_state::<u64>(ui, request_id) != Some(key) {
 			cx.commands.push(
@@ -241,6 +274,11 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 		return;
 	};
 	let to_screen = DAffine2::from_translation(point(viewport.min)) * DAffine2::from_cols_array(&matrix);
+	if animated {
+		editor::keep_state(ui, cached, matrix);
+		pose::canvas(ui, cx, viewport, to_screen, doc, tick.unwrap_or(0));
+		return;
+	}
 	if tool.mode == Mode::Pose {
 		if let Some(canvas) = panel.skin_canvas.as_deref() {
 			weights::geometry(ui, viewport, to_screen, canvas, true);
@@ -257,12 +295,15 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 			i.key_pressed(Key::Escape) || i.pointer.secondary_pressed() || !i.focused,
 		)
 	});
-	let blocked = cx.stores.dialog.visible
-		|| cx.stores.context_menu.open
-		|| ui.ctx().text_edit_focused()
-		|| egui::Popup::is_any_open(ui.ctx())
-		|| editor::last_frame(ui.ctx(), |frame| frame.text_field_focused || frame.menu_takes_keys || frame.viewport_covered)
-		|| ui.data(|data| data.get_temp::<bool>(Id::unique("workbench-preedit"))).unwrap_or_default();
+	let blocked = blocked(ui, cx);
+	if matches!(tool.mode, Mode::Build | Mode::Rest | Mode::Place(_)) {
+		let key = match tool.mode {
+			Mode::Build => "guide.build_hint",
+			Mode::Place(_) => "rig.socket_help",
+			_ => "rig.rest_help",
+		};
+		hint(ui, viewport, key, "guide.build_short");
+	}
 	let inside = |pos: Pos2| viewport.contains(pos) && editor::last_frame(ui.ctx(), |last| !last.in_floating_menu(pos));
 	if tool.mode == Mode::Skin {
 		paint(ui, viewport, to_screen, rig, &tool, None);
@@ -277,7 +318,7 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 	}
 	if blocked || cancel {
 		gesture = None;
-		if cancel && !blocked && matches!(tool.mode, Mode::Place(_)) {
+		if cancel && !blocked && matches!(tool.mode, Mode::Place(_) | Mode::Build) {
 			tool.mode = Mode::Rest;
 		}
 	} else if let Some(pos) = pos {
@@ -299,8 +340,29 @@ pub(crate) fn canvas(ui: &Ui, cx: &mut Cx, viewport: Rect, inset: Vec2) {
 	if let Some(drag) = gesture.filter(|_| ui.input(|i| i.pointer.primary_down())) {
 		editor::keep_state(ui, gesture_id, drag);
 	}
-	if pressed || released || cancel {
-		editor::keep_state(ui, id, tool);
+	editor::keep_state(ui, id, tool);
+}
+
+pub(super) fn blocked(ui: &Ui, cx: &Cx) -> bool {
+	cx.stores.dialog.visible
+		|| cx.stores.context_menu.open
+		|| ui.ctx().text_edit_focused()
+		|| egui::Popup::is_any_open(ui.ctx())
+		|| editor::last_frame(ui.ctx(), |frame| frame.text_field_focused || frame.menu_takes_keys || frame.viewport_covered)
+		|| ui.data(|data| data.get_temp::<bool>(Id::unique("workbench-preedit"))).unwrap_or_default()
+}
+
+pub(super) fn hint(ui: &Ui, viewport: Rect, long: &str, short: &str) {
+	let painter = ui.painter().with_clip_rect(viewport.intersect(ui.clip_rect()));
+	for key in [long, short] {
+		let text = painter.layout_no_wrap(tr_key(ui.ctx(), key).into(), FontId::proportional(13.), egui::Color32::WHITE);
+		if text.size().x + 24. > viewport.width() {
+			continue;
+		}
+		let rect = Align2::CENTER_TOP.anchor_size(viewport.center_top() + vec2(0., 10.), text.size());
+		painter.rect_filled(rect.expand2(vec2(8., 4.)), 5., egui::Color32::from_black_alpha(185));
+		painter.galley(rect.min, text, egui::Color32::WHITE);
+		break;
 	}
 }
 

@@ -8,6 +8,8 @@ mod blank;
 mod fixture;
 #[path = "project/geometry.rs"]
 mod geometry;
+#[path = "project/knight.rs"]
+mod knight;
 #[path = "project/metric.rs"]
 mod metric;
 #[path = "project/reference.rs"]

@@ -514,3 +514,49 @@ fn artist_workflow_frame_12_shared_scope_redraw_and_undo_in_the_main_window() {
 		]
 	);
 }
+
+#[test]
+fn guide_reopens_at_each_scale_and_demo_opens_a_new_animation_tab() {
+	let mut h = window(true);
+	h.state_mut().stores.portfolio.panel_layout.switch_desktop_workspace(DesktopWorkspace::Animation).unwrap();
+	for &locale in Locale::ALL {
+		i18n::set_context_locale(&h.ctx, locale);
+		let tr = |key| translate(locale, key);
+		for (width, scale) in [(320., 2.), (480., 1.5), (960., 1.25), (1300., 1.)] {
+			h.set_pixels_per_point(scale);
+			h.step();
+			h.set_size(vec2(width, 840.));
+			h.step();
+			h.run();
+			let mut rects = Vec::new();
+			for key in ["guide.hide", "guide.draw", "guide.build", "guide.bind", "guide.pose"] {
+				let rect = h.get_by_label(tr(key)).rect();
+				assert!(rect.left() >= 0. && rect.right() <= width, "{key} at {width}: {rect:?}");
+				assert!(rects.iter().all(|r| !rect.intersects(*r)));
+				rects.push(rect);
+			}
+			h.get_by_label(tr("guide.hide")).click();
+			h.run();
+			assert!(h.query_by_label(tr("guide.draw")).is_none());
+			h.get_by_label(tr("guide.open")).click();
+			h.run();
+			h.get_by_label(tr("guide.draw"));
+		}
+		h.state_mut().commands.clear();
+		h.get_by_label(tr("guide.demo")).click();
+		h.run();
+		let [
+			Message::Portfolio(graphite_editor::messages::prelude::PortfolioMessage::OpenLegacyDocumentFile {
+				document_path: None,
+				document_serialized_content,
+				..
+			}),
+			Message::Portfolio(graphite_editor::messages::prelude::PortfolioMessage::Workspace(WorkspaceMessage::SwitchDesktopWorkspace { preset: DesktopWorkspace::Animation })),
+			_,
+		] = h.state().commands.as_slice()
+		else {
+			panic!("demo commands");
+		};
+		assert!(document_serialized_content.contains("sword_pass"));
+	}
+}

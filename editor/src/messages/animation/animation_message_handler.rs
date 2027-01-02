@@ -834,6 +834,22 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 			AnimationMessage::CurveEdit { message } => {
 				self.handle_curve_edit(portfolio, message, responses);
 			}
+			AnimationMessage::QuickBind {
+				transaction,
+				definition_id,
+				layer_ids,
+				name,
+			} => {
+				let Some(id) = portfolio.active_document_id else { return };
+				let Some(doc) = portfolio.document(id) else { return };
+				match super::guided::bind(self, id, doc, transaction, definition_id, layer_ids, name) {
+					Ok(plan) => responses.extend(plan),
+					Err(error) => responses.add(DialogMessage::DisplayDialogError {
+						title: "Quick Bind to Rig".into(),
+						description: error.to_string(),
+					}),
+				}
+			}
 			AnimationMessage::CommitRig { commit } | AnimationMessage::CommitAuthoring { commit } => {
 				use super::contract::authoring::{AuthoringEdit, TimelineEdit};
 				let Some(id) = portfolio.active_document_id else { return };
@@ -873,7 +889,14 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 				{
 					panel.skin_canvas = crate::selection::timeline::weight_canvas(def, &doc.network_interface, binding).map(Into::into);
 				}
-				if let Some((&root, descendants)) = path.split_first() {
+				if let [root] = path.as_slice()
+					&& let Some(instance) = doc.animation.instances.get(root).filter(|i| i.clip_id.is_none())
+				{
+					let origin = glam::DVec2::from(doc.animation.definitions[&instance.definition_id].origin);
+					let local = instance.transform;
+					transform *=
+						glam::DAffine2::from_scale_angle_translation(local.scale.into(), local.rotation, glam::DVec2::from(local.translation) + origin) * glam::DAffine2::from_translation(-origin);
+				} else if let Some((&root, descendants)) = path.split_first() {
 					let position = self.playback_position(Some(document_id), doc.animation.timebase);
 					let request = crate::selection::timeline::SampleTimeline {
 						instance_id: root,
@@ -898,6 +921,18 @@ impl MessageHandler<AnimationMessage, AnimationMessageContext<'_>> for Animation
 					panel.rig_canvas = Some((key, transform.to_cols_array()));
 					responses.add(FrontendMessage::UpdateAnimationPanel { state: Box::new(panel) });
 				}
+			}
+			AnimationMessage::AutoKey { commit, create_clip, clip_name } => {
+				let Some(id) = portfolio.active_document_id else { return };
+				let Some(doc) = portfolio.document(id) else { return };
+				if !commit.record_keyframe || commit.transaction.document_id != id.0.to_string() {
+					return;
+				}
+				let active = AnimationView::resolve_clip(&doc.animation, &self.view_options(id));
+				if active != (!create_clip).then_some(commit.clip_id) || self.is_playing(Some(id)) || self.is_scrubbing(Some(id)) || self.is_rig_dragging(Some(id)) || self.is_previewing_curve(id) {
+					return;
+				}
+				self.commit_animation_edit(portfolio, responses, "Auto-Key", |animation| super::guided::key(doc, animation, &commit, create_clip, clip_name));
 			}
 			AnimationMessage::RigGizmo { message } => {
 				self.handle_rig_gizmo(portfolio, message, responses);
