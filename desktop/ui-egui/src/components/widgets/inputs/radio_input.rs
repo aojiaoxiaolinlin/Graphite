@@ -95,7 +95,7 @@ fn content<'a>(ui: &Ui, entry: &RadioEntryData, style: &AtomLayoutStyle) -> Cont
 		container.push_right(Atom::custom(IdSalt::new(ICON), Vec2::splat(icon_label::icon_size(icon))).atom_align(Align2::LEFT_CENTER));
 	}
 	if !entry.label.is_empty() {
-		let job = text_label::job(entry.label.clone(), style.text_style.font_id.clone(), style.text_style.color);
+		let job = text_label::job(crate::i18n::tr_ui(ui.ctx(), &entry.label).to_string(), style.text_style.font_id.clone(), style.text_style.color);
 		let size = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job.clone())).size();
 		let label = Atom::from(WidgetText::LayoutJob(Arc::new(job))).atom_size(vec2(size.x.ceil(), size.y));
 		container.push_right(label.atom_shrink(true).atom_align(Align2::LEFT_CENTER));

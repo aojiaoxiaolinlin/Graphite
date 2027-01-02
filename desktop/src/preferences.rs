@@ -1,3 +1,5 @@
+#[cfg(feature = "ui_egui")]
+use graphite_desktop_ui_types::CanvasBackground;
 use graphite_desktop_wrapper::messages::Preferences;
 use wgpu::PresentMode;
 
@@ -49,6 +51,23 @@ fn file_path() -> std::path::PathBuf {
 
 fn locale_file_path() -> std::path::PathBuf {
 	crate::dirs::app_data_dir().join(crate::consts::APP_LOCALE_FILE_NAME)
+}
+
+#[cfg(feature = "ui_egui")]
+pub(crate) fn read_canvas_background() -> CanvasBackground {
+	std::fs::read_to_string(crate::dirs::app_data_dir().join("canvas-background.ron"))
+		.ok()
+		.and_then(|data| ron::from_str(&data).ok())
+		.unwrap_or_default()
+}
+
+#[cfg(feature = "ui_egui")]
+pub(crate) fn write_canvas_background(background: CanvasBackground) {
+	let path = crate::dirs::app_data_dir().join("canvas-background.ron");
+	let data = ron::to_string(&background).expect("unit enum is serializable");
+	if let Err(error) = std::fs::write(path, data) {
+		tracing::error!("Failed to save canvas background: {error}");
+	}
 }
 
 pub(crate) fn read_locale() -> String {

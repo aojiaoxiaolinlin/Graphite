@@ -151,6 +151,7 @@ pub enum UiCommand {
 	Resized { width: u32, height: u32 },
 	ScaleChanged(f64),
 	SetLocale(i18n::Locale),
+	SetCanvasBackground(graphite_desktop_ui_types::CanvasBackground),
 	UpdateAiWorkbench(AiWorkbenchSnapshot),
 	Refresh,
 	Message(Vec<FrontendMessage>),
@@ -222,6 +223,7 @@ pub enum UiEvent {
 	ImeArea(Option<WindowArea>),
 	/// Runtime UI locale changed by the user.
 	LocaleChanged(i18n::Locale),
+	CanvasBackgroundChanged(graphite_desktop_ui_types::CanvasBackground),
 	PreviewScene {
 		document_id: graphite_editor::messages::prelude::DocumentId,
 		revision: String,

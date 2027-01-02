@@ -115,8 +115,9 @@ pub(crate) fn override_dialog(ui: &mut Ui, cx: &mut Cx) {
 		controls::style_controls(ui);
 		ui.set_max_width(260.);
 		ui.strong(tr("symbols.only_instance"));
-		let ids = draft.path.instance_path.iter().map(|id| format!("#{}", id.0)).collect::<Vec<_>>().join(" / ");
-		ui.colored_label(tokens::INSTANCE_OVERRIDE, ids);
+		let names = draft.path.instance_path.iter().map(|&id| super::instance_name(panel, id)).collect::<Vec<_>>().join(" / ");
+		ui.colored_label(tokens::INSTANCE_OVERRIDE, names)
+			.on_hover_text(draft.path.instance_path.iter().map(|id| format!("#{}", id.0)).collect::<Vec<_>>().join(" / "));
 		ui.horizontal(|ui| match &mut draft.edit {
 			InstanceEdit::Opacity(value) => {
 				let label = ui.label(tr("symbols.opacity"));

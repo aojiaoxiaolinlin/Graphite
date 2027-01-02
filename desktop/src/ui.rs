@@ -33,6 +33,8 @@ pub(crate) enum UiCommand {
 	Resized { width: u32, height: u32 },
 	ScaleChanged(f64),
 	SetLocale(String),
+	#[cfg(feature = "ui_egui")]
+	SetCanvasBackground(graphite_desktop_ui_types::CanvasBackground),
 	UpdateAiWorkbench(AiWorkbenchSnapshot),
 	Refresh,
 	Message(Vec<FrontendMessage>),
@@ -60,6 +62,8 @@ pub(crate) enum UiEvent {
 	/// Runtime UI locale changed by the user (`"en-US"` or `"zh-CN"`).
 	#[cfg_attr(not(feature = "ui_egui"), allow(dead_code))]
 	LocaleChanged(String),
+	#[cfg(feature = "ui_egui")]
+	CanvasBackgroundChanged(graphite_desktop_ui_types::CanvasBackground),
 	#[cfg_attr(not(feature = "ui_egui"), allow(dead_code))]
 	AiWorkbenchAction(AiWorkbenchAction),
 	Message(DesktopWrapperMessage),

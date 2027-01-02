@@ -28,7 +28,9 @@ fn instance_status(panel: &AnimationPanelState, path: &[InstanceId], locale: Loc
 	let root = instance(panel, root_id)?;
 	let label = translate(locale, "workbench.override");
 	if let Some(binding) = root.offset_overrides.iter().find(|binding| binding.path == relative_path) {
-		return Some((format!("{label} · {} tick", binding.offset), tokens::INSTANCE_OVERRIDE));
+		let frames = f64::from(binding.offset) / f64::from(panel.timebase.ticks_per_frame());
+		let frames = format!("{frames:.2}");
+		return Some((format!("{label} · F{}", frames.trim_end_matches('0').trim_end_matches('.')), tokens::INSTANCE_OVERRIDE));
 	}
 	let current = instance(panel, *path.last()?)?;
 	if !current.parameter_overrides.is_empty() || current.opacity.is_some() {
@@ -104,25 +106,17 @@ fn breadcrumb(ui: &mut Ui, commands: &mut Vec<Message>, panel: &AnimationPanelSt
 			.iter()
 			.find(|d| d.definition_id == edit.definition_id)
 			.map_or(translate(locale, "symbols.symbol_fallback"), |d| d.name.as_str());
-		symbols::symbol_menu(&crumb(ui, name, Crumb::Current), commands, panel, edit);
+		let definition = crumb(ui, name, Crumb::Current).on_hover_text(format!("#{}", edit.definition_id.0));
+		symbols::symbol_menu(&definition, commands, panel, edit);
 	}
 	for (index, &id) in edit.instance_path.iter().enumerate() {
 		let Some(entry) = instance(panel, id) else { return };
 		if index > 0 {
 			ui.colored_label(tokens::TEXT_MUTED, "/");
 		}
-		// Root placements and identically named siblings need a stable discriminator.
-		let repeated = panel
-			.instances
-			.iter()
-			.any(|other| other.instance_id != id && other.parent_definition_id == entry.parent_definition_id && other.definition_name == entry.definition_name);
-		let name = if index == 0 || repeated {
-			format!("{} #{}", entry.definition_name, id.0)
-		} else {
-			entry.definition_name.clone()
-		};
+		let name = symbols::instance_name(panel, id);
 		let current = index + 1 == edit.instance_path.len();
-		let part = crumb(ui, &name, if current { Crumb::Current } else { Crumb::Ancestor });
+		let part = crumb(ui, &name, if current { Crumb::Current } else { Crumb::Ancestor }).on_hover_text(format!("#{}", id.0));
 		let path = SymbolEditPath {
 			definition_id: entry.definition_id,
 			instance_path: edit.instance_path[..=index].to_vec(),
@@ -169,6 +163,11 @@ fn breadcrumb(ui: &mut Ui, commands: &mut Vec<Message>, panel: &AnimationPanelSt
 	}
 	let indicator = crumb(ui, &status, Crumb::Status(color));
 	symbols::symbol_menu(&indicator, commands, panel, edit);
+	if let Some((&root, path)) = edit.instance_path.split_first()
+		&& let Some(binding) = instance(panel, root).and_then(|entry| entry.offset_overrides.iter().find(|binding| binding.path == path))
+	{
+		indicator.on_hover_text(format!("{} tick", binding.offset));
+	}
 	symbols::restore_button(ui, commands, panel, edit);
 }
 

@@ -33,6 +33,7 @@ pub(crate) struct Stores {
 	pub portfolio: portfolio::PortfolioStore,
 	pub tooltip: tooltip::TooltipStore,
 	pub i18n: crate::i18n::I18nState,
+	pub canvas_background: graphite_desktop_ui_types::CanvasBackground,
 
 	/// Counts the layout updates, so what's derived from a layout can be kept until it may have changed.
 	pub layout_generation: u64,

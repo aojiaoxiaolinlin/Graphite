@@ -31,18 +31,36 @@ pub(super) struct LayerListingInfo {
 }
 
 pub(super) fn rebuild_layer_hierarchy(state: &mut LayersState, cx: &Cx, styles: &Styles) {
-	let generation = cx.stores.portfolio.layer_structure_generation;
-	if state.layers_built_from == Some(generation) {
+	let portfolio = &cx.stores.portfolio;
+	let generation = portfolio.layer_structure_generation;
+	let doc = portfolio.documents.get(portfolio.active_document_index).map(|document| document.id);
+	if state.source_document != doc.map(|id| id.0) {
+		state.sources_expanded = false;
+		state.source_document = doc.map(|id| id.0);
+	} else if state.layers_built_from == Some(generation) {
 		return;
 	}
 	state.layers_built_from = Some(generation);
+	let sources: HashSet<_> = doc
+		.and_then(|id| portfolio.animation_panels.get(&id))
+		.into_iter()
+		.flat_map(|panel| &panel.definitions)
+		.filter_map(|def| def.layer_id.map(NodeId))
+		.collect();
 
-	fn recurse(layers: &mut Vec<LayerListingInfo>, styles: &Styles, children: &[LayerStructureEntry], parent_path: &[NodeId], parents_visible: bool, parents_unlocked: bool) {
+	fn recurse(state: &mut LayersState, styles: &Styles, sources: &HashSet<NodeId>, children: &[LayerStructureEntry], parent_path: &[NodeId], parents_visible: bool, parents_unlocked: bool) {
 		for (index, item) in children.iter().enumerate() {
+			// Keep the original sibling indices for drag and drop, even when a source subtree is folded.
+			if !item.visible && sources.contains(&item.layer_id) {
+				state.source_count += 1;
+				if !state.sources_expanded {
+					continue;
+				}
+			}
 			let tree_path = [parent_path, &[item.layer_id]].concat();
-			let top = layers.last().map_or(0., |listing| listing.top + listing.height);
+			let top = state.layers.last().map_or(0., |listing| listing.top + listing.height);
 
-			layers.push(LayerListingInfo {
+			state.layers.push(LayerListingInfo {
 				id: item.layer_id,
 				folder_index: index,
 				depth: tree_path.len(),
@@ -58,12 +76,14 @@ pub(super) fn rebuild_layer_hierarchy(state: &mut LayersState, cx: &Cx, styles: 
 				height: styles.layer.height() + item.chain_rows as f32 * styles.chain_node.height(),
 			});
 
-			recurse(layers, styles, &item.children, &tree_path, parents_visible && item.visible, parents_unlocked && item.unlocked);
+			recurse(state, styles, sources, &item.children, &tree_path, parents_visible && item.visible, parents_unlocked && item.unlocked);
 		}
 	}
 
 	state.layers.clear();
-	recurse(&mut state.layers, styles, &cx.stores.portfolio.layer_structure, &[], true, true);
+	state.source_count = 0;
+	state.root_count = portfolio.layer_structure.len();
+	recurse(state, styles, &sources, &portfolio.layer_structure, &[], true, true);
 	state.list_height = state.layers.last().map_or(0., |listing| listing.top + listing.height);
 }
 

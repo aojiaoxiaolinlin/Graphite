@@ -101,12 +101,12 @@ fn container<'a>(icon: Option<&str>, label: Atom<'a>, style: &DropdownInputStyle
 	container
 }
 
-fn label_job(label: &str, style: &AtomLayoutStyle) -> LayoutJob {
-	text_label::job(label.to_string(), style.text_style.font_id.clone(), style.text_style.color)
+fn label_job(ui: &Ui, label: &str, style: &AtomLayoutStyle) -> LayoutJob {
+	text_label::job(crate::i18n::tr_ui(ui.ctx(), label).to_string(), style.text_style.font_id.clone(), style.text_style.color)
 }
 
 fn natural_label<'a>(ui: &Ui, label: &str, style: &AtomLayoutStyle) -> Atom<'a> {
-	let job = label_job(label, style);
+	let job = label_job(ui, label, style);
 	let size = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job.clone())).size();
 	Atom::from(WidgetText::LayoutJob(Arc::new(job))).atom_size(vec2(size.x.ceil(), size.y))
 }
@@ -120,7 +120,7 @@ fn label_slot<'a>() -> Atom<'a> {
 }
 
 fn paint_label(ui: &Ui, rect: Rect, label: &str, style: &AtomLayoutStyle) {
-	let text = Atom::from(WidgetText::LayoutJob(Arc::new(label_job(label, style)))).atom_shrink(true);
+	let text = Atom::from(WidgetText::LayoutJob(Arc::new(label_job(ui, label, style)))).atom_shrink(true);
 	let line = ContainerAtom::new(text)
 		.gap(0.)
 		.align2(Align2::LEFT_CENTER)

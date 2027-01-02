@@ -16,6 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CHILD_DEPTH: usize = 8;
 
+fn default_looping() -> bool {
+	true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SkinRequest {
 	Weights(AttachmentRef),
@@ -40,6 +44,8 @@ pub struct AnimationPanelState {
 	#[serde(default)]
 	pub document_revision: String,
 	pub playing: bool,
+	#[serde(default = "default_looping")]
+	pub looping: bool,
 	/// Request key and definition-to-viewport matrix, returned only to a rest tool.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[cfg_attr(feature = "wasm", tsify(type = "unknown"))]
@@ -373,6 +379,9 @@ pub struct SymbolDefinitionEntry {
 #[serde(rename_all = "camelCase")]
 pub struct SymbolInstanceEntry {
 	pub instance_id: InstanceId,
+	/// Optional scene-layer alias, populated by the editor when a placement has its own name.
+	#[serde(default, skip_serializing_if = "String::is_empty")]
+	pub alias: String,
 	pub definition_id: DefinitionId,
 	pub definition_name: String,
 	pub parent_definition_id: Option<DefinitionId>,
@@ -606,6 +615,7 @@ impl AnimationPanelState {
 			.iter()
 			.map(|(&instance_id, inst)| SymbolInstanceEntry {
 				instance_id,
+				alias: String::new(),
 				definition_id: inst.definition_id,
 				definition_name: animation
 					.definitions
@@ -648,6 +658,7 @@ impl AnimationPanelState {
 			document_id,
 			document_revision,
 			playing,
+			looping: default_looping(),
 			rig_canvas: None,
 			skin_canvas: None,
 			timebase: animation.timebase,
@@ -699,7 +710,7 @@ fn build_clip_detail(animation: &Animation, clip_id: ClipId, clip: &Clip, root_o
 	}
 }
 
-fn property_short_name(property: Property) -> &'static str {
+pub fn property_short_name(property: Property) -> &'static str {
 	match property {
 		Property::X => "x",
 		Property::Y => "y",

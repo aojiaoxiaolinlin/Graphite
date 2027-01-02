@@ -27,7 +27,7 @@ const ROW_HEIGHT: f32 = tokens::ROW_HEIGHT;
 const CHILD_RULER_HEIGHT: f32 = tokens::SUB_RULER_HEIGHT;
 const HEADER_WIDTH: f32 = 220.;
 const MIN_TIMELINE_WIDTH: f32 = 120.;
-const PLAYHEAD_COLOR: Color32 = tokens::PLAYHEAD;
+const PLAYHEAD_COLOR: Color32 = Color32::from_rgb(255, 88, 84);
 const CHILD_PLAYHEAD_COLOR: Color32 = tokens::CHILD_PLAYHEAD;
 const EXPOSURE_FILL: Color32 = tokens::EXPOSURE_FILL;
 const EXPOSURE_ACTIVE_FILL: Color32 = tokens::EXPOSURE_ACTIVE;
@@ -296,6 +296,9 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 			let origin = ui.cursor().min;
 			let width = ui.max_rect().width();
 			let row_layout = TrackLayout::new(Rect::from_min_size(origin, vec2(width, ROW_HEIGHT)), clip.duration, ticks_per_frame);
+			// Register the grid underneath the track widgets so handles and menu targets win hit-testing.
+			let grid = ui.interact(row_layout.lane(tracks_rect), id.with("scrub-grid"), Sense::click_and_drag());
+			scrub(&grid, cx, &row_layout, current_tick);
 			let mut y = origin.y;
 			if state.scroll_to_selection && !matches!(state.selection, Some(TrackSelection::Child { .. })) {
 				ui.scroll_to_rect(Rect::from_min_size(origin, vec2(width, ROW_HEIGHT)), Some(egui::Align::Min));
@@ -365,6 +368,11 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 				}
 			}
 
+			if y < tracks_rect.bottom() {
+				let tail = tracks_rect.with_min_y(y.max(tracks_rect.top()));
+				row_layout.grid(ui, tail);
+				playhead(ui, &row_layout, tail, Some(current_tick as f64), false);
+			}
 			ui.expand_to_include_rect(Rect::from_min_max(origin, pos2(origin.x + width, y)));
 			row_layout
 		},
@@ -372,7 +380,7 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx, id: Id) {
 	// Use the actual scroll client width, including when expanded channels add a scrollbar.
 	show_ruler(ui, cx, id.with("ruler"), ruler_rect, &tracks.inner, current_tick, clip, &panel);
 	let bar_rect = Rect::from_min_max(pos2(content_rect.min.x, tracks_rect.max.y), content_rect.max);
-	show_exposure_editor_bar(ui, cx, id.with("exposure_bar"), bar_rect, clip, current_tick, view.timebase, ticks_per_frame, &mut state);
+	show_exposure_editor_bar(ui, cx, id.with("exposure_bar"), bar_rect, &panel, clip, current_tick, &mut state);
 
 	ui.data_mut(|data| data.insert_temp(id, (pass, state)));
 	#[cfg(feature = "interaction-bench")]
@@ -443,21 +451,22 @@ fn show_toolbar(
 				});
 			}
 		}
+		let mode_hint = if panel.looping { "timeline.loop_on" } else { "timeline.loop_off" };
+		if controls::compact_button(ui, tr("timeline.loop"), panel.looping).on_hover_text(tr(mode_hint)).clicked() {
+			cx.commands.push(AnimationMessage::SetLooping { looping: !panel.looping }.into());
+		}
 		ui.separator();
 		authoring::menu(ui, panel, current_tick, state);
 		let duration = panel.active_clip.as_ref().map_or(current_tick, |clip| u64::from(clip.duration));
 		let fps = view.timebase.fps();
 		let fps_text = if fps.q == 1 { format!("{} fps", fps.p) } else { format!("{}/{} fps", fps.p, fps.q) };
-		controls::readout(ui, &format!("F{current_frame}"), &format!("F{}", duration / step), tokens::FONT_EMPHASIS, tokens::PLAYHEAD).on_hover_text(format!("{current_tick} tick · {fps_text}"));
-		if ui.available_width() > 180. {
-			ui.add_space(tokens::SPACE_MD);
-			controls::readout(ui, &format!("{current_tick} tick"), &format!("{duration} tick"), tokens::FONT_MD, tokens::TEXT_SECONDARY);
-		}
+		let precision = format!("{current_tick} / {duration} tick · {fps_text}");
+		controls::readout(ui, &format!("F{current_frame}"), &format!("F{}", duration / step), tokens::FONT_EMPHASIS, tokens::PLAYHEAD).on_hover_text(&precision);
 		let required = 245. + if panel.clips.len() > 1 { 120. } else { 0. } + if panel.editing.is_some() { 100. } else { 0. };
 		// FPS is also available on the frame tooltip. Keep exports one click away when possible.
-		if ui.available_width() > required + 125. {
-			ui.add_space(tokens::SPACE_MD);
-			controls::readout(ui, &fps_text, &fps_text, tokens::FONT_MD, tokens::TEXT_MUTED);
+		if ui.available_width() > 175. {
+			ui.label("/");
+			controls::readout(ui, &fps_text, &fps_text, tokens::FONT_MD, tokens::TEXT_SECONDARY).on_hover_text(precision);
 		}
 		if ui.available_width() > 130.
 			&& controls::icon_button(ui, Icon::Onion, tr("workbench.onion"), view.options.onion_skin.enabled)
@@ -725,26 +734,9 @@ fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout
 	if *crate::benchmark::ENABLED {
 		*crate::benchmark::RULER.lock().unwrap() = Some(lane_rect);
 	}
-	let response = ui.interact(lane_rect, id, Sense::click_and_drag());
-	if response.drag_started() {
-		cx.commands.push(AnimationMessage::SetScrubbing { scrubbing: true }.into());
-	}
-	if (response.clicked() || response.dragged())
-		&& let Some(pointer) = response.interact_pointer_pos()
-	{
-		let snap = !ui.input(|i| i.modifiers.shift);
-		let next_tick = layout.tick_for_x(pointer.x, snap);
-		if next_tick != current_tick {
-			#[cfg(feature = "interaction-bench")]
-			crate::benchmark::record("scrub", next_tick);
-			cx.commands.push(AnimationMessage::SetTick { tick: next_tick }.into());
-		}
-	}
-	if response.drag_stopped() {
-		cx.commands.push(AnimationMessage::SetScrubbing { scrubbing: false }.into());
-	}
-
-	response.on_hover_text(i18n::tr_key(ui.ctx(), "timeline.scrub"));
+	let response = ui.interact(lane_rect.expand2(vec2(tokens::SPACE_SM, 0.)), id, Sense::click_and_drag());
+	scrub(&response, cx, layout, current_tick);
+	response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(i18n::tr_key(ui.ctx(), "timeline.scrub"));
 	draw_frame_ticks(ui, lane_rect, layout, Some(current_tick as f64), false);
 	for marker in &clip.markers {
 		let x = layout.x_for_tick(u64::from(marker.time));
@@ -753,6 +745,46 @@ fn show_ruler(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, layout: &TrackLayout
 			ui.painter()
 				.add(egui::Shape::convex_polygon(vec![pos2(x, y), pos2(x - 4., y - 6.), pos2(x + 4., y - 6.)], MARKER_COLOR, Stroke::NONE));
 		}
+	}
+}
+
+fn scrub(response: &egui::Response, cx: &mut Cx, layout: &TrackLayout, current_tick: u64) {
+	let primary = egui::PointerButton::Primary;
+	if response.drag_started_by(primary) {
+		cx.commands.push(AnimationMessage::SetScrubbing { scrubbing: true }.into());
+	}
+	// egui can give the grid a potential drag underneath a click-only widget.
+	// Leave that widget's press alone until the gesture becomes a real drag.
+	let pressed = (response.is_pointer_button_down_on() || response.clicked())
+		&& response.ctx.input(|i| i.pointer.primary_pressed())
+		&& response
+			.ctx
+			.interaction_snapshot(|state| state.hovered.clone())
+			.iter()
+			.all(|&id| id == response.id || !response.ctx.read_response(id).is_some_and(|other| other.sense.senses_click()));
+	let last_tick = response.id.with("scrub-tick");
+	if (pressed || response.dragged_by(primary) || response.drag_stopped_by(primary))
+		&& let Some(pointer) = response.interact_pointer_pos()
+	{
+		let snap = !response.ctx.input(|i| i.modifiers.shift);
+		let next_tick = layout.tick_for_x(pointer.x, snap);
+		// The editor's playhead update may arrive several pointer events later.
+		let previous = response.ctx.data_mut(|data| {
+			let previous = data.get_temp::<u64>(last_tick);
+			data.insert_temp(last_tick, next_tick);
+			previous
+		});
+		if next_tick != previous.unwrap_or(current_tick) {
+			#[cfg(feature = "interaction-bench")]
+			crate::benchmark::record("scrub", next_tick);
+			cx.commands.push(AnimationMessage::SetTick { tick: next_tick }.into());
+		}
+	}
+	if response.clicked() || response.drag_stopped() {
+		response.ctx.data_mut(|data| data.remove::<u64>(last_tick));
+	}
+	if response.drag_stopped() {
+		cx.commands.push(AnimationMessage::SetScrubbing { scrubbing: false }.into());
 	}
 }
 
@@ -768,7 +800,8 @@ fn draw_frame_ticks(ui: &Ui, lane: Rect, layout: &TrackLayout, tick: Option<f64>
 		let width = (text.size().x + 10.).max(24.).min(lane.width());
 		let x = layout.x_for_time(tick);
 		let left = (x - width * 0.5).max(lane.left()).min(lane.right() - width);
-		let rect = Rect::from_min_size(pos2(left, lane.top() + 1.), vec2(width, lane.height() - 2.));
+		let tip = if nested { 0. } else { 6. };
+		let rect = Rect::from_min_size(pos2(left, lane.top() + 1.), vec2(width, lane.height() - 2. - tip));
 		(rect, text, x)
 	});
 	// Limit even the minor marks to visible resolution on very long clips.
@@ -789,6 +822,12 @@ fn draw_frame_ticks(ui: &Ui, lane: Rect, layout: &TrackLayout, tick: Option<f64>
 	if let Some((rect, text, x)) = head {
 		ui.painter().vline(x, lane.y_range(), Stroke::new(1.5, color));
 		ui.painter().rect_filled(rect, tokens::RADIUS_MD, color);
+		if !nested {
+			let y = rect.bottom() - 1.;
+			let base = rect.center().x;
+			ui.painter()
+				.add(egui::Shape::convex_polygon(vec![pos2(base - 7., y), pos2(base + 7., y), pos2(x, lane.bottom())], color, Stroke::NONE));
+		}
 		ui.painter().galley(rect.center() - text.size() * 0.5, text, tokens::SURFACE_WINDOW);
 	}
 }
@@ -937,15 +976,16 @@ fn draw_child_subtree(
 		(Icon::Symbol, tokens::SHARED, "workbench.shared")
 	};
 	let status = i18n::tr_key(ui.ctx(), key);
-	track_header(ui, header, depth, icon, &child.definition_name, color, Some(expanded), Some(status));
-	let label = format!("{} #{} · {status}", child.definition_name, child.instance_id.0);
+	let name = super::symbols::instance_name(panel, child.instance_id);
+	track_header(ui, header, depth, icon, &name, color, Some(expanded), Some(status));
+	let label = format!("{name} · {status}");
 	resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, expanded, &label));
 	let start = parent_layout.x_for_tick(u64::from(child.start));
 	let end = parent_layout.x_for_tick(u64::from(child.end.unwrap_or(parent_layout.duration)));
 	let bar = Rect::from_min_max(pos2(start, rect.top() + 3.), pos2(end, rect.bottom() - 3.));
 	ui.painter().rect_filled(bar, tokens::RADIUS_SM, CHILD_BAR_FILL);
 	ui.painter().rect_stroke(bar, tokens::RADIUS_SM, Stroke::new(1., color), StrokeKind::Inside);
-	let time = local.map_or_else(|| i18n::tr_key(ui.ctx(), "timeline.inactive").into(), |lt| format!("F{} · {} tick", lt.frame, lt.tick as u64));
+	let time = local.map_or_else(|| i18n::tr_key(ui.ctx(), "timeline.inactive").into(), |lt| format!("F{}", lt.frame));
 	let bar_text = format!("{}  /  {time}", child.clip_name);
 	let mut caption = bar.shrink2(vec2(tokens::SPACE_SM, 0.));
 	if let Some(tick) = parent_tick {
@@ -958,7 +998,9 @@ fn draw_child_subtree(
 	fitted_text(ui, caption, &bar_text, tokens::numerals(tokens::FONT_SM), tokens::TEXT_PRIMARY);
 	playhead(ui, parent_layout, rect, parent_tick, depth > 0);
 	let hint = format!(
-		"{label} · {bar_text} · {} {} tick",
+		"{label} #{} · {bar_text} · {} · {} {} tick",
+		child.instance_id.0,
+		local.map_or_else(|| "–".into(), |lt| format!("{} tick", lt.tick as u64)),
 		i18n::tr_key(ui.ctx(), "symbols.offset"),
 		child.override_offset.unwrap_or(child.offset)
 	);
@@ -1049,7 +1091,9 @@ fn draw_child_subtree(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show_exposure_editor_bar(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, clip: &ClipPanelDetail, root_tick: u64, timebase: Timebase, ticks_per_frame: u32, state: &mut TimelineUiState) {
+fn show_exposure_editor_bar(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, panel: &AnimationPanelState, clip: &ClipPanelDetail, root_tick: u64, state: &mut TimelineUiState) {
+	let timebase = panel.timebase;
+	let ticks_per_frame = timebase.ticks_per_frame();
 	controls::panel_toolbar(ui, id, rect, true, |ui| {
 		ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
 		let Some((target_clip_id, clip_duration, slot_local_tick, slot)) = state.selection.as_ref().and_then(|s| s.slot_at(clip, root_tick, timebase)) else {
@@ -1058,13 +1102,16 @@ fn show_exposure_editor_bar(ui: &mut Ui, cx: &mut Cx, id: Id, rect: Rect, clip: 
 				&& let Some(child) = child_track(clip, path)
 			{
 				ui.separator();
-				ui.add(egui::Label::new(format!("{} #{} · {}", child.definition_name, child.instance_id.0, child.clip_name)).truncate());
+				let name = super::symbols::instance_name(panel, child.instance_id);
+				ui.add(egui::Label::new(format!("{name} · {}", child.clip_name)).truncate())
+					.on_hover_text(format!("#{}", child.instance_id.0));
 			}
 			if let Some(TrackSelection::Curve { clip_id, target, .. }) = &state.selection
 				&& let Some((_, curve)) = clip.find_curve(*clip_id, target)
 			{
 				ui.separator();
-				ui.add(egui::Label::new(egui::RichText::new(&curve.label).color(tokens::CURVE_STROKE)).truncate());
+				let name = curve_editor::display_label(cx, panel.document_id, curve);
+				ui.add(egui::Label::new(egui::RichText::new(name).color(tokens::CURVE_STROKE)).truncate()).on_hover_text(&curve.label);
 			}
 			return;
 		};
@@ -1491,6 +1538,67 @@ mod tests {
 	}
 
 	#[test]
+	fn loop_switch_and_grid_presses_seek_without_starting_curve_edits() {
+		let mut h = harness();
+		h.get_by_label("Loop").click();
+		h.run();
+		assert!(h.state().commands.contains(&AnimationMessage::SetLooping { looping: false }.into()));
+		h.get_by_role_and_label(egui::Role::Button, "arm.rotation").click();
+		h.run();
+		let layout = TrackLayout::new(PANEL, 24_000, 1_000);
+		let rows = TOOLBAR_HEIGHT + RULER_HEIGHT;
+		let graph = rows + ROW_HEIGHT * 4. + tokens::SECTION_HEADER_HEIGHT + tokens::CURVE_CONTROL_HEIGHT;
+		for (start, y) in [(12_000, TOOLBAR_HEIGHT + 4.), (5_000, rows + 8.), (12_000, rows + ROW_HEIGHT * 1.5), (5_000, graph + 15.)] {
+			h.state_mut().commands.clear();
+			let from = pos2(layout.x_for_tick(start), y);
+			let to = pos2(layout.x_for_tick(17_000), graph + 45.);
+			h.hover_at(from);
+			h.drag_at(from);
+			h.step();
+			if start != 12_000 {
+				assert!(h.state().commands.contains(&AnimationMessage::SetTick { tick: start }.into()), "press {from:?}");
+			}
+			h.hover_at(to);
+			h.step();
+			h.drop_at(to);
+			h.step();
+			let messages = &h.state().commands;
+			assert!(messages.contains(&AnimationMessage::SetTick { tick: 17_000 }.into()), "drag {from:?}: {messages:?}");
+			assert!(messages.contains(&AnimationMessage::SetScrubbing { scrubbing: false }.into()));
+			assert!(!messages.iter().any(|m| matches!(m, Message::Animation(AnimationMessage::CurveEdit { .. }))));
+		}
+		h.state_mut().commands.clear();
+		click_at(&mut h, pos2(layout.x_for_tick(8000), graph + 20.));
+		assert_eq!(h.state().commands, [Message::from(AnimationMessage::SetTick { tick: 8000 })]);
+		h.state_mut().commands.clear();
+		click_at(&mut h, pos2(layout.x_for_tick(13_000), rows + ROW_HEIGHT * 1.5));
+		assert_eq!(h.state().commands, [Message::from(AnimationMessage::SetTick { tick: 12_000 })]);
+	}
+
+	#[test]
+	fn placement_and_curve_labels_use_aliases_or_stable_numbers_even_for_long_ids() {
+		let mut host = swing_host();
+		let panel = host.stores.portfolio.animation_panels.get_mut(&DocumentId(1)).unwrap();
+		let id = InstanceId(8_231_446_277_884_680_133);
+		let first = InstanceId(id.0 - 1);
+		panel.instances[0].instance_id = id;
+		panel.instances[1].instance_id = first;
+		assert_eq!(super::super::symbols::instance_name(panel, first), "character 1");
+		assert_eq!(super::super::symbols::instance_name(panel, id), "character 2");
+		panel.instances[0].alias = "主角".into();
+		panel.instances.reverse();
+		assert_eq!(super::super::symbols::instance_name(panel, id), "主角");
+		let mut curve = panel.active_clip.as_ref().unwrap().curves[0].clone();
+		curve.target = Target::Parameter { instance: id, name: "wind".into() };
+		curve.label = format!("character#{}.wind", id.0);
+		let cx = Cx {
+			stores: &mut host.stores,
+			commands: &mut host.commands,
+		};
+		assert_eq!(curve_editor::display_label(&cx, DocumentId(1), &curve), "主角.wind");
+	}
+
+	#[test]
 	fn ruler_drag_emits_scrubbing_busy_boundaries() {
 		let mut h = harness();
 		h.step();
@@ -1555,8 +1663,9 @@ mod tests {
 					assert!(h.get_by_label(tr("timeline.curve_cubic_bezier")).rect().right() <= width);
 					if width >= 760. {
 						assert!(h.get_by_label(tr("timeline.export_sequence")).rect().right() <= width);
-						let tick = h.get_by_label("12000 tick").rect();
-						assert!(tick.left() > frame.right());
+						let fps = h.get_by_label("24 fps").rect();
+						assert!(fps.left() > frame.right());
+						assert!(h.query_by_label("12000 tick").is_none());
 					}
 					let mut bounds = Vec::new();
 					for clipped in &h.output().shapes {
@@ -1600,6 +1709,9 @@ mod tests {
 	fn exposure_click_selects_its_half_open_range_and_nested_redraw_uses_the_selected_path() {
 		let mut h = harness();
 		let panel = h.state_mut().stores.portfolio.animation_panels.get_mut(&DocumentId(1)).unwrap();
+		let mut glow = panel.instances.iter().find(|entry| entry.instance_id == InstanceId(40)).unwrap().clone();
+		glow.instance_id = InstanceId(41);
+		panel.instances.push(glow);
 		let sword = &mut panel.active_clip.as_mut().unwrap().children[0].children[0];
 		let mut repeated = sword.children[0].clone();
 		repeated.instance_id = InstanceId(41);
@@ -1620,7 +1732,7 @@ mod tests {
 				attachment: Some("smear".into())
 			}
 		})));
-		for label in ["hand #20 · Shared definition", "sword #30 · Shared definition", "glow #41 · Instance override", "light · lit"] {
+		for label in ["hand 1 · Shared definition", "sword 1 · Shared definition", "glow 2 · Instance override", "light · lit"] {
 			h.get_by_label(label).click();
 			h.run();
 		}
@@ -1652,11 +1764,18 @@ mod tests {
 		let transform = curve_editor::CurveGraphTransform::new(graph, layout, (-1.3, 1.3));
 		let start = transform.pos_for(0., -1.);
 		let target = transform.pos_for(12_300., 0.);
+		h.state_mut().commands.clear();
 		h.hover_at(start);
 		h.drag_at(start);
 		h.step();
 		h.hover_at(target);
 		h.step();
+		assert!(
+			!h.state()
+				.commands
+				.iter()
+				.any(|m| matches!(m, Message::Animation(AnimationMessage::SetTick { .. } | AnimationMessage::SetScrubbing { .. })))
+		);
 		assert!(h.state().commands.iter().any(|msg|matches!(msg,Message::Animation(AnimationMessage::CurveEdit{message: CurveEditorMessage::Preview(preview)}) if matches!(preview.operation,CurveEditOperation::MoveKeyframe{key_index:0,tick:12000,..}))));
 		h.state_mut().commands.clear();
 		h.key_press(egui::Key::Escape);
@@ -1800,13 +1919,13 @@ mod tests {
 						})]
 					);
 				}
-				let hand = format!("hand #20 · {}", tr("workbench.shared"));
+				let hand = format!("hand 1 · {}", tr("workbench.shared"));
 				for key in ["timeline.expand", "timeline.collapse"] {
 					h.get_by_label(&hand).click_secondary();
 					h.run();
 					h.get_by_label(tr(key)).click();
 					h.run();
-					assert_eq!(h.query_by_label(&format!("sword #30 · {}", tr("workbench.shared"))).is_some(), key == "timeline.expand");
+					assert_eq!(h.query_by_label(&format!("sword 1 · {}", tr("workbench.shared"))).is_some(), key == "timeline.expand");
 				}
 			}
 		}
@@ -1905,7 +2024,7 @@ mod tests {
 		h.step();
 		h.run();
 		h.get_by_label("light · lit");
-		h.get_by_label("glow #40 · glow");
+		h.get_by_label("glow 1 · glow");
 		assert!(h.state().commands.is_empty());
 	}
 }

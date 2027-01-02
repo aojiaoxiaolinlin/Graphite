@@ -10,6 +10,27 @@ pub use input::{
 
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
+/// A display preference, independent of the document's artwork and export settings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CanvasBackground {
+	#[default]
+	DarkChecker,
+	DarkStage,
+	MidGray,
+	Paper,
+}
+
+impl CanvasBackground {
+	pub const fn colors(self) -> [[u8; 3]; 2] {
+		match self {
+			Self::DarkChecker => [[0x2c, 0x30, 0x36], [0x34, 0x39, 0x40]],
+			Self::DarkStage => [[0x23, 0x26, 0x2b]; 2],
+			Self::MidGray => [[0x80; 3]; 2],
+			Self::Paper => [[0xfa, 0xf9, 0xf5]; 2],
+		}
+	}
+}
+
 /// A part of the window, in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowArea {

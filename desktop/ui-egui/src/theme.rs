@@ -57,7 +57,7 @@ pub(crate) mod tokens {
 	// Standard panel bar & row heights
 	pub(crate) const TOOLBAR_HEIGHT: f32 = 28.;
 	pub(crate) const SECTION_HEADER_HEIGHT: f32 = 22.;
-	pub(crate) const RULER_HEIGHT: f32 = 22.;
+	pub(crate) const RULER_HEIGHT: f32 = 30.;
 	pub(crate) const ROW_HEIGHT: f32 = 24.;
 	pub(crate) const LIST_ROW_HEIGHT: f32 = 26.;
 	pub(crate) const SUB_RULER_HEIGHT: f32 = 18.;

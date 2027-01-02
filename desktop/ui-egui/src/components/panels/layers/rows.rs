@@ -153,7 +153,11 @@ fn show_layer_row(ui: &mut Ui, cx: &mut Cx, state: &mut LayersState, row: &RowLa
 	if state.editing_at(index, EditingKind::Layer).is_some() {
 		show_name_input(ui, cx, state, &style, row.name, &entry.alias, &entry.implementation_name);
 	} else {
-		let text = if entry.alias.is_empty() { &entry.implementation_name } else { &entry.alias };
+		let text = if entry.alias.is_empty() {
+			crate::i18n::tr_ui(ui.ctx(), &entry.implementation_name)
+		} else {
+			&entry.alias
+		};
 		paint_name(ui, row.name, text, &style.layout.text_style);
 	}
 

@@ -88,7 +88,7 @@ fn rig_uses_selected_placement_and_revision_for_pose_commits() {
 		let tr = |key| translate(locale, key);
 		h.run();
 		h.check_accessibility();
-		h.get_by_label("#11").click();
+		h.get_by_label("character 2").click();
 		h.run();
 		h.get_by_label(tr("rig.hide")).click();
 		h.run();
@@ -197,7 +197,7 @@ fn export_preview_and_exact_step_use_the_desktop_requests() {
 		assert_eq!(svg.clip_name, "scene");
 		h.get_by_role_and_label(Role::ComboBox, tr("export.clip")).click();
 		h.run();
-		h.get_by_label("sword · sword #103").click();
+		h.get_by_label("sword · sword").click();
 		h.run();
 		assert!(matches!(h.state().commands.as_slice(),[Message::Animation(AnimationMessage::SetView {document_id:DOC,options})] if options.clip_id==Some(ClipId(103))));
 	}
@@ -271,7 +271,7 @@ fn a_single_unplaced_definition_exports_by_clip_id_and_multiple_require_a_scene(
 fn export_follows_the_placement_selected_for_rigging() {
 	let mut h = harness(DesktopWorkspace::Rigging, Locale::EnUs);
 	h.run();
-	h.get_by_label("#11").click();
+	h.get_by_label("character 2").click();
 	h.run();
 	h.state_mut().stores.portfolio.panel_layout.switch_desktop_workspace(DesktopWorkspace::Export).unwrap();
 	h.step();

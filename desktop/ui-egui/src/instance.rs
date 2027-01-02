@@ -98,6 +98,7 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 	let mut latest_kept_areas = None;
 	let mut latest_ime_area = None;
 	let mut latest_locale = editor.stores.i18n.locale();
+	let mut latest_background = editor.stores.canvas_background;
 
 	if events.send(UiEvent::Ready).is_err() {
 		return;
@@ -171,6 +172,11 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 						ui_repaint = true;
 					}
 				}
+				UiCommand::SetCanvasBackground(background) => {
+					editor.stores.canvas_background = background;
+					latest_background = background;
+					ui_repaint = true;
+				}
 				UiCommand::UpdateAiWorkbench(snapshot) => {
 					editor.stores.ai_workbench.update_snapshot(snapshot);
 					ui_repaint = true;
@@ -235,6 +241,14 @@ pub(crate) fn run(device: &wgpu::Device, queue: wgpu_sync::Queue, commands: &Rec
 			let output = ctx.run_ui(raw_input, |ui| editor.ui(ui));
 			#[cfg(feature = "interaction-bench")]
 			crate::benchmark::elapsed("layout", layout_start);
+			if latest_background != editor.stores.canvas_background {
+				latest_background = editor.stores.canvas_background;
+				if events.send(UiEvent::CanvasBackgroundChanged(latest_background)).is_err() {
+					return;
+				}
+				// The artwork hash stays the same when only its preview background changes.
+				editor.commands.push(graphite_editor::messages::prelude::NodeGraphMessage::ForceRunDocumentGraph.into());
+			}
 			let current_locale = editor.stores.i18n.locale();
 			if current_locale != latest_locale {
 				latest_locale = current_locale;

@@ -85,7 +85,7 @@ fn calculate_drag_index(state: &LayersState, frame: &ListFrame, client_y: f32) -
 	if state.end_rendered == state.layers.len() && list_bottom < client_y {
 		data.insert_parent_id = None;
 		data.insert_depth = 0;
-		data.insert_index = Some(state.layers.iter().filter(|listing| listing.depth == 1).count());
+		data.insert_index = Some(state.root_count);
 		data.marker_height = list_bottom - list_top;
 	}
 

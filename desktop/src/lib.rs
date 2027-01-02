@@ -128,6 +128,8 @@ pub fn start() -> ExitCode {
 					UiEvent::KeptAreas(areas) => scheduler.schedule(AppEvent::KeptAreasChange(areas)),
 					UiEvent::ImeArea(area) => scheduler.schedule(AppEvent::ImeAreaChange(area)),
 					UiEvent::LocaleChanged(locale) => scheduler.schedule(AppEvent::LocaleChanged(locale)),
+					#[cfg(feature = "ui_egui")]
+					UiEvent::CanvasBackgroundChanged(background) => scheduler.schedule(AppEvent::CanvasBackgroundChanged(background)),
 					UiEvent::AiWorkbenchAction(action) => scheduler.schedule(AppEvent::AiWorkbenchAction(action)),
 					UiEvent::Message(message) => scheduler.schedule(AppEvent::DesktopWrapperMessage(message)),
 					UiEvent::Crashed => scheduler.schedule(AppEvent::UiCrashed),
