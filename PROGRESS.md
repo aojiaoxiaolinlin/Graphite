@@ -1383,3 +1383,58 @@ cargo test --locked --profile fast-bench -p document-format --all-features
 `probe_driver.py` 是带 P8 检查的采样监测脚本。要复现交替对照，在两版桌面构建后分别将 `fast-bench` 的 `graphite.exe`、`graphite-mcp.exe` 复制到 `$bench\base-bin`、`$bench\clean-bin`。在修复版用 `python -B "$env:GRAPHITE_SWING_DIR\paired.py"` 替换上面的驱动调用。监测脚本按负载单独调用仓库驱动。手工跑一轮的等价命令为 `python -B tools/graphite-mcp/tests/egui_interaction_bench.py $scene --output "$bench\manual" --cases pen scrub mcp ai_pen ai_scrub`。附件中的 `stage_probe.py`、`stage_deep.py` 和 `stage_io.py` 只用于基线诊断，按顺序应用于完成画师计时的临时副本，每步重建并单独采集。
 
 仅复算附件中的两版数据时，在原始仓库根目录安装 psutil 后运行 `python -B "$env:GRAPHITE_SWING_DIR\analyze.py" $env:GRAPHITE_SWING_DIR r1 r2 r3`，将末尾参数改为 `c1 c2 c3` 可复算修复版。
+
+## 第十阶段
+
+### 2027-01-02 · 合入索引（PR #61–#65 · 护眼零门槛工作台 + 路线 A AI 画 SVG + 手绘补齐）
+
+第十阶段全部在 Windows 11 / RTX 4080 默认 `egui` 环境下推进，采用方案 A 常驻共享缓存与精准瘦身规范，全程严守 `animation-runtime/`、`animation-bevy/`、G2DA v1 格式与底层稳定 ID 边界。
+
+| PR | 合并提交 | AOJIAO | 交付 | 验收摘要 |
+| --- | --- | --- | --- | --- |
+| [#61](https://github.com/aojiaoxiaolinlin/Graphite/pull/61) | `dfa7fe141` | AOJIAO-64 | 路线 A AI 画 SVG 内核与 MCP 闭环：保留中文 `<g id>` / `<path id>` / `data-name` / `inkscape:label`，禁用外部 `image_href` 本地文件解析，落地 `Editor::import_svg` 与 `DocumentOp::ImportSvg`（乐观锁、幂等、`targetBounds` 对齐、单步撤销与动画绑皮诊断） | `graphite-editor` 1,345 项、`graphite-mcp` 9 项与 `e2e_mcp.py`（1.39 s）全绿零警告 |
+| [#62](https://github.com/aojiaoxiaolinlin/Graphite/pull/62) | `808ab1bd4` | AOJIAO-62 | 护眼暗灰棋盘默认画布与顶栏四档底色切换（导出透明零影响）、时间轴默认循环与全区点击拖帧/红线抓手、去 19 位内部 ID 与 `tick`、图层面板默认折叠「共享元件源稿」及全中文界面收口 | 默认 `egui` 六包 2,128 项全绿零警告，实窗 IPC 第 1–8 步与四档 GPU 回读通过 |
+| [#63](https://github.com/aojiaoxiaolinlin/Graphite/pull/63) | `0cbd06ba2` | AOJIAO-65 | 矢量手绘补齐：`vector-types` 小缺口自动闭合桥接与纯 Rust 胶囊轨迹矢量橡皮擦、`FillTool` 缺口闭合容差填色与 `FreehandTool` 矢量橡皮擦实时预览及单步撤销/重开编辑 | `vector-types` 342 项、`graphite-editor --lib` 1,347 项全绿零警告 |
+| [#64](https://github.com/aojiaoxiaolinlin/Graphite/pull/64) | `e20511f7d` | AOJIAO-63 | 可收起 4 步动画向导与画布中英文提示、「一键绑到骨骼」单步撤销事务、暗底高对比骨骼/IK 与动画区直拖 + Auto-Key 自动打帧（含无 Clip 自动建 24 帧片段）、38 部件内置「小骑士挥剑」示范工程与顶栏一键打开入口 | 默认 `egui` 2,137 项全绿零警告，小骑士 24 帧 876 轮廓对比 G2DA 最大误差 `0.00008551 px`、24 帧 SVG 逐字节一致，实窗 IPC 第 1–8 步 11.54 s |
+| [#65](https://github.com/aojiaoxiaolinlin/Graphite/pull/65) | `4fbe29302` | AOJIAO-67 | 桌面 AI 协作面板免命令行化（动态一键启停 MCP IPC、复制客户端 JSON 配置、粘贴导入 SVG）、`desktop/wrapper/src/mcp_ipc.rs` 接入实时 `import_svg`、SVG 候选卡片缩略图/诊断与一键转共享元件/设为当前曝光帧、补齐 10-B2 4 项中文词条 | 实窗 IPC 扩展至第 1–9 步通过，默认 `egui` 全量测试零警告 |
+
+### AOJIAO-66 · 第十阶段跨端集成验收与 Windows 绿色试玩包
+
+2027-01-02，从 `develop@4fbe29302` 切出 `feature/phase10-acceptance`。先补齐 `AOJIAO-67` 审出的安全微加固：在 [ai_workbench.rs](desktop/ui-egui/src/stores/ai_workbench.rs) 的 `rasterize_svg_thumbnail` 中替换 `&usvg::Resolvers::default()` 为显式禁用外部 `image_href` 字符串解析的 `usvg::Resolvers`（与 `editor` 的 `parse_imported_svg_raw` 保持一致），并新增单元测试 `rasterize_svg_thumbnail_ignores_external_image_href` 核验含不存在路径与真实本地 PNG 路径的 `<image href=...>` 均不会被读取或光栅化，矢量路径正常出图。
+
+#### 三工作区全量测试（Windows 11 · RTX 4080 · 默认 `egui`）
+
+按工作区、测试目标和用例去重统计，三工作区合计 **2,667 项通过，0 失败，0 编译警告**（`graphite-editor --lib` 保留既有 2 项忽略标记）。默认 `graphite-desktop` 依赖树含 `graphite-desktop-ui-egui`，CEF 包数为 **0**。
+
+| 工作区 / Crate | 通过数 | 重点核验 |
+| --- | ---: | --- |
+| `vector-types` | 342 | 拓扑切割、共享边界、小缺口自动闭合桥接、胶囊轨迹矢量橡皮擦 |
+| `document-format --all-features` | 115 | GDD 热日志合批写入、迁移与存储重开 |
+| `graphite-editor --lib` | 1,348 | `import_svg`、护眼底色、一键绑骨、Auto-Key、矢量手绘与动画事务（2 ignored） |
+| `graphite-animation-export` | 29 | 工程直出 G2DA v1、小骑士 24 帧、空白工程、序列导出与程序化烘焙 |
+| `graphite-mcp` | 9 | `import_svg`、动画协作协议与工作流 |
+| `graphite-desktop-wrapper` | 5 | 桌面 IPC 实时 `import_svg`、四工作区与消息转发 |
+| `graphite-desktop` | 57 | Windows 回环 IPC、动态启停监听、默认 egui 特性与主窗口 |
+| `graphite-desktop-ui-egui --lib` | 696 | 四步向导、AI SVG 面板、缩略图 `image_href` 安全单测、护眼底色与中英文 UI |
+| `graphite-desktop-ui-types` | 2 | AI 协作与桌面 UI 契约类型 |
+| `animation-runtime`（独立工作区） | 51 | `-D warnings` 全绿；锁定依赖树 **0 个 Bevy 包**；`steady_state_sample_into_performs_zero_heap_allocations_across_100_instances` 稳态 **0 堆分配 / 0 B**（含 1 项 doctest） |
+| `animation-bevy`（独立工作区） | 13 | `-D warnings` 全绿；挂点跟随、分层混合、跨圈事件、网格与姿势复用 |
+| **三工作区去重合计** | **2,667** | **0 失败，0 编译警告** |
+
+#### 跨端端到端与几何精度
+
+- **无头 MCP（`e2e_mcp.py`）**：全绿通过，耗时 **1.66 s**。
+- **Windows 实窗 IPC 第 1–9 步（`e2e_desktop_ipc.py`）**：全绿通过，耗时 **21.76 s**（含第 1–8 步并发保护、四工作区、中文持久化、IK/曲线与序列对照，以及第 9 步实窗 `import_svg` 幂等/版本锁/诊断/单步撤销与 SVG 候选采纳；显式指定本轮构建的 `ANIMATION_RENDER_BIN`）。
+- **跨端几何精度（`animation-bevy/acceptance.py` + `knight_swing`）**：所有场景误差均严格 `< 0.5 px`，RTX 4080 OpenGL 4.6 离屏回放通过。
+
+| 场景 | 姿势 / 轮廓 | 剑尖最大误差（px） | 轮廓最大误差（px） | 关键验证 |
+| --- | ---: | ---: | ---: | --- |
+| 小骑士挥剑（`knight_swing`） | 24 帧 / 876 轮廓 | — | **0.00008551** | 24 帧 G2DA 对照与 Auto-Key 腕部 IK 定位误差 `< 0.5 px` |
+| 空白工程（`--blank`） | 24 / 64 | **0.00003662** | **0.00003662** | 12 帧双实例曝光、重细分与单次标记 |
+| `swing` | 30 / 312 | **0.00003025** | **0.231492** | 网格复用 12 次，翻转回退 6 次；RTX 4080 GPU x2 P50/P95 `11.264 / 17.408 µs` |
+| `run+swing` | 12 / 72 | **0.00003507** | **0.117750** | 6/6 换装 ID/顺序/剑尖稳定，4/4 `sword_pass` 命中；GPU x2 P50/P95 `15.360 / 16.384 µs` |
+
+#### 新版 Windows 免编译绿色试玩包
+
+基于本分支最终提交构建 `--profile fast-bench`（默认 `egui`、0 CEF、内嵌中文字形回退与 38 部件内置小骑士示范工程），独立落盘至 `D:\Graphite-Preview\graphite-win-<short-sha>\` 及同级 `.zip`（保留既有 `graphite-win-6ed8a8aa7\`）。成品包含 `graphite.exe`、`graphite-mcp.exe`、`README-试用指南.md` 与 `samples\` 下的 `knight-swing.graphite`、`run-swing.graphite`、`sword.graphite`、`knight-shield-sample.svg`，并在脱离源码目录的成品目录内完成 `graphite.exe --mcp-ipc` + `graphite-mcp.exe --connect` 的 `new_document` → `import_svg` → `read_document` → `undo` 实窗独立冒烟验证（精确 SHA 与字节清单见 AOJIAO-66 验收评论）。
+

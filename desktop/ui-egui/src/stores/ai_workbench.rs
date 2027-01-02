@@ -76,7 +76,16 @@ impl AiWorkbenchStore {
 }
 
 fn rasterize_svg_thumbnail(svg: &str, max_width: u32, max_height: u32) -> Option<ColorImage> {
-	let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
+	let resolvers = usvg::Resolvers {
+		// Disallow external `image_href` string resolution (e.g. local file paths) in AI SVG previews,
+		// matching `editor`'s `parse_imported_svg_raw`.
+		image_href: usvg::ImageHrefResolver {
+			resolve_string: Box::new(|_, _, _| None),
+			..Default::default()
+		},
+		..Default::default()
+	};
+	let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers).ok()?;
 	let size = tree.size();
 	let src_w = size.width().max(1.);
 	let src_h = size.height().max(1.);
@@ -109,4 +118,42 @@ fn preview_texture(textures: &mut HashMap<String, TextureHandle>, ctx: &Context,
 	let texture = ctx.load_texture(format!("ai-candidate-preview-{}", candidate.id), color_image, TextureOptions::LINEAR);
 	textures.insert(candidate.id.clone(), texture.clone());
 	Some(texture)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn rasterize_svg_thumbnail_ignores_external_image_href() {
+		// Create a real local 2x2 red PNG in a temp file so we can prove even an existing
+		// local path is NOT read/rendered by `rasterize_svg_thumbnail`.
+		let dir = tempfile::tempdir().expect("tempdir");
+		let secret_png = dir.path().join("secret.png");
+		let mut img = image::RgbaImage::new(2, 2);
+		for p in img.pixels_mut() {
+			*p = image::Rgba([255, 0, 0, 255]);
+		}
+		img.save(&secret_png).expect("save secret png");
+		let secret_href = secret_png.to_string_lossy().replace('\\', "/");
+
+		let svg = format!(
+			r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+				<image href="C:/nonexistent/secret.png" x="0" y="0" width="100" height="100"/>
+				<image href="{secret_href}" x="0" y="0" width="100" height="100"/>
+				<path d="M 20 20 L 80 20 L 80 80 L 20 80 Z" fill="#1e88e5"/>
+			</svg>"##
+		);
+
+		let rendered = rasterize_svg_thumbnail(&svg, 64, 64).expect("should rasterize vector path safely");
+		assert_eq!(rendered.size, [64, 64]);
+
+		// Center pixel should come from the blue vector path (#1e88e5), and no pixel should be pure red from secret.png.
+		let center = rendered[(32, 32)];
+		assert!(center.b() > 200 && center.r() < 80 && center.a() == 255, "unexpected center pixel: {center:?}");
+		assert!(
+			!rendered.pixels.iter().any(|p| p.r() > 200 && p.g() < 40 && p.b() < 40 && p.a() > 200),
+			"external local image_href must not be loaded or rendered"
+		);
+	}
 }
