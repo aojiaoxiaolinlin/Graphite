@@ -1,8 +1,8 @@
 # Graphite 近期开发路线
 
-**2027-01-02 · 集成基线 `develop@7dbdcb562`（AOJIAO-59）**。第九阶段三工作区去重后 2,633 项通过，空白工程的轮廓与剑尖最大误差均小于 0.000037 px。AOJIAO-60 已在 Windows RTX 4080 上完成五组交互各三轮的修复前后复测。
+**2027-01-02 · 第十阶段收口基线（`develop@4fbe29302` + AOJIAO-66）**。第十阶段（PR #61–#65 + AOJIAO-66）已全部完成并验收收口：三工作区去重 **2,667 项通过、0 失败、0 编译警告**，Windows 实窗 IPC 第 1–9 步通过，小骑士 24 帧 876 轮廓最大误差 `0.00008551 px`，跨端 `swing` / `run+swing` 轮廓误差保持 `0.231492 / 0.117750 px`（`< 0.5 px`），`animation-runtime` 维持 0 Bevy 依赖与稳态 0 堆分配。新版 Windows 免编译绿色试玩包已独立交付至 `D:\Graphite-Preview\`。
 
-[长期路线](ROADMAP.md) · [桌面工作台设计](DESKTOP-UI-DESIGN.md) · [三工作区验收与复现命令](PROGRESS.md#第九阶段) · [动画创作](node-graph/rfcs/2d-animation.md) · [G2DA 格式](node-graph/rfcs/2d-animation-format.md)
+[长期路线](ROADMAP.md) · [桌面工作台设计](DESKTOP-UI-DESIGN.md) · [三工作区验收与复现命令](PROGRESS.md#第十阶段) · [动画创作](node-graph/rfcs/2d-animation.md) · [G2DA 格式](node-graph/rfcs/2d-animation-format.md)
 
 ## 已交付的能力
 
@@ -25,6 +25,15 @@
 | Windows 原生桌面 · PR #56–#57 | 通过回环 IPC 连接 MCP，使用中文输入法、修饰键和数字键盘 | 实窗端点发现、重连、预编辑取消和快捷键保护。[桌面回归](PROGRESS.md#第九阶段) |
 | 第九阶段 · PR #58–#59 | 选中图层转共享元件、复制实例，创建片段、插槽、曝光和标记，在画布输入中文 | [元件与时间轴](editor/src/selection/timeline/symbol_tests.rs)及[画布文字与 IME](DESKTOP-UI-DESIGN.md) |
 | 第九阶段 · AOJIAO-59 | 从空白工程搭建双实例挥剑动画，重开后导出 G2DA v1 和 PNG / SVG 序列 | 12 帧、24 组姿势、64 条可见轮廓，独立渲染与 Bevy 核对通过。[实测记录和命令](PROGRESS.md#第九阶段) |
+| 第十阶段 · PR #61–#65 + AOJIAO-66 | 护眼暗灰棋盘与四档底色切换、默认循环与全区拖帧、4 步向导与一键绑骨、Auto-Key 自动打帧与 38 部件小骑士示范、小缺口填色与矢量橡皮擦、AI 画 SVG（保留中文语义命名 + 禁外部 `image_href`）与免命令行一键 MCP 协作面板 | 三工作区 2,667 项零警告通过、Windows 实窗 IPC 第 1–9 步通过、小骑士 24 帧最大误差 0.00008551 px、新版 Windows 绿色试玩包独立冒烟通过。[第十阶段验收记录](PROGRESS.md#第十阶段) |
+
+## 第十阶段 · 全部收口与下一阶段可选方向
+
+第十阶段（10-A 护眼零门槛工作台与示范工程、10-B 路线 A AI 画 SVG 与矢量手绘补齐、10-C 跨端验收与新版绿色包）已全部收口。下一阶段（第十一阶段）候选方向：
+
+1. **AI 多轮协同与动画草图直出**：基于 `import_svg` 语义图层树，支持 AI 针对指定角色/插槽增量补全替换部件（如不同表情、手型或武器皮肤）与分镜草图多帧批量生成。
+2. **手绘与动画细节打磨**：补齐笔刷稳定器/压感曲线配置、洋葱皮自定义色彩与局部锁帧、时间轴多选关键帧整体缩放与错帧偏移。
+3. **跨平台发布与包体治理**：补齐正式签名/许可清单自动化打包与 macOS / Linux 便携包，并持续跟踪 Windows 取帧等待与自动保存后台化。
 
 ## 第八阶段 · AOJIAO-52 集成验收
 
