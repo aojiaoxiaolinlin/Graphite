@@ -22,8 +22,8 @@ use graphite_editor::messages::prelude::*;
 use graphite_editor::messages::tool::common_functionality::stroke_options::StrokeOptionsUpdate;
 use graphite_editor::messages::tool::tool_messages::freehand_tool::FreehandOptionsUpdate;
 use graphite_editor::selection::{
-	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DocumentSnapshot, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers,
-	MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, SelectionError, WriteOutcome,
+	AddProceduralModifier, BatchDocumentOps, BooleanLayers, CreateShapes, DeleteLayers, DocumentSnapshot, DuplicateLayers, EditLayerParameters, EditLayers, ExportPngOptions, GroupLayers, ImportSvg,
+	MoveLayers, ReadLayerParameters, ReadLayers, ReadPaths, SelectionError,
 };
 pub use graphite_mcp::animation::{ExportJob, SequenceExportJob, SequenceExportOptions, SequenceFormat};
 use graphite_mcp::animation::{self, Response};
@@ -98,8 +98,8 @@ pub enum IpcDispatchOutcome {
 	WaitOpen { previous: Option<DocumentId> },
 	/// Wait until `geometryPending` clears and return the fresh `DocumentSnapshot`.
 	WaitSnapshot,
-	/// Wait until `geometryPending` clears and return the updated `WriteOutcome`.
-	WaitOutcome(WriteOutcome),
+	/// Wait until `geometryPending` clears and return the updated serialized write outcome (`WriteOutcome` or `ImportSvgOutcome`).
+	WaitOutcome(Value),
 	/// Wait until `TriggerSaveDocument` arrives for `path`.
 	WaitSave { path: PathBuf },
 	/// Wait until `TriggerSaveFile` arrives for the submitted PNG export.
@@ -228,7 +228,7 @@ impl DesktopWrapper {
 				let request = parse_animation_request(method, params).map_err(wrap_err)?;
 				match animation::dispatch(&mut self.editor, request).map_err(|error| wrap_err(error.into()))? {
 					Response::Read(value) => Ok((IpcDispatchOutcome::Immediate(value), Vec::new())),
-					Response::Write(messages, outcome) => Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages)),
+					Response::Write(messages, outcome) => Ok((wait_outcome(outcome).map_err(wrap_err)?, messages)),
 					Response::Export(job) => Ok((IpcDispatchOutcome::ExportG2da(job), Vec::new())),
 				}
 			}
@@ -311,56 +311,68 @@ impl DesktopWrapper {
 				let req: EditLayers = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for edit_layers: {e}"))))?;
 				self.ensure_active_document().map_err(wrap_err)?;
 				let (messages, outcome) = self.editor.edit_layers(&req).map_err(|e| wrap_err(IpcError::from_selection(e)))?;
-				Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages))
+				Ok((wait_outcome(outcome).map_err(wrap_err)?, messages))
 			}
 			"edit_layer_parameters" => {
 				let req: EditLayerParameters = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for edit_layer_parameters: {e}"))))?;
 				self.ensure_active_document().map_err(wrap_err)?;
 				let (messages, outcome) = self.editor.edit_layer_parameters(&req).map_err(|e| wrap_err(IpcError::from_selection(e)))?;
-				Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages))
+				Ok((wait_outcome(outcome).map_err(wrap_err)?, messages))
 			}
 			"add_procedural_modifier" => {
 				let req: AddProceduralModifier =
 					serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for add_procedural_modifier: {e}"))))?;
 				self.ensure_active_document().map_err(wrap_err)?;
 				let (messages, outcome) = self.editor.add_procedural_modifier(&req).map_err(|e| wrap_err(IpcError::from_selection(e)))?;
-				Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages))
+				Ok((wait_outcome(outcome).map_err(wrap_err)?, messages))
 			}
 			"group_layers" => {
 				let req: GroupLayers = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for group_layers: {e}"))))?;
 				self.ensure_active_document().map_err(wrap_err)?;
 				let (messages, outcome) = self.editor.group_layers(&req).map_err(|e| wrap_err(IpcError::from_selection(e)))?;
-				Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages))
+				Ok((wait_outcome(outcome).map_err(wrap_err)?, messages))
 			}
 			"boolean_layers" => {
 				let req: BooleanLayers = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for boolean_layers: {e}"))))?;
 				self.ensure_active_document().map_err(wrap_err)?;
 				let (messages, outcome) = self.editor.boolean_layers(&req).map_err(|e| wrap_err(IpcError::from_selection(e)))?;
-				Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages))
+				Ok((wait_outcome(outcome).map_err(wrap_err)?, messages))
 			}
 			"delete_layers" => {
 				let req: DeleteLayers = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for delete_layers: {e}"))))?;
 				self.ensure_active_document().map_err(wrap_err)?;
 				let (messages, outcome) = self.editor.delete_layers(&req).map_err(|e| wrap_err(IpcError::from_selection(e)))?;
-				Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages))
+				Ok((wait_outcome(outcome).map_err(wrap_err)?, messages))
 			}
 			"duplicate_layers" => {
 				let req: DuplicateLayers = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for duplicate_layers: {e}"))))?;
 				self.ensure_active_document().map_err(wrap_err)?;
 				let (messages, outcome) = self.editor.duplicate_layers(&req).map_err(|e| wrap_err(IpcError::from_selection(e)))?;
-				Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages))
+				Ok((wait_outcome(outcome).map_err(wrap_err)?, messages))
 			}
 			"move_layers" => {
 				let req: MoveLayers = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for move_layers: {e}"))))?;
 				self.ensure_active_document().map_err(wrap_err)?;
 				let (messages, outcome) = self.editor.move_layers(&req).map_err(|e| wrap_err(IpcError::from_selection(e)))?;
-				Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages))
+				Ok((wait_outcome(outcome).map_err(wrap_err)?, messages))
+			}
+			"import_svg" => {
+				let req: ImportSvg = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for import_svg: {e}"))))?;
+				self.ensure_active_document().map_err(wrap_err)?;
+				match self.editor.import_svg(&req) {
+					Ok((messages, outcome)) => Ok((wait_outcome(outcome).map_err(wrap_err)?, messages)),
+					Err(err) => {
+						// Wake the node runtime so any rolled-back graph state renders cleanly.
+						let wake = self.editor.handle_message(Message::Wake);
+						Err((IpcError::from_selection(err), wake))
+					}
+				}
 			}
 			"apply_document_batch" => {
 				let req: BatchDocumentOps = serde_json::from_value(params).map_err(|e| wrap_err(IpcError::invalid_params(format!("Invalid arguments for apply_document_batch: {e}"))))?;
 				self.ensure_active_document().map_err(wrap_err)?;
 				match self.editor.apply_document_batch(&req) {
-					Ok((messages, outcome)) => Ok((IpcDispatchOutcome::WaitOutcome(outcome), messages)),
+					Ok((messages, outcome)) => Ok((wait_outcome(outcome).map_err(wrap_err)?, messages)),
 					Err(err) => {
 						// Wake the node runtime so any rolled-back graph state renders cleanly.
 						let wake = self.editor.handle_message(Message::Wake);
@@ -955,6 +967,11 @@ impl DesktopWrapper {
 	}
 }
 
+fn wait_outcome(outcome: impl serde::Serialize) -> Result<IpcDispatchOutcome, IpcError> {
+	let value = serde_json::to_value(outcome).map_err(|e| IpcError::new("InternalError", e.to_string()))?;
+	Ok(IpcDispatchOutcome::WaitOutcome(value))
+}
+
 fn activate_tool_message(tool: DragTool) -> ToolMessage {
 	match tool {
 		DragTool::Select => ToolMessage::ActivateToolSelect,
@@ -989,5 +1006,138 @@ fn drag_message(document: &DocumentMessageHandler, viewport_logical_offset: DVec
 	};
 	Message::Batched {
 		messages: Box::new([activate.into(), movement(from, MouseKeys::empty()).into(), down.into(), movement(to, MouseKeys::LEFT).into(), up.into()]),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use graph_craft::application_io::PlatformApplicationIo;
+	use graph_craft::application_io::resource::HashMapResourceStorage;
+	use graphite_editor::application::{Environment, Host, Platform};
+	use graphite_editor::builder::{Builder, EditorBuilder, RuntimeBuilder};
+	use graphite_editor::document_store::MemoryStore;
+	use graphite_editor::task::{Spawn, Task};
+	use serde_json::json;
+	use std::sync::Arc;
+
+	struct InlineSpawner;
+	impl Spawn for InlineSpawner {
+		fn spawn(&self, mut task: Task) {
+			let waker = std::task::Waker::noop();
+			let mut cx = std::task::Context::from_waker(waker);
+			let _ = task.as_mut().poll(&mut cx);
+		}
+	}
+
+	fn test_wrapper() -> (DesktopWrapper, graphite_editor::node_graph_executor::NodeRuntime) {
+		let (mut editor, runtime) = Builder::new()
+			.with_editor(
+				EditorBuilder::new()
+					.with_wake(|| {})
+					.with_environment(Environment {
+						platform: Platform::Desktop,
+						host: Host::Windows,
+						url: "https://editor.graphite.art/",
+					})
+					.with_resource_storage(Arc::new(HashMapResourceStorage::new()))
+					.with_document_store(Arc::new(MemoryStore::default())),
+			)
+			.with_runtime(RuntimeBuilder::new().with_wake(|| {}).with_application_io(PlatformApplicationIo::default()))
+			.with_spawner(InlineSpawner)
+			.with_random_seed(42)
+			.build();
+		editor.handle_message(PortfolioMessage::NewDocumentWithName { name: "svg-ipc-test".into() });
+		editor.handle_message(Message::Wake);
+		(
+			DesktopWrapper {
+				editor,
+				sequences: Default::default(),
+			},
+			runtime,
+		)
+	}
+
+	const SAMPLE_KNIGHT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+		<g id="骑士短剑">
+			<path id="剑身" d="M 40 10 L 60 10 L 50 90 Z" fill="#9fb6cf"/>
+			<path id="流光线条" d="M 45 20 L 55 70" stroke="#ffe066" fill="none"/>
+		</g>
+	</svg>"##;
+
+	#[test]
+	fn import_svg_ipc_dispatch_supports_success_stale_idempotency_and_single_undo() {
+		let (mut wrapper, _runtime) = test_wrapper();
+		let initial_state = wrapper.active_document_state().expect("active document");
+		let initial_snapshot = wrapper.ipc_document_snapshot().expect("initial snapshot");
+		assert!(initial_snapshot.layers.is_empty());
+
+		// 1. StaleDocument when revision mismatches.
+		let stale_res = wrapper.dispatch_ipc(
+			"import_svg",
+			json!({
+				"documentId": initial_state.document_id.0.to_string(),
+				"revision": "rev-mismatch",
+				"svg": SAMPLE_KNIGHT_SVG,
+				"name": "小骑士配剑",
+			}),
+			DVec2::ZERO,
+		);
+		let stale_err = match stale_res.outcome {
+			Err(err) => err,
+			Ok(_) => panic!("expected StaleDocument error"),
+		};
+		assert_eq!(stale_err.code, "StaleDocument");
+		assert!(wrapper.ipc_document_snapshot().unwrap().layers.is_empty());
+
+		// 2. Successful import_svg goes through WaitOutcome with semantic tree & diagnostics.
+		let req = json!({
+			"documentId": initial_state.document_id.0.to_string(),
+			"revision": initial_state.revision,
+			"requestId": "svg-ipc-req-1",
+			"svg": SAMPLE_KNIGHT_SVG,
+			"name": "小骑士配剑",
+			"targetBounds": [[0.0, 0.0], [120.0, 120.0]],
+		});
+		let imported = wrapper.dispatch_ipc("import_svg", req.clone(), DVec2::ZERO);
+		let outcome = match imported.outcome {
+			Ok(IpcDispatchOutcome::WaitOutcome(val)) => val,
+			Ok(_) => panic!("expected WaitOutcome for import_svg"),
+			Err(err) => panic!("import_svg failed: {} ({})", err.code, err.message),
+		};
+		assert_eq!(outcome["replayed"], false);
+		assert_eq!(outcome["layerTree"]["name"], "小骑士配剑");
+		assert_eq!(outcome["diagnostics"]["pathCount"], 2);
+		assert_eq!(outcome["diagnostics"]["openPaths"].as_array().unwrap().len(), 1);
+		assert_eq!(outcome["diagnostics"]["skinningFriendly"], false);
+		let created_count = outcome["createdLayerIds"].as_array().unwrap().len();
+		assert!(created_count >= 3, "expected root + group/paths, got {created_count}");
+
+		let after_state = wrapper.active_document_state().expect("after import");
+		assert_ne!(after_state.revision, initial_state.revision);
+		let finalized = wrapper.ipc_write_result(&after_state, outcome.clone()).expect("finalize outcome");
+		assert_eq!(finalized["revision"], after_state.revision);
+
+		// 3. Idempotent replay with the same requestId returns replayed=true and does not duplicate layers.
+		let replayed = wrapper.dispatch_ipc("import_svg", req, DVec2::ZERO);
+		let replayed_outcome = match replayed.outcome {
+			Ok(IpcDispatchOutcome::WaitOutcome(val)) => val,
+			Ok(_) => panic!("expected WaitOutcome for replayed import_svg"),
+			Err(err) => panic!("replayed import_svg failed: {} ({})", err.code, err.message),
+		};
+		assert_eq!(replayed_outcome["replayed"], true);
+		assert_eq!(replayed_outcome["rootLayerId"], outcome["rootLayerId"]);
+		assert_eq!(wrapper.active_document_state().unwrap().revision, after_state.revision);
+
+		// 4. Single-step undo removes the entire imported SVG layer tree and restores initial revision.
+		let undo_res = wrapper.dispatch_ipc("undo", json!({}), DVec2::ZERO);
+		match undo_res.outcome {
+			Ok(IpcDispatchOutcome::WaitSnapshot) => {}
+			Ok(_) => panic!("expected WaitSnapshot for undo"),
+			Err(err) => panic!("undo failed: {} ({})", err.code, err.message),
+		}
+		let undone_state = wrapper.active_document_state().expect("undone state");
+		assert_eq!(undone_state.revision, initial_state.revision);
+		assert!(wrapper.ipc_document_snapshot().unwrap().layers.is_empty());
 	}
 }

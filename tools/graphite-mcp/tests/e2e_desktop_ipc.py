@@ -602,6 +602,7 @@ def check_swing(mcp, desktop, output):
     assert sample(12000, 10)[0]["slots"][0]["attachment"] == "sleeve"
     wb_restored = desktop.call_ok("undo")
     assert version(wb_restored) == version(before)
+    wait_geometry_settled(mcp)
 
     mcp.call_tool("propose_inbetween", {**version(before), **BETWEEN, "requestId": "workbench-reject-1"})
     wb_rejected_state = desktop.call_ok("desktop_ai_workbench_reject", {"candidateId": "workbench-reject-1"})
@@ -1439,6 +1440,95 @@ def check_workbench_wave3(mcp: McpStdioClient, desktop: RawDesktopIpcClient, out
         print("[Step 8e] Offline PNG/SVG sequence (frames 11..=14) exported & validated (animation-render binary not found for parity)")
 
 
+def check_ai_svg_desktop(mcp: McpStdioClient, desktop: RawDesktopIpcClient):
+    """Step 9: Real-window desktop IPC import_svg, activity tracking, and SVG draft candidate adoption."""
+    doc0 = mcp.call_tool("new_document", {"name": "AI SVG Desktop E2E"})
+    doc0 = wait_geometry_settled(mcp)
+    initial_rev = doc0["revision"]
+    assert len(doc0["layers"]) == 0, doc0["layers"]
+
+    knight_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">'
+        '<g id="骑士短剑">'
+        '<path id="剑身" d="M 40 10 L 60 10 L 50 90 Z" fill="#9fb6cf"/>'
+        '<path id="流光线条" d="M 45 20 L 55 70" stroke="#ffe066" fill="none"/>'
+        '</g>'
+        '</svg>'
+    )
+    import_args = {
+        **version(doc0),
+        "requestId": "e2e-desktop-svg-1",
+        "svg": knight_svg,
+        "name": "小骑士配剑",
+        "targetBounds": [[0.0, 0.0], [160.0, 160.0]],
+    }
+    imported = mcp.call_tool("import_svg", import_args)
+    assert imported["replayed"] is False, imported
+    assert imported["layerTree"]["name"] == "小骑士配剑", imported["layerTree"]
+    assert imported["diagnostics"]["pathCount"] == 2, imported["diagnostics"]
+    assert len(imported["diagnostics"]["openPaths"]) == 1, imported["diagnostics"]
+    assert imported["diagnostics"]["skinningFriendly"] is False, imported["diagnostics"]
+    assert imported["revision"] != initial_rev
+
+    # Idempotent replay returns same rootLayerId and replayed=True.
+    replayed = mcp.call_tool("import_svg", import_args)
+    assert replayed["replayed"] is True and replayed["rootLayerId"] == imported["rootLayerId"], replayed
+
+    # StaleDocument rejected cleanly with old revision and new requestId.
+    mcp.call_tool(
+        "import_svg",
+        {**import_args, "requestId": "e2e-desktop-svg-stale"},
+        expect_error="StaleDocument",
+    )
+
+    # AI workbench snapshot tracks import_svg activity, diagnostics, and client MCP config JSON.
+    ai_state = desktop.call_ok("desktop_ai_workbench_state")
+    assert ai_state["lastSvgRootLayerId"] == imported["rootLayerId"], ai_state
+    assert ai_state["lastSvgRootName"] == "小骑士配剑", ai_state
+    assert ai_state["lastSvgOpenPathCount"] == 1, ai_state
+    cfg = json.loads(ai_state["mcpConfigJson"])
+    assert "graphite" in cfg["mcpServers"] and "--connect" in cfg["mcpServers"]["graphite"]["args"], cfg
+    assert any(a["method"] == "import_svg" and "小骑士配剑" in a["detail"] for a in ai_state["activities"]), ai_state["activities"]
+
+    # Single-step undo removes the entire imported SVG tree.
+    desktop.call_ok("undo")
+    doc_undone = wait_geometry_settled(mcp)
+    assert doc_undone["revision"] == initial_rev and len(doc_undone["layers"]) == 0, doc_undone
+
+    # Propose 2 SVG draft candidates and adopt the closed candidate onto the live canvas in 1 undo step.
+    proposed = desktop.call_ok(
+        "desktop_ai_propose_svg_candidates",
+        {
+            "replace": True,
+            "candidates": [
+                {
+                    "id": "e2e-svg-closed",
+                    "title": "骑士盾牌·方案A",
+                    "svg": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path id="盾面" d="M20 15 L80 15 L50 88 Z" fill="#4f86c6"/></svg>',
+                },
+                {
+                    "id": "e2e-svg-open",
+                    "title": "骑士盾牌·草图B",
+                    "svg": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M20 15 L80 85" stroke="#ff9900"/></svg>',
+                },
+            ],
+        },
+    )
+    svg_cands = [c for c in proposed["candidates"] if c.get("svgSource")]
+    assert len(svg_cands) == 2 and svg_cands[0]["svgSkinningFriendly"] is True and svg_cands[1]["svgOpenPathCount"] == 1, svg_cands
+
+    adopted = desktop.call_ok("desktop_ai_workbench_accept", {"candidateId": "e2e-svg-closed"})
+    assert adopted["diagnostics"]["skinningFriendly"] is True and adopted["layerTree"]["name"] == "骑士盾牌·方案A", adopted
+    ai_after_adopt = desktop.call_ok("desktop_ai_workbench_state")
+    adopted_entry = next(c for c in ai_after_adopt["candidates"] if c["id"] == "e2e-svg-closed")
+    assert adopted_entry["status"] == "accepted" and adopted_entry["landedRootLayerId"] == adopted["rootLayerId"], adopted_entry
+
+    desktop.call_ok("undo")
+    doc_after_cand_undo = wait_geometry_settled(mcp)
+    assert doc_after_cand_undo["revision"] == initial_rev and len(doc_after_cand_undo["layers"]) == 0, doc_after_cand_undo
+    print("[Step 9] Real-window desktop IPC import_svg (idempotency, StaleDocument, diagnostics, 1-undo) and SVG draft candidate adoption verified")
+
+
 @contextmanager
 def desktop_session(binary: Path, fixture: Path, directory: Path, env: dict, *, restart=False):
     """Retry only a stalled Windows startup, before any command or measured input."""
@@ -1728,6 +1818,7 @@ def run_acceptance(desktop_bin: Path, mcp_bin: Path, fixture: Path, output: Path
             check_vector(mcp, artifacts)
             check_vector_topology_desktop(mcp, desktop_ipc, artifacts)
             check_workbench_wave3(mcp, desktop_ipc, artifacts)
+            check_ai_svg_desktop(mcp, desktop_ipc)
         verify_locale_persists_after_restart(desktop_bin, fixture, tmp_dir)
         print(f"PASS: Desktop egui IPC + Wave 3 Chinese Workbench acceptance succeeded in {time.perf_counter() - t0:.2f}s")
 

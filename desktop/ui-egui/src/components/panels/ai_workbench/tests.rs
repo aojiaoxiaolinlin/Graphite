@@ -55,6 +55,7 @@ fn sample_snapshot() -> AiWorkbenchSnapshot {
 			status: AiCandidateStatus::Pending,
 			accepted_revision: None,
 			last_error: None,
+			..Default::default()
 		}],
 		activities: vec![
 			AiActivityEntry {
@@ -94,6 +95,7 @@ fn sample_snapshot() -> AiWorkbenchSnapshot {
 				history_delta: 1,
 			},
 		],
+		..Default::default()
 	}
 }
 
@@ -268,4 +270,135 @@ fn ai_workbench_blocks_accept_when_busy_or_stale_and_supports_zh_cn() {
 	h.get_by_label(translate(Locale::ZhCn, "ai.candidates.accept")).click();
 	h.run();
 	assert!(h.state().stores.ai_workbench.pending_actions.is_empty());
+}
+
+#[test]
+fn ai_workbench_ipc_controls_svg_import_candidates_and_quick_authoring_actions() {
+	use graphite_editor::messages::animation::contract::authoring::{AuthoringEdit, SymbolEdit, TimelineEdit};
+	use graphite_editor::messages::prelude::AnimationMessage;
+
+	let mut snap = AiWorkbenchSnapshot {
+		connection: AiConnectionState::Offline,
+		active_document_id: Some("1".into()),
+		active_revision: Some("rev_svg_001".into()),
+		last_svg_root_layer_id: Some("501".into()),
+		last_svg_root_name: Some("骑士短剑".into()),
+		last_svg_created_count: 3,
+		last_svg_path_count: 2,
+		last_svg_open_path_count: 0,
+		last_svg_skinning_friendly: true,
+		candidates: vec![
+			AiCandidate {
+				id: "svg-draft-1".into(),
+				title: Some("短剑·方案A".into()),
+				svg_source: Some("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 80 80'><path d='M10 10 L70 10 L40 70 Z' fill='#8cb8e0'/></svg>".into()),
+				svg_path_count: 1,
+				svg_group_count: 1,
+				svg_open_path_count: 0,
+				svg_skinning_friendly: true,
+				status: AiCandidateStatus::Pending,
+				..Default::default()
+			},
+			AiCandidate {
+				id: "svg-draft-2".into(),
+				title: Some("短剑·草图B".into()),
+				svg_source: Some("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 80 80'><path d='M10 10 L70 70' stroke='#ffaa00'/></svg>".into()),
+				svg_path_count: 1,
+				svg_group_count: 0,
+				svg_open_path_count: 1,
+				svg_skinning_friendly: false,
+				status: AiCandidateStatus::Pending,
+				..Default::default()
+			},
+		],
+		..Default::default()
+	};
+
+	let mut h = harness(snap.clone(), false);
+	h.set_size(vec2(1280., 1100.));
+	h.state_mut().stores.ai_workbench.open = true;
+	h.state_mut().stores.ai_workbench.svg_name = "导入盾牌".into();
+	h.state_mut().stores.ai_workbench.svg_input = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='40' height='40' fill='#44aa88'/></svg>".into();
+	// Ensure panel has non-empty document_revision so authoring_header() is available.
+	h.state_mut().stores.portfolio.animation_panels.get_mut(&DOC).unwrap().document_revision = "rev_svg_001".into();
+	h.run();
+
+	// 1. Offline state exposes Start AI Collaboration and Copy MCP Config.
+	h.get_by_label(translate(Locale::EnUs, "ai.ipc.start")).click();
+	h.run();
+	assert_eq!(h.state().stores.ai_workbench.pending_actions, vec![AiWorkbenchAction::StartMcpIpc]);
+	h.state_mut().stores.ai_workbench.pending_actions.clear();
+
+	h.get_by_label(translate(Locale::EnUs, "ai.ipc.copy_config")).click();
+	h.run();
+	assert_eq!(h.state().stores.ai_workbench.pending_actions, vec![AiWorkbenchAction::CopyMcpConfig]);
+	h.state_mut().stores.ai_workbench.pending_actions.clear();
+
+	// 2. Listening state exposes Stop AI Collaboration and copied feedback.
+	snap.connection = AiConnectionState::Listening;
+	snap.status_notice = Some("copied".into());
+	h.state_mut().stores.ai_workbench.update_snapshot(snap);
+	h.run();
+	h.get_by_label(translate(Locale::EnUs, "ai.ipc.copied"));
+	h.get_by_label(translate(Locale::EnUs, "ai.ipc.stop")).click();
+	h.run();
+	assert_eq!(h.state().stores.ai_workbench.pending_actions, vec![AiWorkbenchAction::StopMcpIpc]);
+	h.state_mut().stores.ai_workbench.pending_actions.clear();
+
+	// 3. Import pasted SVG queues AiWorkbenchAction::ImportSvg with trimmed markup and name.
+	h.get_by_label(translate(Locale::EnUs, "ai.svg.import")).click();
+	h.run();
+	assert_eq!(
+		h.state().stores.ai_workbench.pending_actions,
+		vec![AiWorkbenchAction::ImportSvg {
+			svg: "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='40' height='40' fill='#44aa88'/></svg>".into(),
+			name: Some("导入盾牌".into()),
+		}]
+	);
+	h.state_mut().stores.ai_workbench.pending_actions.clear();
+
+	// 4. SVG draft cards render diagnostics and clicking Adopt queues AcceptCandidate.
+	assert_eq!(h.get_all_by_label(translate(Locale::EnUs, "ai.svg.adopt")).count(), 2);
+	h.get_all_by_label(translate(Locale::EnUs, "ai.svg.adopt")).next().unwrap().click();
+	h.run();
+	assert_eq!(
+		h.state().stores.ai_workbench.pending_actions,
+		vec![AiWorkbenchAction::AcceptCandidate {
+			candidate_id: "svg-draft-1".into(),
+		}]
+	);
+	h.state_mut().stores.ai_workbench.pending_actions.clear();
+
+	// 5. One-click Convert to Shared Symbol & Set as Current Exposure emit AuthoringCommit transactions.
+	h.state_mut().commands.clear();
+	h.get_by_label(translate(Locale::EnUs, "ai.svg.convert_symbol")).click();
+	h.run();
+	assert!(h.state().commands.iter().any(|msg| matches!(
+		msg,
+		Message::Animation(AnimationMessage::CommitAuthoring { commit })
+			if matches!(&commit.edit, AuthoringEdit::Symbol { operation: SymbolEdit::ConvertToSymbol { layer_ids, name, .. } } if layer_ids == &[501] && name == "骑士短剑")
+	)));
+
+	h.state_mut().commands.clear();
+	h.get_by_label(translate(Locale::EnUs, "ai.svg.set_exposure")).click();
+	h.run();
+	assert!(h.state().commands.iter().any(|msg| matches!(
+		msg,
+		Message::Animation(AnimationMessage::CommitAuthoring { commit })
+			if matches!(&commit.edit, AuthoringEdit::Timeline { operation: TimelineEdit::SetExposure { clip_id, .. } } if *clip_id == ClipId(101))
+	)));
+
+	// 6. Switch to zh-CN and verify localized rendering under narrow width & high DPI.
+	h.get_by_label(translate(Locale::EnUs, "locale.switch_tooltip")).click();
+	h.run();
+	assert_eq!(context_locale(&h.ctx), Locale::ZhCn);
+	h.set_size(vec2(640., 760.));
+	h.ctx.set_pixels_per_point(1.5);
+	h.run();
+	h.get_by_label(translate(Locale::ZhCn, "ai.ipc.stop"));
+	h.get_by_label(translate(Locale::ZhCn, "ai.ipc.copy_config"));
+	h.get_by_label(translate(Locale::ZhCn, "ai.svg.import"));
+	h.get_by_label(translate(Locale::ZhCn, "ai.svg.convert_symbol"));
+	h.get_by_label(translate(Locale::ZhCn, "ai.svg.set_exposure"));
+	assert_eq!(h.get_all_by_label(translate(Locale::ZhCn, "ai.svg.adopt")).count(), 2);
 }

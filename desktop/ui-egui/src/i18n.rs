@@ -510,6 +510,10 @@ pub const DEFAULT_CATALOG: StaticCatalog = StaticCatalog::new(&[
 	entry!("tool.options.pressure", "Pressure", "压感"),
 	entry!("tool.options.stabilization", "Stabilization", "防抖"),
 	entry!("tool.options.smoothing", "Smoothing", "平滑度"),
+	entry!("tool.options.gap_closing", "Gap Closing", "缺口闭合"),
+	entry!("tool.options.draw", "Draw", "绘制"),
+	entry!("tool.options.vector_eraser", "Vector Eraser", "矢量橡皮擦"),
+	entry!("tool.options.eraser_radius", "Eraser Radius", "橡皮半径"),
 	entry!("layers.blend.pass_through", "Pass Through", "穿透"),
 	entry!("layers.blend.darken", "Darken", "变暗"),
 	entry!("layers.blend.color_burn", "Color Burn", "颜色加深"),
@@ -795,6 +799,26 @@ pub const DEFAULT_CATALOG: StaticCatalog = StaticCatalog::new(&[
 	entry!("ai.history.clear", "Clear", "清空日志"),
 	entry!("ai.history.zero_steps", "0 history", "0 条历史"),
 	entry!("ai.history.one_step", "+1 history", "+1 条历史"),
+	entry!("ai.ipc.start", "Start AI Collaboration", "开启 AI 协作"),
+	entry!("ai.ipc.stop", "Stop AI Collaboration", "停止 AI 协作"),
+	entry!("ai.ipc.copy_config", "Copy MCP Config", "复制 MCP 配置"),
+	entry!("ai.ipc.copied", "MCP config copied to clipboard", "已复制 MCP 客户端配置到剪贴板"),
+	entry!("ai.svg.section", "Paste / Import SVG", "粘贴 / 导入 SVG 为分层矢量"),
+	entry!("ai.svg.placeholder", "Paste <svg>...</svg> markup here…", "在此粘贴 <svg>...</svg> 代码…"),
+	entry!("ai.svg.name_placeholder", "Layer group name (optional)", "图层组名称（可选）"),
+	entry!("ai.svg.import", "Import as Vector Layers", "导入为分层矢量"),
+	entry!("ai.svg.clear", "Clear", "清空"),
+	entry!("ai.svg.candidates_section", "SVG Draft Candidates", "SVG 草案候选预览"),
+	entry!("ai.svg.adopt", "Adopt to Canvas", "采纳落地"),
+	entry!("ai.svg.layers_suffix", "layers", "个图层"),
+	entry!("ai.svg.paths_suffix", "paths", "条路径"),
+	entry!("ai.svg.open_warning", "open", "条未闭合"),
+	entry!("ai.svg.skinning_ready", "Skinning Ready", "适合绑皮"),
+	entry!("ai.svg.convert_symbol", "Convert to Shared Symbol", "转为共享元件"),
+	entry!("ai.svg.set_exposure", "Set as Current Exposure", "设为当前曝光画稿"),
+	entry!("ai.svg.quick_actions", "Quick Animation Actions", "落地后快捷动作"),
+	entry!("ai.svg.need_layer_hint", "Import an SVG or select a layer first", "请先导入 SVG 或在画布中选中图层"),
+	entry!("ai.svg.need_slot_hint", "Create a clip and slot in Timeline first", "请先在时间轴中创建片段与插槽"),
 ]);
 
 const CONTEXT_LOCALE_ID: &str = "graphite_ui_locale";
@@ -909,9 +933,42 @@ mod tests {
 			"Dark stage",
 			"Mid gray",
 			"Paper white",
+			"Gap Closing",
+			"Draw",
+			"Vector Eraser",
+			"Eraser Radius",
 		] {
 			assert_eq!(DEFAULT_CATALOG.translate_english(Locale::EnUs, label), label);
 			assert!(DEFAULT_CATALOG.translate_english(zh, label).chars().any(|c| ('一'..='龥').contains(&c)), "{label}");
+		}
+
+		for key in [
+			"ai.ipc.start",
+			"ai.ipc.stop",
+			"ai.ipc.copy_config",
+			"ai.ipc.copied",
+			"ai.svg.section",
+			"ai.svg.placeholder",
+			"ai.svg.name_placeholder",
+			"ai.svg.import",
+			"ai.svg.clear",
+			"ai.svg.candidates_section",
+			"ai.svg.adopt",
+			"ai.svg.layers_suffix",
+			"ai.svg.paths_suffix",
+			"ai.svg.open_warning",
+			"ai.svg.skinning_ready",
+			"ai.svg.convert_symbol",
+			"ai.svg.set_exposure",
+			"ai.svg.quick_actions",
+			"ai.svg.need_layer_hint",
+			"ai.svg.need_slot_hint",
+		] {
+			let en = translate(Locale::EnUs, key);
+			let cn = translate(zh, key);
+			assert_ne!(en, key, "missing en-US entry for {key}");
+			assert_ne!(cn, key, "missing zh-CN entry for {key}");
+			assert!(cn.chars().any(|c| ('一'..='龥').contains(&c)), "expected Chinese text for {key}, got {cn}");
 		}
 	}
 

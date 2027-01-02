@@ -1,10 +1,11 @@
 use crate::components::editor::Cx;
 use crate::i18n::{Locale, context_locale, translate};
 use crate::theme::{controls, tokens, with_alpha};
-use egui::{Align2, Color32, CornerRadius, FontId, Frame, Id, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-use graphite_desktop_ui_types::{AiCandidateStatus, AiConnectionState, AiGuardOutcome, AiScopeSummary};
+use egui::{Align2, Color32, CornerRadius, FontId, Frame, Id, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, Ui, UiBuilder, pos2, vec2};
+use graphite_desktop_ui_types::{AiCandidate, AiCandidateStatus, AiConnectionState, AiGuardOutcome, AiScopeSummary};
+use graphite_editor::messages::animation::contract::authoring::{AuthoringCommit, AuthoringEdit, Exposure, SymbolEdit, TimelineEdit};
 use graphite_editor::messages::portfolio::utility_types::PanelType;
-use graphite_editor::messages::prelude::DocumentMessage;
+use graphite_editor::messages::prelude::{AnimationMessage, DocumentMessage};
 use graphite_wasm_wrapper::EditorCommand;
 
 #[cfg(test)]
@@ -123,13 +124,14 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut Cx) {
 	controls::style_controls(&mut body_ui);
 
 	ScrollArea::vertical().id_salt(id.with("scroll")).auto_shrink([false, false]).show(&mut body_ui, |ui| {
-		ui.spacing_mut().item_spacing = vec2(tokens::SPACE_SM, tokens::SPACE_MD);
-		Frame::new().inner_margin(Margin::same(tokens::SPACE_MD as i8)).show(ui, |ui| {
+		ui.spacing_mut().item_spacing = vec2(tokens::SPACE_SM, tokens::SPACE_SM);
+		Frame::new().inner_margin(Margin::same(tokens::SPACE_SM as i8)).show(ui, |ui| {
 			ui.set_min_width(ui.available_width());
 			show_status_section(ui, cx, locale);
 			show_candidates_section(ui, cx, locale, ticks_per_frame);
 			show_scope_section(ui, cx, locale, ticks_per_frame);
 			show_history_section(ui, cx, locale, ticks_per_frame);
+			show_svg_import_section(ui, cx, locale);
 		});
 	});
 }
@@ -139,55 +141,373 @@ fn show_section_title(ui: &mut Ui, title: &str) {
 	controls::section_header(ui, rect, title);
 }
 
-fn show_status_section(ui: &mut Ui, cx: &Cx, locale: Locale) {
-	let snapshot = &cx.stores.ai_workbench.snapshot;
+fn show_status_section(ui: &mut Ui, cx: &mut Cx, locale: Locale) {
 	show_section_title(ui, translate(locale, "ai.status.section"));
+	let mut start_ipc = false;
+	let mut stop_ipc = false;
+	let mut copy_config = false;
+
+	{
+		let snapshot = &cx.stores.ai_workbench.snapshot;
+		controls::group(ui, tokens::SURFACE_ROW_ALT, |ui| {
+			ui.horizontal_wrapped(|ui| {
+				let (conn_label, conn_color) = match snapshot.connection {
+					AiConnectionState::Connected => (translate(locale, "ai.status.connected"), tokens::SUCCESS),
+					AiConnectionState::Listening => (translate(locale, "ai.status.listening"), tokens::ACCENT_PRIMARY),
+					AiConnectionState::Offline => (translate(locale, "ai.status.offline"), tokens::TEXT_MUTED),
+				};
+				controls::status(ui, conn_label, conn_color);
+
+				if snapshot.editor_busy {
+					controls::status(ui, translate(locale, "ai.status.busy"), tokens::WARNING);
+				} else {
+					controls::status(ui, translate(locale, "ai.status.ready"), tokens::TEXT_SECONDARY);
+				}
+
+				if let Some((label, color)) = guard_badge(snapshot.last_guard, locale) {
+					controls::status(ui, label, color);
+				}
+			});
+
+			ui.horizontal_wrapped(|ui| {
+				ui.label(RichText::new(translate(locale, "ai.status.revision")).size(tokens::FONT_SM).color(tokens::TEXT_MUTED));
+				if let Some(rev) = snapshot.active_revision.as_deref().filter(|r| !r.is_empty()) {
+					ui.label(RichText::new(short_revision(rev)).font(tokens::numerals(tokens::FONT_MD)).color(tokens::TEXT_PRIMARY));
+				} else {
+					ui.label(RichText::new(translate(locale, "ai.status.no_document")).size(tokens::FONT_SM).color(tokens::TEXT_DISABLED));
+				}
+				if snapshot.connection == AiConnectionState::Offline {
+					if controls::compact_button(ui, translate(locale, "ai.ipc.start"), true).clicked() {
+						start_ipc = true;
+					}
+				} else if controls::compact_button(ui, translate(locale, "ai.ipc.stop"), false).clicked() {
+					stop_ipc = true;
+				}
+				if controls::compact_button(ui, translate(locale, "ai.ipc.copy_config"), false).clicked() {
+					copy_config = true;
+				}
+			});
+
+			if let Some(notice) = snapshot.status_notice.as_deref().filter(|n| !n.is_empty()) {
+				let (text, color) = if notice == "copied" {
+					(translate(locale, "ai.ipc.copied"), tokens::SUCCESS)
+				} else {
+					(notice, tokens::WARNING)
+				};
+				ui.label(RichText::new(text).size(tokens::FONT_SM).color(color));
+			}
+
+			if let Some(message) = snapshot.last_guard_message.as_deref().filter(|m| !m.is_empty()) {
+				let color = match snapshot.last_guard {
+					AiGuardOutcome::Busy => tokens::WARNING,
+					AiGuardOutcome::StaleDocument | AiGuardOutcome::Error => tokens::ERROR,
+					AiGuardOutcome::Applied | AiGuardOutcome::Replayed => tokens::TEXT_SECONDARY,
+					_ => tokens::TEXT_MUTED,
+				};
+				ui.label(RichText::new(message).size(tokens::FONT_SM).color(color));
+			}
+		});
+	}
+
+	if start_ipc {
+		cx.stores.ai_workbench.queue_start_mcp_ipc();
+	}
+	if stop_ipc {
+		cx.stores.ai_workbench.queue_stop_mcp_ipc();
+	}
+	if copy_config {
+		cx.stores.ai_workbench.queue_copy_mcp_config();
+	}
+}
+
+fn show_svg_import_section(ui: &mut Ui, cx: &mut Cx, locale: Locale) {
+	show_section_title(ui, translate(locale, "ai.svg.section"));
+
+	let editor_busy = cx.stores.ai_workbench.snapshot.editor_busy;
+	let has_active_doc = cx.stores.portfolio.documents.get(cx.stores.portfolio.active_document_index).is_some()
+		|| cx.stores.ai_workbench.snapshot.active_document_id.is_some();
+
+	let mut import_clicked = false;
+	let mut clear_clicked = false;
+	let mut convert_symbol_clicked = false;
+	let mut set_exposure_clicked = false;
+
+	// Resolve target layers for one-click Convert to Shared Symbol / Set as Current Exposure.
+	let active_doc_id = cx.stores.portfolio.documents.get(cx.stores.portfolio.active_document_index).map(|doc| doc.id);
+	let panel_info = active_doc_id.and_then(|doc_id| cx.stores.portfolio.animation_panels.get(&doc_id));
+	let view_tick = active_doc_id
+		.and_then(|doc_id| cx.stores.portfolio.animation_views.get(&doc_id))
+		.map_or(0, |view| view.tick);
+
+	let selected = &cx.stores.node_graph.selected;
+	let last_svg_root_id = cx
+		.stores
+		.ai_workbench
+		.snapshot
+		.last_svg_root_layer_id
+		.as_deref()
+		.and_then(|id| id.parse::<u64>().ok());
+	let target_layer_ids: Vec<u64> = if !selected.is_empty() {
+		selected.iter().map(|node| node.0).collect()
+	} else {
+		last_svg_root_id.into_iter().collect()
+	};
+	let target_layer_name: Option<String> = if selected.len() == 1 {
+		selected
+			.iter()
+			.next()
+			.and_then(|id| cx.stores.portfolio.layer_cache.get(id))
+			.map(|entry| entry.alias.trim())
+			.filter(|name| !name.is_empty())
+			.map(str::to_owned)
+	} else {
+		None
+	}
+	.or_else(|| cx.stores.ai_workbench.snapshot.last_svg_root_name.clone());
+
+	let authoring_header = panel_info.and_then(|panel| panel.authoring_header().filter(|_| !panel.playing));
+	let can_convert_symbol = authoring_header.is_some() && !target_layer_ids.is_empty();
+	let next_symbol_name = target_layer_name.clone().unwrap_or_else(|| {
+		let next_idx = panel_info.map_or(1, |panel| panel.definitions.len() + 1);
+		format!("{} {next_idx}", translate(locale, "symbols.symbol_fallback"))
+	});
+
+	let resolved_exposure = authoring_header.as_ref().and_then(|_| {
+		let panel = panel_info?;
+		let clip = panel.active_clip.as_ref()?;
+		let first_slot = clip.slots.first()?;
+		let target_id = target_layer_ids.first().copied();
+
+		let (slot_name, attachment) = target_layer_name
+			.as_deref()
+			.and_then(|name| {
+				clip.slots
+					.iter()
+					.find(|slot| slot.attachments.iter().any(|att| att == name))
+					.map(|slot| (slot.slot.clone(), Some(name.to_string())))
+			})
+			.or_else(|| {
+				let lid = target_id?;
+				let (_, rig) = panel.authoring_rig()?;
+				rig.slots.iter().find_map(|slot| {
+					slot.attachments
+						.iter()
+						.find_map(|(att_name, bound_id)| (*bound_id == Some(lid)).then(|| (slot.slot.clone(), Some(att_name.clone()))))
+				})
+			})
+			.unwrap_or_else(|| {
+				let att = first_slot
+					.default_attachment
+					.clone()
+					.or_else(|| first_slot.attachments.first().cloned())
+					.or_else(|| target_layer_name.clone());
+				(first_slot.slot.clone(), att)
+			});
+
+		let start = view_tick.min(u64::from(clip.duration.saturating_sub(1))) as u32;
+		let step = panel.timebase.ticks_per_frame();
+		let end = start.saturating_add(step).min(clip.duration);
+		Some((
+			clip.clip_id,
+			Exposure {
+				slot: slot_name,
+				attachment,
+				start,
+				end,
+			},
+		))
+	});
+
+	let last_svg_summary = cx.stores.ai_workbench.snapshot.last_svg_root_layer_id.as_ref().map(|_| {
+		let snap = &cx.stores.ai_workbench.snapshot;
+		(
+			snap.last_svg_root_name.clone().unwrap_or_else(|| "SVG".to_string()),
+			snap.last_svg_created_count,
+			snap.last_svg_path_count,
+			snap.last_svg_open_path_count,
+			snap.last_svg_skinning_friendly,
+		)
+	});
+
 	controls::group(ui, tokens::SURFACE_ROW_ALT, |ui| {
+		ui.add(
+			TextEdit::singleline(&mut cx.stores.ai_workbench.svg_name)
+				.id_salt("ai-svg-name-input")
+				.desired_width(f32::INFINITY)
+				.hint_text(translate(locale, "ai.svg.name_placeholder")),
+		);
+		ui.add(
+			TextEdit::multiline(&mut cx.stores.ai_workbench.svg_input)
+				.id_salt("ai-svg-markup-input")
+				.desired_rows(2)
+				.desired_width(f32::INFINITY)
+				.code_editor()
+				.hint_text(translate(locale, "ai.svg.placeholder")),
+		);
+
+		let can_import = !cx.stores.ai_workbench.svg_input.trim().is_empty() && !editor_busy && has_active_doc;
+		let has_draft_text = !cx.stores.ai_workbench.svg_input.is_empty() || !cx.stores.ai_workbench.svg_name.is_empty();
 		ui.horizontal_wrapped(|ui| {
-			let (conn_label, conn_color) = match snapshot.connection {
-				AiConnectionState::Connected => (translate(locale, "ai.status.connected"), tokens::SUCCESS),
-				AiConnectionState::Listening => (translate(locale, "ai.status.listening"), tokens::ACCENT_PRIMARY),
-				AiConnectionState::Offline => (translate(locale, "ai.status.offline"), tokens::TEXT_MUTED),
-			};
-			controls::status(ui, conn_label, conn_color);
-
-			if snapshot.editor_busy {
-				controls::status(ui, translate(locale, "ai.status.busy"), tokens::WARNING);
-			} else {
-				controls::status(ui, translate(locale, "ai.status.ready"), tokens::TEXT_SECONDARY);
+			let resp = ui.add_enabled_ui(can_import, |ui| controls::compact_button(ui, translate(locale, "ai.svg.import"), true)).inner;
+			if resp.clicked() {
+				import_clicked = true;
 			}
-
-			if let Some((label, color)) = guard_badge(snapshot.last_guard, locale) {
-				controls::status(ui, label, color);
+			if has_draft_text && controls::compact_button(ui, translate(locale, "ai.svg.clear"), false).clicked() {
+				clear_clicked = true;
 			}
 		});
 
-		ui.horizontal_wrapped(|ui| {
-			ui.label(RichText::new(translate(locale, "ai.status.revision")).size(tokens::FONT_SM).color(tokens::TEXT_MUTED));
-			if let Some(rev) = snapshot.active_revision.as_deref().filter(|r| !r.is_empty()) {
-				ui.label(RichText::new(short_revision(rev)).font(tokens::numerals(tokens::FONT_MD)).color(tokens::TEXT_PRIMARY));
-			} else {
-				ui.label(RichText::new(translate(locale, "ai.status.no_document")).size(tokens::FONT_SM).color(tokens::TEXT_DISABLED));
-			}
-		});
-
-		if let Some(message) = snapshot.last_guard_message.as_deref().filter(|m| !m.is_empty()) {
-			let color = match snapshot.last_guard {
-				AiGuardOutcome::Busy => tokens::WARNING,
-				AiGuardOutcome::StaleDocument | AiGuardOutcome::Error => tokens::ERROR,
-				AiGuardOutcome::Applied | AiGuardOutcome::Replayed => tokens::TEXT_SECONDARY,
-				_ => tokens::TEXT_MUTED,
-			};
-			ui.label(RichText::new(message).size(tokens::FONT_SM).color(color));
+		if let Some((root_name, created_count, path_count, open_count, skinning_friendly)) = last_svg_summary {
+			ui.horizontal_wrapped(|ui| {
+				ui.label(RichText::new(root_name).size(tokens::FONT_SM).strong().color(tokens::TEXT_PRIMARY));
+				controls::status(ui, &format!("{created_count} {}", translate(locale, "ai.svg.layers_suffix")), tokens::ACCENT_PRIMARY);
+				controls::status(ui, &format!("{path_count} {}", translate(locale, "ai.svg.paths_suffix")), tokens::TEXT_SECONDARY);
+				if open_count > 0 {
+					controls::status(ui, &format!("{open_count} {}", translate(locale, "ai.svg.open_warning")), tokens::WARNING);
+				} else if skinning_friendly {
+					controls::status(ui, translate(locale, "ai.svg.skinning_ready"), tokens::SUCCESS);
+				}
+			});
 		}
+
+		ui.horizontal_wrapped(|ui| {
+			let sym_resp = ui
+				.add_enabled_ui(can_convert_symbol, |ui| controls::compact_button(ui, translate(locale, "ai.svg.convert_symbol"), false))
+				.inner
+				.on_disabled_hover_text(translate(locale, "ai.svg.need_layer_hint"));
+			if sym_resp.clicked() {
+				convert_symbol_clicked = true;
+			}
+
+			let exp_resp = ui
+				.add_enabled_ui(resolved_exposure.is_some(), |ui| controls::compact_button(ui, translate(locale, "ai.svg.set_exposure"), false))
+				.inner
+				.on_disabled_hover_text(translate(locale, "ai.svg.need_slot_hint"));
+			if exp_resp.clicked() {
+				set_exposure_clicked = true;
+			}
+		});
+	});
+
+	if import_clicked {
+		let svg = cx.stores.ai_workbench.svg_input.trim().to_string();
+		let name = {
+			let trimmed = cx.stores.ai_workbench.svg_name.trim();
+			(!trimmed.is_empty()).then(|| trimmed.to_string())
+		};
+		cx.stores.ai_workbench.queue_import_svg(svg, name);
+	}
+	if clear_clicked {
+		cx.stores.ai_workbench.svg_input.clear();
+		cx.stores.ai_workbench.svg_name.clear();
+	}
+	if convert_symbol_clicked
+		&& let Some(transaction) = authoring_header.clone()
+		&& !target_layer_ids.is_empty()
+	{
+		let commit = AuthoringCommit {
+			transaction,
+			edit: AuthoringEdit::Symbol {
+				operation: SymbolEdit::ConvertToSymbol {
+					layer_ids: target_layer_ids,
+					name: next_symbol_name,
+					origin: [0., 0.],
+				},
+			},
+		};
+		cx.commands.push(AnimationMessage::CommitAuthoring { commit: Box::new(commit) }.into());
+	}
+	if set_exposure_clicked
+		&& let Some(transaction) = authoring_header
+		&& let Some((clip_id, exposure)) = resolved_exposure
+	{
+		let commit = AuthoringCommit {
+			transaction,
+			edit: AuthoringEdit::Timeline {
+				operation: TimelineEdit::SetExposure { clip_id, exposure },
+			},
+		};
+		cx.commands.push(AnimationMessage::CommitAuthoring { commit: Box::new(commit) }.into());
+	}
+}
+
+fn show_svg_candidate_card(
+	ui: &mut Ui,
+	candidate: &AiCandidate,
+	preview_texture: Option<&TextureHandle>,
+	editor_busy: bool,
+	has_active_doc: bool,
+	locale: Locale,
+	accept_id: &mut Option<String>,
+	reject_id: &mut Option<String>,
+) {
+	let (badge_label, badge_color) = candidate_badge(candidate.status, false, locale);
+	ui.push_id(&candidate.id, |ui| {
+		Frame::new()
+			.fill(tokens::SURFACE_ROW_ALT)
+			.stroke(Stroke::new(tokens::BORDER_WIDTH, with_alpha(badge_color, 0.35)))
+			.corner_radius(tokens::RADIUS_MD)
+			.inner_margin(Margin::same(tokens::SPACE_SM as i8))
+			.show(ui, |ui| {
+				ui.set_min_width(ui.available_width());
+				if let Some(texture) = preview_texture {
+					let size = texture.size_vec2();
+					let width = ui.available_width().max(1.);
+					let height = if size.x > 0. { (width * (size.y / size.x)).clamp(56., 104.) } else { 72. };
+					Frame::new()
+						.fill(tokens::SURFACE_PANEL)
+						.corner_radius(tokens::RADIUS_SM)
+						.show(ui, |ui| {
+							let _image = ui.image((texture.id(), vec2(width, height)));
+							#[cfg(feature = "interaction-bench")]
+							if ui.clip_rect().contains_rect(_image.rect) {
+								crate::benchmark::record("ai_preview", 1);
+							}
+						});
+				}
+
+				ui.horizontal_wrapped(|ui| {
+					ui.label(RichText::new(candidate.display_title()).size(tokens::FONT_SM).strong().color(tokens::TEXT_PRIMARY));
+					controls::status(ui, badge_label, badge_color);
+				});
+
+				ui.horizontal_wrapped(|ui| {
+					controls::status(ui, &format!("{} {}", candidate.svg_path_count, translate(locale, "ai.svg.paths_suffix")), tokens::TEXT_SECONDARY);
+					if candidate.svg_open_path_count > 0 {
+						controls::status(ui, &format!("{} {}", candidate.svg_open_path_count, translate(locale, "ai.svg.open_warning")), tokens::WARNING);
+					} else if candidate.svg_skinning_friendly {
+						controls::status(ui, translate(locale, "ai.svg.skinning_ready"), tokens::SUCCESS);
+					}
+				});
+
+				if let Some(error) = candidate.last_error.as_deref().filter(|e| !e.is_empty()) {
+					ui.label(RichText::new(error).size(tokens::FONT_XS).color(tokens::ERROR));
+				}
+
+				if candidate.status == AiCandidateStatus::Pending {
+					let can_accept = !editor_busy && has_active_doc;
+					ui.horizontal_wrapped(|ui| {
+						let accept_resp = ui.add_enabled_ui(can_accept, |ui| controls::compact_button(ui, translate(locale, "ai.svg.adopt"), true)).inner;
+						if accept_resp.clicked() {
+							*accept_id = Some(candidate.id.clone());
+						}
+						let reject_resp = controls::compact_button(ui, translate(locale, "ai.candidates.reject"), false);
+						if reject_resp.clicked() {
+							*reject_id = Some(candidate.id.clone());
+						}
+					});
+				}
+			});
 	});
 }
 
 fn show_candidates_section(ui: &mut Ui, cx: &mut Cx, locale: Locale, ticks_per_frame: Option<u32>) {
-	show_section_title(ui, translate(locale, "ai.candidates.section"));
 	let editor_busy = cx.stores.ai_workbench.snapshot.editor_busy;
+	let has_active_doc = cx.stores.portfolio.documents.get(cx.stores.portfolio.active_document_index).is_some()
+		|| cx.stores.ai_workbench.snapshot.active_document_id.is_some();
 
 	if cx.stores.ai_workbench.snapshot.candidates.is_empty() {
+		show_section_title(ui, translate(locale, "ai.candidates.section"));
 		controls::group(ui, tokens::SURFACE_ROW_ALT, |ui| {
 			ui.label(RichText::new(translate(locale, "ai.candidates.empty")).size(tokens::FONT_SM).color(tokens::TEXT_MUTED));
 		});
@@ -198,77 +518,116 @@ fn show_candidates_section(ui: &mut Ui, cx: &mut Cx, locale: Locale, ticks_per_f
 	let mut reject_id: Option<String> = None;
 
 	let ctx = ui.ctx().clone();
-	for (candidate, stale, preview_texture) in cx.stores.ai_workbench.candidates(&ctx) {
-		let (badge_label, badge_color) = candidate_badge(candidate.status, stale, locale);
+	let items: Vec<(AiCandidate, bool, Option<TextureHandle>)> = cx
+		.stores
+		.ai_workbench
+		.candidates(&ctx)
+		.map(|(candidate, stale, tex)| (candidate.clone(), stale, tex))
+		.collect();
 
-		Frame::new()
-			.fill(tokens::SURFACE_ROW_ALT)
-			.stroke(Stroke::new(tokens::BORDER_WIDTH, with_alpha(badge_color, 0.35)))
-			.corner_radius(tokens::RADIUS_MD)
-			.inner_margin(Margin::same(tokens::SPACE_MD as i8))
-			.show(ui, |ui| {
-				ui.set_min_width(ui.available_width());
-				ui.horizontal_wrapped(|ui| {
-					ui.label(
-						RichText::new(format!("#{} · {}", candidate.clip_id, candidate.slot))
-							.size(tokens::FONT_BASE)
-							.strong()
-							.color(tokens::TEXT_PRIMARY),
-					);
-					controls::status(ui, badge_label, badge_color);
-				});
+	let svg_items: Vec<_> = items.iter().filter(|(c, _, _)| c.is_svg_draft()).collect();
+	let inbetween_items: Vec<_> = items.iter().filter(|(c, _, _)| !c.is_svg_draft()).collect();
 
-				let interval = format_tick_interval(candidate.start_tick, candidate.tick, candidate.end_tick, ticks_per_frame);
-				let weight_pct = (candidate.weight * 100.).round() as i32;
-				ui.horizontal_wrapped(|ui| {
-					ui.label(RichText::new(translate(locale, "ai.candidates.interval")).size(tokens::FONT_SM).color(tokens::TEXT_MUTED));
-					ui.label(RichText::new(format!("{interval} ({weight_pct}%)")).font(tokens::numerals(tokens::FONT_SM)).color(tokens::TEXT_PRIMARY));
-				});
-
-				ui.label(
-					RichText::new(format!(
-						"{}: {} / {} / {} / {}",
-						translate(locale, "ai.candidates.attachments"),
-						candidate.start_attachment.as_deref().unwrap_or("—"),
-						candidate.original_attachment.as_deref().unwrap_or("—"),
-						candidate.candidate_attachment.as_deref().unwrap_or("—"),
-						candidate.end_attachment.as_deref().unwrap_or("—"),
-					))
-					.size(tokens::FONT_SM)
-					.color(tokens::TEXT_SECONDARY),
-				);
-
-				if let Some(texture) = preview_texture {
-					let size = texture.size_vec2();
-					let width = ui.available_width().max(1.);
-					let height = if size.x > 0. { (width * (size.y / size.x)).min(110.) } else { 72. };
-					let _image = ui.image((texture.id(), vec2(width, height)));
-					#[cfg(feature = "interaction-bench")]
-					if ui.clip_rect().contains_rect(_image.rect) {
-						crate::benchmark::record("ai_preview", 1);
+	if !svg_items.is_empty() {
+		show_section_title(ui, translate(locale, "ai.svg.candidates_section"));
+		let two_columns = ui.available_width() >= 250. && svg_items.len() >= 2;
+		if two_columns {
+			let gap = tokens::SPACE_SM;
+			let col_width = ((ui.available_width() - gap) * 0.5).max(110.);
+			for pair in svg_items.chunks(2) {
+				ui.horizontal_top(|ui| {
+					ui.spacing_mut().item_spacing.x = gap;
+					for (candidate, _, preview_texture) in pair {
+						ui.allocate_ui(vec2(col_width, 0.), |ui| {
+							show_svg_candidate_card(ui, candidate, preview_texture.as_ref(), editor_busy, has_active_doc, locale, &mut accept_id, &mut reject_id);
+						});
 					}
-					ui.label(RichText::new(translate(locale, "ai.candidates.preview_strip")).size(tokens::FONT_XS).color(tokens::TEXT_MUTED));
-				}
+				});
+			}
+		} else {
+			for (candidate, _, preview_texture) in &svg_items {
+				show_svg_candidate_card(ui, candidate, preview_texture.as_ref(), editor_busy, has_active_doc, locale, &mut accept_id, &mut reject_id);
+			}
+		}
+	}
 
-				if let Some(error) = candidate.last_error.as_deref().filter(|e| !e.is_empty()) {
-					ui.label(RichText::new(error).size(tokens::FONT_SM).color(tokens::ERROR));
-				}
+	if !inbetween_items.is_empty() {
+		show_section_title(ui, translate(locale, "ai.candidates.section"));
+		for (candidate, stale, preview_texture) in &inbetween_items {
+			let stale = *stale;
+			let (badge_label, badge_color) = candidate_badge(candidate.status, stale, locale);
 
-				let can_accept = candidate.status == AiCandidateStatus::Pending && !stale && !editor_busy;
-				let can_reject = candidate.status == AiCandidateStatus::Pending || stale;
-				if candidate.status == AiCandidateStatus::Pending || stale {
-					ui.horizontal(|ui| {
-						let accept_resp = ui.add_enabled_ui(can_accept, |ui| controls::compact_button(ui, translate(locale, "ai.candidates.accept"), true)).inner;
-						if accept_resp.clicked() {
-							accept_id = Some(candidate.id.clone());
+			ui.push_id(&candidate.id, |ui| {
+				Frame::new()
+					.fill(tokens::SURFACE_ROW_ALT)
+					.stroke(Stroke::new(tokens::BORDER_WIDTH, with_alpha(badge_color, 0.35)))
+					.corner_radius(tokens::RADIUS_MD)
+					.inner_margin(Margin::same(tokens::SPACE_MD as i8))
+					.show(ui, |ui| {
+						ui.set_min_width(ui.available_width());
+						ui.horizontal_wrapped(|ui| {
+							ui.label(
+								RichText::new(format!("#{} · {}", candidate.clip_id, candidate.slot))
+									.size(tokens::FONT_BASE)
+									.strong()
+									.color(tokens::TEXT_PRIMARY),
+							);
+							controls::status(ui, badge_label, badge_color);
+						});
+
+						let interval = format_tick_interval(candidate.start_tick, candidate.tick, candidate.end_tick, ticks_per_frame);
+						let weight_pct = (candidate.weight * 100.).round() as i32;
+						ui.horizontal_wrapped(|ui| {
+							ui.label(RichText::new(translate(locale, "ai.candidates.interval")).size(tokens::FONT_SM).color(tokens::TEXT_MUTED));
+							ui.label(RichText::new(format!("{interval} ({weight_pct}%)")).font(tokens::numerals(tokens::FONT_SM)).color(tokens::TEXT_PRIMARY));
+						});
+
+						ui.label(
+							RichText::new(format!(
+								"{}: {} / {} / {} / {}",
+								translate(locale, "ai.candidates.attachments"),
+								candidate.start_attachment.as_deref().unwrap_or("—"),
+								candidate.original_attachment.as_deref().unwrap_or("—"),
+								candidate.candidate_attachment.as_deref().unwrap_or("—"),
+								candidate.end_attachment.as_deref().unwrap_or("—"),
+							))
+							.size(tokens::FONT_SM)
+							.color(tokens::TEXT_SECONDARY),
+						);
+
+						if let Some(texture) = preview_texture {
+							let size = texture.size_vec2();
+							let width = ui.available_width().max(1.);
+							let height = if size.x > 0. { (width * (size.y / size.x)).min(110.) } else { 72. };
+							let _image = ui.image((texture.id(), vec2(width, height)));
+							#[cfg(feature = "interaction-bench")]
+							if ui.clip_rect().contains_rect(_image.rect) {
+								crate::benchmark::record("ai_preview", 1);
+							}
+							ui.label(RichText::new(translate(locale, "ai.candidates.preview_strip")).size(tokens::FONT_XS).color(tokens::TEXT_MUTED));
 						}
-						let reject_resp = ui.add_enabled_ui(can_reject, |ui| controls::compact_button(ui, translate(locale, "ai.candidates.reject"), false)).inner;
-						if reject_resp.clicked() {
-							reject_id = Some(candidate.id.clone());
+
+						if let Some(error) = candidate.last_error.as_deref().filter(|e| !e.is_empty()) {
+							ui.label(RichText::new(error).size(tokens::FONT_SM).color(tokens::ERROR));
+						}
+
+						let can_accept = candidate.status == AiCandidateStatus::Pending && !stale && !editor_busy;
+						let can_reject = candidate.status == AiCandidateStatus::Pending || stale;
+						if candidate.status == AiCandidateStatus::Pending || stale {
+							ui.horizontal(|ui| {
+								let accept_resp = ui.add_enabled_ui(can_accept, |ui| controls::compact_button(ui, translate(locale, "ai.candidates.accept"), true)).inner;
+								if accept_resp.clicked() {
+									accept_id = Some(candidate.id.clone());
+								}
+								let reject_resp = ui.add_enabled_ui(can_reject, |ui| controls::compact_button(ui, translate(locale, "ai.candidates.reject"), false)).inner;
+								if reject_resp.clicked() {
+									reject_id = Some(candidate.id.clone());
+								}
+							});
 						}
 					});
-				}
 			});
+		}
 	}
 
 	if let Some(id) = accept_id {

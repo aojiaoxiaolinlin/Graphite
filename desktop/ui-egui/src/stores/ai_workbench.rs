@@ -1,5 +1,6 @@
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use graphite_desktop_ui_types::{AiCandidate, AiCandidateStatus, AiWorkbenchAction, AiWorkbenchSnapshot};
+use resvg::tiny_skia::{Pixmap, Transform};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -10,7 +11,11 @@ pub(crate) struct AiWorkbenchStore {
 	pub snapshot: AiWorkbenchSnapshot,
 	/// Outgoing actions queued by UI buttons and drained on each UI frame.
 	pub pending_actions: Vec<AiWorkbenchAction>,
-	/// Cached egui textures decoded from candidate `preview_png` bytes.
+	/// User-pasted or typed SVG markup for quick import into the active document.
+	pub svg_input: String,
+	/// Optional root group name for quick SVG import.
+	pub svg_name: String,
+	/// Cached egui textures decoded from candidate `preview_png` bytes or rasterized from `svg_source`.
 	preview_textures: HashMap<String, TextureHandle>,
 }
 
@@ -26,6 +31,22 @@ impl AiWorkbenchStore {
 
 	pub(crate) fn toggle(&mut self) {
 		self.open = !self.open;
+	}
+
+	pub(crate) fn queue_start_mcp_ipc(&mut self) {
+		self.pending_actions.push(AiWorkbenchAction::StartMcpIpc);
+	}
+
+	pub(crate) fn queue_stop_mcp_ipc(&mut self) {
+		self.pending_actions.push(AiWorkbenchAction::StopMcpIpc);
+	}
+
+	pub(crate) fn queue_copy_mcp_config(&mut self) {
+		self.pending_actions.push(AiWorkbenchAction::CopyMcpConfig);
+	}
+
+	pub(crate) fn queue_import_svg(&mut self, svg: impl Into<String>, name: Option<String>) {
+		self.pending_actions.push(AiWorkbenchAction::ImportSvg { svg: svg.into(), name });
 	}
 
 	pub(crate) fn queue_accept(&mut self, candidate_id: impl Into<String>) {
@@ -45,21 +66,46 @@ impl AiWorkbenchStore {
 		let revision = self.snapshot.active_revision.as_deref();
 		let textures = &mut self.preview_textures;
 		self.snapshot.candidates.iter().map(move |candidate| {
-			let stale =
-				candidate.status == AiCandidateStatus::Stale || (candidate.status == AiCandidateStatus::Pending && revision.is_some_and(|active| !active.is_empty() && active != candidate.revision));
+			let stale = !candidate.is_svg_draft()
+				&& (candidate.status == AiCandidateStatus::Stale
+					|| (candidate.status == AiCandidateStatus::Pending && revision.is_some_and(|active| !active.is_empty() && active != candidate.revision)));
 			let texture = preview_texture(textures, ctx, candidate);
 			(candidate, stale, texture)
 		})
 	}
 }
 
+fn rasterize_svg_thumbnail(svg: &str, max_width: u32, max_height: u32) -> Option<ColorImage> {
+	let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
+	let size = tree.size();
+	let src_w = size.width().max(1.);
+	let src_h = size.height().max(1.);
+	let pad = 6.0_f32;
+	let avail_w = (max_width as f32 - pad * 2.).max(1.);
+	let avail_h = (max_height as f32 - pad * 2.).max(1.);
+	let scale = (avail_w / src_w).min(avail_h / src_h);
+	let tx = (max_width as f32 - src_w * scale) * 0.5;
+	let ty = (max_height as f32 - src_h * scale) * 0.5;
+	let mut pixmap = Pixmap::new(max_width, max_height)?;
+	let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
+	resvg::render(&tree, transform, &mut pixmap.as_mut());
+	let rgba = pixmap.take_demultiplied();
+	Some(ColorImage::from_rgba_unmultiplied([max_width as usize, max_height as usize], &rgba))
+}
+
 fn preview_texture(textures: &mut HashMap<String, TextureHandle>, ctx: &Context, candidate: &AiCandidate) -> Option<TextureHandle> {
 	if let Some(existing) = textures.get(&candidate.id) {
 		return Some(existing.clone());
 	}
-	let decoded = image::load_from_memory(candidate.preview_png.as_deref()?).ok()?.to_rgba8();
-	let size = [decoded.width() as usize, decoded.height() as usize];
-	let color_image = ColorImage::from_rgba_unmultiplied(size, decoded.as_raw());
+	let color_image = if let Some(png_bytes) = candidate.preview_png.as_deref() {
+		let decoded = image::load_from_memory(png_bytes).ok()?.to_rgba8();
+		let size = [decoded.width() as usize, decoded.height() as usize];
+		ColorImage::from_rgba_unmultiplied(size, decoded.as_raw())
+	} else if let Some(svg) = candidate.svg_source.as_deref() {
+		rasterize_svg_thumbnail(svg, 220, 132)?
+	} else {
+		return None;
+	};
 	let texture = ctx.load_texture(format!("ai-candidate-preview-{}", candidate.id), color_image, TextureOptions::LINEAR);
 	textures.insert(candidate.id.clone(), texture.clone());
 	Some(texture)
